@@ -261,8 +261,11 @@ def check_readers(readers: list[dict[str, str]], deadline: float, per_call: floa
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
         except AuditError:
             raise
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            raise AuditError("reader inventory GET failed") from exc
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            raise AuditError("reader inventory GET failed") from None
+        except (urllib.error.URLError, OSError, TimeoutError):
+            raise AuditError("reader inventory GET failed") from None
         if len(payload) > MAX_RESPONSE_BYTES:
             raise AuditError("reader inventory response is too large")
         try:
