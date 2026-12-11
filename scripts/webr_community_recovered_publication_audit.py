@@ -113,7 +113,7 @@ def restored_source_sql(source):
     return sql
 
 
-def read_only_client(publisher, binary, endpoints):
+def read_only_client(publisher, binary, endpoints, full_source=None):
     class ReadOnlyClient(publisher.Client):
         def _run(self, endpoint, args, stdin=None):
             if stdin is not None or "--query" not in args:
@@ -121,12 +121,15 @@ def read_only_client(publisher, binary, endpoints):
             statement = args[args.index("--query") + 1]
             if not statement.lstrip().startswith(("SELECT", "WITH")) or ";" in statement:
                 raise AuditError("native recovery audit rejected a non-SELECT statement")
-            timeout = self.operation_deadline_monotonic - time.monotonic()
+            timeout = min(float(publisher.CLIENT_TIMEOUT_SECONDS), self.operation_deadline_monotonic - time.monotonic())
             if timeout <= 0:
                 raise AuditError("the bounded source observation expired")
+            settings = ["--readonly=2", "--max_threads=2"]
+            if statement != full_source:
+                settings.append("--max_execution_time=12")
             command = [
                 str(self.binary), "--config-file", str(self.endpoints[endpoint].config), "--disable_suggestion",
-                "--readonly=2", "--max_execution_time=12", "--max_threads=2", *args,
+                *settings, *args,
             ]
             try:
                 result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
@@ -137,7 +140,9 @@ def read_only_client(publisher, binary, endpoints):
             code = re.search(r"Code:\s*(\d{1,4})\.", result.stderr)
             kind = re.search(r"\(([A-Z][A-Z0-9_]{1,60})\)(?:\s|$)", result.stderr)
             if "source_rows AS" in statement:
-                phase = "restored_source"
+                phase = "full_source" if statement == full_source else "restored_source"
+            elif "endpoint_hostname" in statement and "system.disks" in statement:
+                phase = "publication_target_pressure"
             elif "dim_userinfo" in statement:
                 phase = "userinfo_completion"
             elif "active_count" in statement:
