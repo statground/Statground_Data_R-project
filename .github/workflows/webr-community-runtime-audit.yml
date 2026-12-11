@@ -2,7 +2,7 @@ name: Web-R Community Runtime Audit
 
 on:
   push:
-    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211", "webr-community-owner-digest-check-20261211", "webr-community-held-reader-proof-20261212", "webr-community-held-native-lease-proof-20261212", "webr-community-held-recovered-source-error-proof-20261212"]
+    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211", "webr-community-owner-digest-check-20261211", "webr-community-held-reader-proof-20261212", "webr-community-held-native-lease-proof-20261212", "webr-community-held-recovered-native-error-20261212"]
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ jobs:
       github.ref == 'refs/tags/webr-community-owner-digest-check-20261211' ||
       github.ref == 'refs/tags/webr-community-held-reader-proof-20261212' ||
       github.ref == 'refs/tags/webr-community-held-native-lease-proof-20261212' ||
-      github.ref == 'refs/tags/webr-community-held-recovered-source-error-proof-20261212')
+      github.ref == 'refs/tags/webr-community-held-recovered-native-error-20261212')
     runs-on: [self-hosted, linux, x64, webr-community-publisher]
     environment: web-r-community-publication
     timeout-minutes: 7
@@ -57,7 +57,7 @@ jobs:
         run: python3 scripts/webr_community_internal_audit.py --held-reader-proof
 
       - name: Checkout the pinned read-only CURRENT contract
-        if: github.ref == 'refs/tags/webr-community-held-native-lease-proof-20261212' || github.ref == 'refs/tags/webr-community-held-recovered-source-error-proof-20261212'
+        if: github.ref == 'refs/tags/webr-community-held-native-lease-proof-20261212' || github.ref == 'refs/tags/webr-community-held-recovered-native-error-20261212'
         uses: actions/checkout@v7
         with:
           repository: statground/Statground_SQL
@@ -67,7 +67,7 @@ jobs:
           persist-credentials: false
 
       - name: Compare native CURRENT across four nodes and both reader epochs
-        if: github.ref == 'refs/tags/webr-community-held-native-lease-proof-20261212' || github.ref == 'refs/tags/webr-community-held-recovered-source-error-proof-20261212'
+        if: github.ref == 'refs/tags/webr-community-held-native-lease-proof-20261212' || github.ref == 'refs/tags/webr-community-held-recovered-native-error-20261212'
         run: |
           set -eu
           umask 077
@@ -95,7 +95,7 @@ jobs:
             "clickhouse-common-static-$version/usr/bin/clickhouse" > "$native_dir/clickhouse"
           chmod 0700 "$native_dir/clickhouse"
           ln -s clickhouse "$native_dir/clickhouse-client"
-          if [[ "$GITHUB_REF" == refs/tags/webr-community-held-recovered-source-error-proof-20261212 ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/webr-community-held-recovered-native-error-20261212 ]]; then
             python3 scripts/webr_community_recovered_publication_audit.py \
               --client "$native_dir/clickhouse-client" \
               --sql-directory statground-sql/docker-compose/50005_Clickhouse_Statground

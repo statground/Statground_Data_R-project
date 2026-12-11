@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -76,29 +77,38 @@ def read_only_client(publisher, binary, endpoints):
             statement = args[args.index("--query") + 1]
             if not statement.lstrip().startswith(("SELECT", "WITH")) or ";" in statement:
                 raise AuditError("native recovery audit rejected a non-SELECT statement")
-            settings = ["--readonly=2", "--max_execution_time=12", "--max_threads=2"]
+            timeout = self.operation_deadline_monotonic - time.monotonic()
+            if timeout <= 0:
+                raise AuditError("the bounded source observation expired")
+            command = [
+                str(self.binary), "--config-file", str(self.endpoints[endpoint].config), "--disable_suggestion",
+                "--readonly=2", "--max_execution_time=12", "--max_threads=2", *args,
+            ]
             try:
-                return super()._run(endpoint, settings + list(args))
-            except publisher.PublishError as error:
-                text = str(error)
-                code = re.search(r"Code:\s*(\d{1,4})\.", text)
-                kind = re.search(r"\(([A-Z][A-Z0-9_]{1,60})\)(?:\s|$)", text)
-                if "source_rows AS" in statement:
-                    phase = "restored_source"
-                elif "dim_userinfo" in statement:
-                    phase = "userinfo_completion"
-                elif "active_count" in statement:
-                    phase = "publication_lease"
-                elif "AS now" in statement:
-                    phase = "database_clock"
-                else:
-                    phase = "serving_authority"
-                reason = {
-                    "status": "blocked", "endpoint": endpoint, "phase": phase,
-                    "clickhouse_code": int(code[1]) if code else None,
-                    "clickhouse_error": kind[1] if kind else ("TIMEOUT" if "timed out" in text else "UNCLASSIFIED"),
-                }
-                raise AuditError(json.dumps(reason, sort_keys=True)) from None
+                result = subprocess.run(command, text=True, capture_output=True, timeout=timeout, check=False)
+            except subprocess.TimeoutExpired:
+                raise AuditError(f"bounded native query timed out on {endpoint}") from None
+            if result.returncode == 0:
+                return result.stdout
+            code = re.search(r"Code:\s*(\d{1,4})\.", result.stderr)
+            kind = re.search(r"\(([A-Z][A-Z0-9_]{1,60})\)(?:\s|$)", result.stderr)
+            if "source_rows AS" in statement:
+                phase = "restored_source"
+            elif "dim_userinfo" in statement:
+                phase = "userinfo_completion"
+            elif "active_count" in statement:
+                phase = "publication_lease"
+            elif "AS now" in statement:
+                phase = "database_clock"
+            else:
+                phase = "serving_authority"
+            reason = {
+                "status": "blocked", "endpoint": endpoint, "phase": phase,
+                "client_exit": result.returncode, "clickhouse_code": int(code[1]) if code else None,
+                "clickhouse_error": kind[1] if kind else "UNCLASSIFIED",
+            }
+            raise AuditError(json.dumps(reason, sort_keys=True))
+
 
     return ReadOnlyClient(binary, endpoints)
 
