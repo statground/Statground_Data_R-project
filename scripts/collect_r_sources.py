@@ -18,7 +18,9 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
+import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -85,11 +87,62 @@ class CollectorError(RuntimeError):
     pass
 
 
+def write_rss_capture_file(path: Path, payload: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def capture_rss(capture_dir: Path, source_id: str, requested_url: str, response: requests.Response) -> dict[str, str]:
+    captured_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    capture_id = str(uuid.uuid4())
+    payload_sha256 = hashlib.sha256(response.content).hexdigest()
+    object_path = Path("l0") / f"{payload_sha256}.xml"
+    write_rss_capture_file(capture_dir / object_path, response.content)
+
+    reference = {"rss_capture_id": capture_id, "rss_payload_sha256": payload_sha256}
+    receipt = {
+        "schema": "webr.rss_capture.v1",
+        **reference,
+        "source_id": source_id,
+        "url": requested_url,
+        "resolved_url": response.url,
+        "observed_at": captured_at,
+        "content_type": response.headers.get("Content-Type"),
+        "status": response.status_code,
+        "object_path": object_path.as_posix(),
+    }
+    receipt_path = capture_dir / "inbound" / f"{capture_id}.json"
+    write_rss_capture_file(receipt_path, (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8"))
+    return reference
+
+
 class RSourceCollector:
-    def __init__(self, config: dict[str, Any], since_days: int | None, request_delay: float) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        since_days: int | None,
+        request_delay: float,
+        *,
+        rss_capture_dir: Path | None = None,
+    ) -> None:
         self.config = config
         self.since_days = since_days
         self.request_delay = request_delay
+        self.rss_capture_dir = rss_capture_dir
         self.items: list[NormalizedItem] = []
         self.errors: list[dict[str, Any]] = []
         self.counts: dict[str, int] = defaultdict(int)
@@ -311,6 +364,11 @@ class RSourceCollector:
         min_delay: float | None = None,
     ) -> list[NormalizedItem]:
         response = self.fetch(url, min_delay=min_delay)
+        capture_reference = (
+            capture_rss(self.rss_capture_dir, source_id, url, response)
+            if self.rss_capture_dir is not None
+            else {}
+        )
         parsed = feedparser.parse(response.content)
         if getattr(parsed, "bozo", False):
             logging.warning("feed parse warning source_id=%s url=%s error=%r", source_id, url, getattr(parsed, "bozo_exception", None))
@@ -346,6 +404,7 @@ class RSourceCollector:
                 "link": link,
                 "published": entry.get("published"),
                 "updated": entry.get("updated"),
+                **capture_reference,
             }
             if not feed_link_only:
                 raw.update(
@@ -2182,6 +2241,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Collect R language official/community sources without external API keys.")
     parser.add_argument("--config", default="config/r_sources.yaml", help="YAML source configuration path")
     parser.add_argument("--out-dir", default="data/collected/r", help="Output directory")
+    parser.add_argument("--rss-capture-dir", type=Path, help="Directory for RSS source receipts and replayable XML")
     parser.add_argument("--since-days", type=int, default=14, help="Keep items newer than N days when published_at exists. Use -1 for no date filtering.")
     parser.add_argument("--request-delay", type=float, default=0.8, help="Delay between HTTP requests in seconds")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
@@ -2197,7 +2257,9 @@ def main(argv: list[str]) -> int:
         return 2
     config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     since_days = None if args.since_days is not None and args.since_days < 0 else args.since_days
-    collector = RSourceCollector(config, since_days=since_days, request_delay=args.request_delay)
+    collector = RSourceCollector(
+        config, since_days=since_days, request_delay=args.request_delay, rss_capture_dir=args.rss_capture_dir
+    )
     collector.run()
     jsonl_path, report_path = collector.write_outputs(Path(args.out_dir))
     logging.info("wrote %s items to %s", len(collector.items), jsonl_path)
