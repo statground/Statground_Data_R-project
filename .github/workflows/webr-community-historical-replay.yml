@@ -2,20 +2,20 @@ name: Web-R Community Historical Replay
 
 on:
   push:
-    tags: ["webr-community-historical-raw-20261212"]
+    tags: ["webr-community-historical-raw-retry-20261212"]
 
 permissions:
   contents: read
 
 concurrency:
-  group: webr-community-historical-raw-20261212
+  group: webr-community-historical-raw-retry-20261212
   cancel-in-progress: false
 
 jobs:
   replay:
     if: >-
       github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
-      github.event.created && github.ref == 'refs/tags/webr-community-historical-raw-20261212'
+      github.event.created && github.ref == 'refs/tags/webr-community-historical-raw-retry-20261212'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -30,6 +30,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the existing collector dependencies
+        run: python3 -m pip install -r scripts/requirements.txt
 
       - name: Prepare and announce ephemeral recipient
         env:
