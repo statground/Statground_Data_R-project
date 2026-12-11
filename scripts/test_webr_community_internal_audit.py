@@ -390,6 +390,12 @@ class InternalCommunityAuditTest(unittest.TestCase):
         self.assertEqual(report["errors"], ["GET blocked"])
         self.assertFalse(report["publication_ready"])
 
+    def test_native_readback_does_not_load_an_unpinned_sql_module(self) -> None:
+        path = self.root / "publisher.py"
+        path.write_text("raise AssertionError('must not import')", encoding="utf-8")
+        with self.assertRaisesRegex(audit.AuditError, "exact pinned SQL publisher source"):
+            audit.pinned_sql_module(path)
+
 
 if __name__ == "__main__":
     unittest.main()

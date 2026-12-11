@@ -2,7 +2,7 @@ name: Web-R Community Runtime Audit
 
 on:
   push:
-    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211", "webr-community-owner-digest-check-20261211", "webr-community-held-reader-proof-20261212"]
+    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211", "webr-community-owner-digest-check-20261211", "webr-community-held-reader-proof-20261212", "webr-community-held-native-proof-20261212"]
 
 permissions:
   contents: read
@@ -14,10 +14,11 @@ jobs:
       github.event.created && (github.ref == 'refs/tags/webr-community-operating-runtime-audit-20261211' ||
       github.ref == 'refs/tags/webr-community-owner-history-readback-20261211' ||
       github.ref == 'refs/tags/webr-community-owner-digest-check-20261211' ||
-      github.ref == 'refs/tags/webr-community-held-reader-proof-20261212')
+      github.ref == 'refs/tags/webr-community-held-reader-proof-20261212' ||
+      github.ref == 'refs/tags/webr-community-held-native-proof-20261212')
     runs-on: [self-hosted, linux, x64, webr-community-publisher]
     environment: web-r-community-publication
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
       - name: Checkout exact diagnostic source
         uses: actions/checkout@v7
@@ -53,6 +54,38 @@ jobs:
       - name: Read both reader inventories under the exact publisher hold
         if: github.ref == 'refs/tags/webr-community-held-reader-proof-20261212'
         run: python3 scripts/webr_community_internal_audit.py --held-reader-proof
+
+      - name: Checkout the pinned read-only CURRENT contract
+        if: github.ref == 'refs/tags/webr-community-held-native-proof-20261212'
+        uses: actions/checkout@v7
+        with:
+          repository: statground/Statground_SQL
+          ref: 05c486996a6bf31b9485c820292b56851b7894e3
+          path: statground-sql
+          token: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+          persist-credentials: false
+
+      - name: Compare native CURRENT across four nodes and both reader epochs
+        if: github.ref == 'refs/tags/webr-community-held-native-proof-20261212'
+        run: |
+          set -eu
+          umask 077
+          test "$(git -C statground-sql rev-parse HEAD)" = "05c486996a6bf31b9485c820292b56851b7894e3"
+          native_dir="$(mktemp -d "$RUNNER_TEMP/webr-native-client.XXXXXXXX")"
+          trap 'rm -rf -- "$native_dir"' EXIT
+          version=26.1.2.11
+          expected=cdcb883b3ea3632434da3014bd8bca00a0ba1a5a50571fe14bddbf859ce31da3c43306e3bcee66185276cf8c05f4743730d2751dd6a86ac9ec6494d77f9c53c0fb
+          curl --proto '=https' --tlsv1.2 --fail --show-error --silent --max-time 100 \
+            --max-filesize 300000000 --output "$native_dir/common.tgz" \
+            "https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-$version-amd64.tgz"
+          printf '%s  %s\n' "$expected" "$native_dir/common.tgz" | sha512sum --check --strict
+          timeout 45 tar --extract --gzip --to-stdout --file "$native_dir/common.tgz" \
+            "clickhouse-common-static-$version/usr/bin/clickhouse" > "$native_dir/clickhouse"
+          chmod 0700 "$native_dir/clickhouse"
+          ln -s clickhouse "$native_dir/clickhouse-client"
+          python3 scripts/webr_community_internal_audit.py --held-native-proof \
+            --clickhouse-client "$native_dir/clickhouse-client" \
+            --native-sql-module statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py
 
       - name: Check runner, publisher inputs and steady readers
         if: steps.manifest.outputs.pins_match == 'true'

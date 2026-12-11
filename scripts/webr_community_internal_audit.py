@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -44,6 +46,7 @@ PRE_HOLD_SOURCE = "611e524634a7326e28b0fa99bfd2582592bae273"
 HOLD_SOURCE = "116cdd92b8fa2d3646cc1bc6b7397d4bb6f93164"
 PUBLISHER_WORKFLOW = ".github/workflows/r-project-all.yml"
 PUBLISHER_MATERIALIZER = "scripts/materialize_community_publication_runtime.py"
+PUBLISHER_SQL_MODULE_SHA256 = "68f988fbab0beee89138cb291da24b6acfce922cabb01294457cf054b2151bf9"
 
 
 class AuditError(Exception):
@@ -421,7 +424,7 @@ def verify_owner_bundle_digests(manifest: dict[str, Any], manifest_bytes: bytes)
         raise AuditError("owner bundle digest verification could not establish custody") from None
 
 
-def held_reader_inventory() -> list[dict[str, str]]:
+def held_owner_inputs() -> tuple[dict[str, str], list[dict[str, str]]]:
     root, source_files, owner_bytes, manifest = checked_owner_manifest()
 
     def git_file(commit: str, name: str) -> bytes:
@@ -458,12 +461,21 @@ def held_reader_inventory() -> list[dict[str, str]]:
         if runtime.private_owner_bytes(runtime.OWNER_INPUT_DIR / "manifest.json", 16 * 1024) != owner_bytes:
             raise AuditError("reader-only proof found a changed owner manifest")
         configs, inventory, tokens = inputs
-        runtime.validate_bundles(configs, inventory, tokens)
+        configs, _ = runtime.validate_bundles(configs, inventory, tokens)
+        for xml in configs.values():
+            root_xml = ET.fromstring(xml)
+            users = root_xml.findall(".//user")
+            if len(users) != 1 or root_xml.find("user") is not users[0] or users[0].text != runtime.PUBLISHER_USER:
+                raise AuditError("reader-only proof found a different publisher principal")
     except (OSError, RuntimeError, subprocess.SubprocessError):
         raise AuditError("reader-only proof could not establish private owner binding") from None
     if inventory["reader_inventory_revision"] != manifest["reader_inventory_revision"]:
         raise AuditError("reader-only proof found a different reader revision")
-    return validated_readers(inventory, tokens)
+    return configs, validated_readers(inventory, tokens)
+
+
+def held_reader_inventory() -> list[dict[str, str]]:
+    return held_owner_inputs()[1]
 
 
 def held_reader_check(readers: list[dict[str, str]]) -> tuple[dict[str, Any], bool]:
@@ -498,6 +510,52 @@ def held_reader_check(readers: list[dict[str, str]]) -> tuple[dict[str, Any], bo
     }, stable
 
 
+def pinned_sql_module(path: Path) -> Any:
+    if hashlib.sha256(path.read_bytes()).hexdigest() != PUBLISHER_SQL_MODULE_SHA256:
+        raise AuditError("native read requires the exact pinned SQL publisher source")
+    name = "webr_pinned_publisher_sql"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise AuditError("pinned SQL source could not be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def held_native_readback(binary: Path, sql_path: Path) -> dict[str, Any]:
+    configs, readers = held_owner_inputs()
+    module = pinned_sql_module(sql_path)
+    with tempfile.TemporaryDirectory(prefix="webr-native-readback.", dir=os.environ["RUNNER_TEMP"]) as owned:
+        root = Path(owned)
+        for endpoint, xml in configs.items():
+            runtime.write_owner_only(root / f"{endpoint}.xml", xml.encode())
+        verified = endpoint_configs([f"{endpoint}={root / (endpoint + '.xml')}" for endpoint in configs])
+        endpoints = module.parse_endpoints([f"{endpoint}={path}" for endpoint, path in verified.items()])
+        client = module.Client(binary, endpoints)
+        client.set_operation_deadline(time.monotonic() + 35)
+        try:
+            publisher = module.Publisher(client, endpoints)
+            state = publisher.latest_state()
+            authority = module.canonical_json_hash(state.authority())
+        except (module.PublishError, OSError, ValueError, KeyError):
+            raise AuditError("native read did not prove a single current authority on all four endpoints") from None
+    deadline = time.monotonic() + 45
+    first = check_readers(readers, deadline, 10)
+    second = check_readers(readers, deadline, 10)
+    check_stable_reader_authority(first, second)
+    if {digest for _, digest in second.values()} != {authority}:
+        raise AuditError("the reader authority differs from the native current authority")
+    return {
+        "status": "held_native_authority_readback",
+        "native_endpoint_count": len(endpoints),
+        "live_reader_count": len(readers),
+        "native_current_matches_readers": True,
+        "published_day": state.published_at[:10],
+        "publication_ready": False,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", action="append", default=[], help="name=/absolute/owner-only/client.xml")
@@ -509,11 +567,18 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--readers-only", action="store_true", help="skip native database connectivity checks")
     mode.add_argument("--owner-metadata", action="store_true", help="report manifest comparisons without reading private runtime bundles")
     mode.add_argument("--held-reader-proof", action="store_true", help="read reader inventories while the exact publisher hold remains in source")
+    mode.add_argument("--held-native-proof", action="store_true", help="compare pinned native CURRENT and both readers under the exact hold")
+    parser.add_argument("--native-sql-module", type=Path, help="immutable SQL publisher source for native CURRENT")
     parser.add_argument("--compare-reviewed-workflow", action="store_true", help="also compare the stored workflow pin to its reviewed and pre-hold Git sources")
     parser.add_argument("--verify-owner-bundle-digests", action="store_true", help="check owner bundle bytes against reviewed digests without using credentials")
     parser.add_argument("--verify-stable-authority", action="store_true", help="repeat reader GETs and check stable epochs and shared serving authority")
     args = parser.parse_args(argv)
     try:
+        if args.held_native_proof:
+            if args.native_sql_module is None:
+                raise AuditError("native proof requires the pinned SQL publisher source")
+            print(json.dumps(held_native_readback(args.clickhouse_client, args.native_sql_module), sort_keys=True))
+            return 0
         if args.held_reader_proof:
             report, stable = held_reader_check(held_reader_inventory())
             print(json.dumps(report, sort_keys=True))
