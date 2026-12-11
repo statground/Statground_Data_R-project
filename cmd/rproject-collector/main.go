@@ -1492,6 +1492,8 @@ func runCommunityDigest(ctx context.Context, args []string) error {
 	dryRun := fs.Bool("dry-run", envBool("DRY_RUN", false), "print digest events instead of Kafka")
 	insertClickHouse := fs.Bool("insert-clickhouse", envBool("R_COMMUNITY_DIGEST_INSERT_CLICKHOUSE", false), "insert digest rows directly into ClickHouse service table")
 	sinceDays := fs.Int("since-days", envInt("R_COMMUNITY_DIGEST_SINCE_DAYS", 14), "digest source rows newer than N days; -1 means all")
+	fromDate := fs.String("from-date", "", "first Asia/Seoul publication date to replay, YYYY-MM-DD")
+	throughDate := fs.String("through-date", "", "last Asia/Seoul publication date to replay, inclusive, YYYY-MM-DD")
 	groupLimit := fs.Int("group-limit", envInt("R_COMMUNITY_DIGEST_GROUP_LIMIT", 0), "max digest groups to generate; 0 means all")
 	itemLimit := fs.Int("items-per-digest", envInt("R_COMMUNITY_DIGEST_ITEMS_PER_DIGEST", 80), "max source links kept in each digest")
 	model := fs.String("model", envString("R_COMMUNITY_DIGEST_MODEL", envString("MASTODON_TRANSLATION_MODEL", envString("RBLOGGER_TRANSLATION_MODEL", "google/gemini-2.5-flash-lite"))), "AI model for Korean daily digest")
@@ -1499,16 +1501,30 @@ func runCommunityDigest(ctx context.Context, args []string) error {
 	missingOnly := fs.Bool("missing-only", envBool("R_COMMUNITY_DIGEST_MISSING_ONLY", false), "only publish or insert digest groups not already present in the latest digest view")
 	latestPerSource := fs.Bool("latest-per-source", envBool("R_COMMUNITY_DIGEST_LATEST_PER_SOURCE", true), "publish at most the newest missing digest group per source in one run")
 	planOutput := fs.String("plan-output", envString("R_COMMUNITY_DIGEST_PLAN_OUTPUT", ""), "write planned digest ids to this JSON file for visibility wait")
+	planOnly := fs.Bool("plan-only", false, "write the digest plan without generating summaries or writing to ClickHouse or Kafka")
 	publishKafka := fs.Bool("publish-kafka", envBool("R_COMMUNITY_DIGEST_PUBLISH_KAFKA", false), "publish digest events to Kafka after optional direct ClickHouse insert")
 	fs.Parse(args)
 
+	dateRange, err := parseCommunityDigestDateRange(*fromDate, *throughDate)
+	if err != nil {
+		return err
+	}
+	if *planOnly && strings.TrimSpace(*planOutput) == "" {
+		return errors.New("community digest --plan-only requires --plan-output")
+	}
 	cfg, err := newClickHouseQueryConfig()
 	if err != nil {
 		return err
 	}
-	records, err := buildCommunityDigestRecords(ctx, cfg, *sinceDays, *groupLimit, maxInt(1, *itemLimit), *model, *allowFallback, *missingOnly, *latestPerSource)
+	// A historical replay fills every absent group in the requested period.
+	// Scheduled collection can still prefer just the latest group per source.
+	historical := !dateRange.first.IsZero()
+	records, err := planCommunityDigestRecords(cfg, *sinceDays, dateRange, *groupLimit, maxInt(1, *itemLimit), *missingOnly || historical, *latestPerSource && !historical)
+	if err == nil && !*planOnly {
+		err = generateCommunityDigestSummaries(ctx, records, *model, *allowFallback)
+	}
 	if err != nil {
-		if shouldDeferCommunityDigestFailure(err) {
+		if !*planOnly && shouldDeferCommunityDigestFailure(err) {
 			if planErr := writeCommunityDigestPlan(*planOutput, nil); planErr != nil {
 				return planErr
 			}
@@ -1520,6 +1536,9 @@ func runCommunityDigest(ctx context.Context, args []string) error {
 	}
 	if err := writeCommunityDigestPlan(*planOutput, records); err != nil {
 		return err
+	}
+	if *planOnly {
+		return nil
 	}
 	if *insertClickHouse {
 		deferred, err := insertCommunityDigestRecords(ctx, cfg, records)
@@ -1554,8 +1573,28 @@ func runCommunityDigest(ctx context.Context, args []string) error {
 	return nil
 }
 
-func buildCommunityDigestRecords(ctx context.Context, cfg clickHouseQueryConfig, sinceDays, groupLimit, itemLimit int, model string, allowFallback bool, missingOnly bool, latestPerSource bool) ([]communityDigestRecord, error) {
-	rows, err := fetchCommunityDigestSourceRows(cfg, sinceDays)
+type communityDigestDateRange struct {
+	first time.Time
+	last  time.Time
+}
+
+func parseCommunityDigestDateRange(first, last string) (communityDigestDateRange, error) {
+	if first == "" && last == "" {
+		return communityDigestDateRange{}, nil
+	}
+	start, firstErr := time.Parse(time.DateOnly, first)
+	end, lastErr := time.Parse(time.DateOnly, last)
+	if firstErr != nil || lastErr != nil || start.Format(time.DateOnly) != first || end.Format(time.DateOnly) != last {
+		return communityDigestDateRange{}, errors.New("community digest replay requires both --from-date and --through-date in YYYY-MM-DD format")
+	}
+	if end.Before(start) {
+		return communityDigestDateRange{}, errors.New("community digest --through-date must be on or after --from-date")
+	}
+	return communityDigestDateRange{first: start, last: end}, nil
+}
+
+func planCommunityDigestRecords(cfg clickHouseQueryConfig, sinceDays int, dateRange communityDigestDateRange, groupLimit, itemLimit int, missingOnly, latestPerSource bool) ([]communityDigestRecord, error) {
+	rows, err := fetchCommunityDigestSourceRows(cfg, sinceDays, dateRange)
 	if err != nil {
 		return nil, err
 	}
@@ -1576,14 +1615,18 @@ func buildCommunityDigestRecords(ctx context.Context, cfg clickHouseQueryConfig,
 	if groupLimit > 0 && len(records) > groupLimit {
 		records = records[:groupLimit]
 	}
+	return records, nil
+}
+
+func generateCommunityDigestSummaries(ctx context.Context, records []communityDigestRecord, model string, allowFallback bool) error {
 	ai := newAIClient(time.Duration(maxInt(30, envInt("AI_TIMEOUT", 300))) * time.Second)
 	if !ai.enabled() && !allowFallback {
-		return nil, errors.New("community digest requires an AI provider key; set OPENROUTER_API_KEY, GROQ_API_KEY, CEREBRAS_API_KEY, or GH_MODELS_API_KEY")
+		return errors.New("community digest requires an AI provider key; set OPENROUTER_API_KEY, GROQ_API_KEY, CEREBRAS_API_KEY, or GH_MODELS_API_KEY")
 	}
 	for i := range records {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		default:
 		}
 		prompt := communityDigestPrompt(records[i])
@@ -1592,7 +1635,7 @@ func buildCommunityDigestRecords(ctx context.Context, cfg clickHouseQueryConfig,
 			response, err := ai.chat(prompt, model)
 			if err != nil {
 				if !allowFallback {
-					return nil, fmt.Errorf("digest %s AI summary: %w", records[i].DigestID, err)
+					return fmt.Errorf("digest %s AI summary: %w", records[i].DigestID, err)
 				}
 				records[i].Title = cleanCommunityDigestTitle(records[i].Title, records[i])
 				records[i].Summary = fallbackCommunityDigestSummary(records[i])
@@ -1617,7 +1660,7 @@ func buildCommunityDigestRecords(ctx context.Context, cfg clickHouseQueryConfig,
 		}
 		records[i].PayloadHash = communityDigestPayloadHash(records[i])
 	}
-	return records, nil
+	return nil
 }
 
 func filterMissingCommunityDigestRecords(cfg clickHouseQueryConfig, records []communityDigestRecord) ([]communityDigestRecord, error) {
@@ -1720,7 +1763,7 @@ func writeCommunityDigestPlan(path string, records []communityDigestRecord) erro
 	return nil
 }
 
-func fetchCommunityDigestSourceRows(cfg clickHouseQueryConfig, sinceDays int) ([]map[string]any, error) {
+func fetchCommunityDigestSourceRows(cfg clickHouseQueryConfig, sinceDays int, dateRange communityDigestDateRange) ([]map[string]any, error) {
 	allowed := splitCSV(envString("R_COMMUNITY_DIGEST_SOURCE_TYPES", "community_forum,qna_feed,social_tag,fediverse_group,organization_social"))
 	quoted := make([]string, 0, len(allowed))
 	for _, value := range allowed {
@@ -1746,10 +1789,14 @@ func fetchCommunityDigestSourceRows(cfg clickHouseQueryConfig, sinceDays int) ([
 			excludedWhere = fmt.Sprintf(" AND source_id NOT IN (%s)", strings.Join(quotedExcluded, ","))
 		}
 	}
-	sinceWhere := ""
-	if sinceDays >= 0 {
+	digestDay := "toDate(coalesce(original_published_at, collected_at))"
+	dateWhere := ""
+	if !dateRange.first.IsZero() {
+		digestDay = "toDate(coalesce(original_published_at, collected_at), 'Asia/Seoul')"
+		dateWhere = fmt.Sprintf(" AND %s BETWEEN toDate('%s') AND toDate('%s')", digestDay, dateRange.first.Format(time.DateOnly), dateRange.last.Format(time.DateOnly))
+	} else if sinceDays >= 0 {
 		cutoffDate := nowKST().AddDate(0, 0, -sinceDays).Format("2006-01-02")
-		sinceWhere = fmt.Sprintf(" AND toDate(coalesce(original_published_at, collected_at)) >= toDate(%s)", clickHouseQuoteString(cutoffDate))
+		dateWhere = fmt.Sprintf(" AND %s >= toDate(%s)", digestDay, clickHouseQuoteString(cutoffDate))
 	}
 	pubMedRedditWhere := `
   AND (
@@ -1772,7 +1819,7 @@ func fetchCommunityDigestSourceRows(cfg clickHouseQueryConfig, sinceDays int) ([
   )`
 	query := fmt.Sprintf(`
 SELECT
-    toString(toDate(coalesce(original_published_at, collected_at))) AS digest_date,
+    toString(%s) AS digest_date,
     external_id,
     source_id,
     source_name,
@@ -1795,7 +1842,7 @@ WHERE source_type IN (%s)
   %s
   %s
 ORDER BY digest_date DESC, source_type ASC, source_id ASC, published_at_text DESC, collected_at_text DESC, title ASC
-FORMAT JSONEachRow`, strings.Join(quoted, ","), excludedWhere, sinceWhere, pubMedRedditWhere)
+FORMAT JSONEachRow`, digestDay, strings.Join(quoted, ","), excludedWhere, dateWhere, pubMedRedditWhere)
 	return cfg.queryJSONEachRow(query)
 }
 
