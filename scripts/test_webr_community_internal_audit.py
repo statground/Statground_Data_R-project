@@ -320,6 +320,22 @@ class InternalCommunityAuditTest(unittest.TestCase):
         self.assertNotIn("a" * 64, out)
         db.assert_not_called()
 
+    def test_owner_metadata_reports_a_stale_workflow_pin_without_values(self) -> None:
+        manifest = {
+            "schema": "web-r.community.owner-inputs.v1", "source_sha": "0" * 40,
+            "sql_commit_sha": audit.runtime.SQL_SHA, "runner_name": audit.runtime.RUNNER_NAME,
+            "workflow_sha256": "a" * 64, "materializer_sha256": "b" * 64,
+            "reader_inventory_revision": 1,
+            "files": {name: "1" * 64 for name in audit.runtime.OWNER_FILES},
+        }
+        receipt = audit.owner_manifest_checks(manifest, "c" * 64, "b" * 64)
+        self.assertEqual([key for key, passed in receipt.items() if not passed], ["workflow_hash_matches"])
+        with mock.patch.object(audit, "read_owner_manifest_checks", return_value=receipt), mock.patch.object(audit.subprocess, "run") as db:
+            code, out, err = self.run_main("--owner-metadata")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out), {"status": "owner_metadata_only", **receipt})
+        db.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
