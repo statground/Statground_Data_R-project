@@ -75,3 +75,19 @@ class PublicRedditListingTest(unittest.TestCase):
                 collector.collect_reddit_subreddit(source)
             self.assertEqual(collector.items, [])
             self.assertEqual(collector.source_observed_latest_item_at, {})
+
+    def test_alternate_replaces_an_incomplete_origin_without_moving_source_dates(self):
+        collector, source = self.collector()
+        source["public_listing_fallback_origin"] = "https://alternate.example"
+        first = response(
+            self.url,
+            post("abc1", timestamp="Nov 25 2026, 02:20:00 UTC") + '<a href="?sort=new&amp;after=t3_abc1">next</a>',
+        )
+        alternate = response("https://alternate.example/r/rstats/new/", post("abc2"))
+        with patch.object(collector, "fetch", side_effect=[first, requests.ConnectionError(), alternate]) as fetch:
+            collector.collect_reddit_subreddit(source)
+
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [first.url, first.url + "?sort=new&after=t3_abc1", alternate.url])
+        self.assertEqual([item.external_id for item in collector.items], [make_external_id(self.source_id, "t3_abc2")])
+        self.assertEqual(collector.items[0].raw["listing_url"], alternate.url)
+        self.assertEqual(collector.source_observed_latest_item_at[self.source_id].isoformat(), "2026-11-24T11:20:00+09:00")
