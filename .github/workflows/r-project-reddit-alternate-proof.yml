@@ -1,0 +1,59 @@
+name: R Community alternate public listing proof
+
+on:
+  push:
+    tags: [webr-r-community-fallback-proof-20261212]
+
+permissions:
+  contents: read
+
+jobs:
+  read-sources:
+    if: github.event.created && github.ref == 'refs/tags/webr-r-community-fallback-proof-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify alternate public listings through the normal collector
+        env:
+          PYTHONPATH: scripts
+          STATGROUND_USER_AGENT: ${{ vars.STATGROUND_USER_AGENT || 'StatgroundRCollector/1.0 (+https://www.statground.net)' }}
+        run: |
+          python -m pip install -r scripts/requirements.txt
+          python - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          import requests
+          import yaml
+
+          from collect_r_sources import RSourceCollector
+          from validate_r_community_collection import DEFAULT_REQUIRED_SOURCE_IDS
+
+          reddit_ids = {'reddit:r/rstats', 'reddit:r/rprogramming'}
+          config = yaml.safe_load(Path('config/r_sources.yaml').read_text())
+          config['sources'] = [source for source in config['sources'] if source['id'] in DEFAULT_REQUIRED_SOURCE_IDS]
+          assert {source['id'] for source in config['sources']} == set(DEFAULT_REQUIRED_SOURCE_IDS)
+
+          class AlternateProbe(RSourceCollector):
+              def fetch(self, url, **kwargs):
+                  if urlparse(url).hostname == 'redlib.lorscapa.com':
+                      raise requests.ConnectionError('Primary disabled for this read-only alternate probe')
+                  return super().fetch(url, **kwargs)
+
+          collector = AlternateProbe(config, since_days=7, request_delay=0.8)
+          collector.session.trust_env = False
+          try:
+              collector.run()
+          finally:
+              collector.session.close()
+          counts = {source_id: collector.counts.get(source_id, 0) for source_id in DEFAULT_REQUIRED_SOURCE_IDS}
+          print(f'Observed normalized counts: {counts}')
+          assert not collector.errors and all(counts.values()), 'Required source collection is incomplete'
+          assert {urlparse(item.raw['listing_url']).hostname for item in collector.items if item.source_id in reddit_ids} == {'redlib.hbubli.cc'}
+          PY
