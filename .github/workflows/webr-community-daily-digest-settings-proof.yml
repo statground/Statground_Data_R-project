@@ -1,0 +1,42 @@
+name: Web-R Community Daily Digest Settings Proof
+
+on:
+  push:
+    tags: [webr-community-daily-digest-settings-proof-20261212]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.event.created &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check effective regular digest inputs
+        env:
+          LOOKBACK_DAYS: ${{ vars.R_COMMUNITY_DIGEST_SINCE_DAYS || vars.R_COMMUNITY_SINCE_DAYS || '7' }}
+          MISSING_ONLY: ${{ vars.R_COMMUNITY_DIGEST_MISSING_ONLY || 'true' }}
+          LATEST_PER_SOURCE: ${{ vars.R_COMMUNITY_DIGEST_LATEST_PER_SOURCE || (vars.R_COMMUNITY_DIGEST_MISSING_ONLY == 'false' && 'true' || 'false') }}
+          INSERT_CLICKHOUSE: ${{ vars.R_COMMUNITY_DIGEST_INSERT_CLICKHOUSE || 'true' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          try:
+              days = int(os.environ["LOOKBACK_DAYS"])
+          except ValueError:
+              raise SystemExit("Invalid effective daily digest lookback.") from None
+          proof = {
+              "lookback_days": days,
+              "missing_only": os.environ["MISSING_ONLY"].lower() == "true",
+              "latest_per_source": os.environ["LATEST_PER_SOURCE"].lower() == "true",
+              "insert_clickhouse": os.environ["INSERT_CLICKHOUSE"].lower() == "true",
+          }
+          print(json.dumps(proof, sort_keys=True))
+          if days < 1 or not proof["missing_only"] or proof["latest_per_source"] or not proof["insert_clickhouse"]:
+              raise SystemExit("The effective regular digest settings do not enable missing-date recovery.")
+          PY
