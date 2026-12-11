@@ -107,7 +107,7 @@ def endpoint_configs(values: list[str]) -> dict[str, Path]:
             root = ET.fromstring(payload)
         except ET.ParseError as exc:
             raise AuditError("DB client config is invalid XML") from exc
-        if root.tag != "clickhouse":
+        if root.tag not in {"clickhouse", "config"}:
             raise AuditError("DB client config has an unexpected root")
         hosts = root.findall("host")
         ports = root.findall("port")
@@ -241,7 +241,8 @@ def check_db(binary: Path, configs: dict[str, Path], deadline: float, per_call: 
             raise AuditError(f"{name} DB read failed")
 
 
-def check_readers(readers: list[dict[str, str]], deadline: float, per_call: float) -> None:
+def check_readers(readers: list[dict[str, str]], deadline: float, per_call: float) -> dict[str, tuple[Any, Any]]:
+    observations: dict[str, tuple[Any, Any]] = {}
     for reader in readers:
         nonce = str(uuid.uuid4())
         url = reader["url"] + "?" + urllib.parse.urlencode({"inventory_nonce": nonce})
@@ -285,36 +286,68 @@ def check_readers(readers: list[dict[str, str]], deadline: float, per_call: floa
             or value["inflight"] < 0
         ):
             raise AuditError("reader inventory GET did not prove a steady reader")
+        observations[reader["instance_id"]] = (value.get("reader_epoch_uuid"), value.get("serving_authority_sha256"))
+    return observations
+
+
+def check_stable_reader_authority(first: dict[str, tuple[Any, Any]], second: dict[str, tuple[Any, Any]]) -> None:
+    if len(first) < 2 or first != second:
+        raise AuditError("reader observations did not prove two or more stable epochs")
+    authority_hashes = set()
+    epochs = set()
+    for epoch, authority in first.values():
+        try:
+            epoch_uuid = uuid.UUID(epoch) if isinstance(epoch, str) else None
+        except ValueError:
+            epoch_uuid = None
+        if epoch_uuid is None or epoch_uuid.int == 0 or str(epoch_uuid) != epoch:
+            raise AuditError("reader observation did not report a valid epoch")
+        if not isinstance(authority, str) or not re.fullmatch(r"[0-9a-f]{64}", authority) or authority == "0" * 64:
+            raise AuditError("reader observation did not report a serving authority")
+        epochs.add(epoch)
+        authority_hashes.add(authority)
+    if len(epochs) != len(first) or len(authority_hashes) != 1:
+        raise AuditError("readers did not prove distinct epochs with the same serving authority")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--endpoint", action="append", required=True, help="name=/absolute/owner-only/client.xml")
+    parser.add_argument("--endpoint", action="append", default=[], help="name=/absolute/owner-only/client.xml")
     parser.add_argument("--reader-inventory", type=Path, help="required unless --db-only is set")
     parser.add_argument("--clickhouse-client", type=Path, default=Path("/usr/bin/clickhouse-client"))
     parser.add_argument("--timeout-seconds", type=float, default=5.0)
-    parser.add_argument("--db-only", action="store_true", help="skip reader GETs and report DB connectivity only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--db-only", action="store_true", help="skip reader GETs and report DB connectivity only")
+    mode.add_argument("--readers-only", action="store_true", help="skip native database connectivity checks")
+    parser.add_argument("--verify-stable-authority", action="store_true", help="repeat reader GETs and check stable epochs and shared serving authority")
     args = parser.parse_args(argv)
     try:
         if not 0 < args.timeout_seconds <= 10:
             raise AuditError("per-call timeout must be between 0 and 10 seconds")
-        configs = endpoint_configs(args.endpoint)
+        if args.db_only and args.verify_stable_authority:
+            raise AuditError("stable serving authority requires reader GETs")
+        configs = {} if args.readers_only else endpoint_configs(args.endpoint)
         readers: list[dict[str, str]] = []
         if not args.db_only:
             if args.reader_inventory is None:
                 raise AuditError("reader inventory is required for the full audit")
             readers = reader_inventory(args.reader_inventory)
         deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
-        check_db(args.clickhouse_client, configs, deadline, args.timeout_seconds)
+        if not args.readers_only:
+            check_db(args.clickhouse_client, configs, deadline, args.timeout_seconds)
         if not args.db_only:
-            check_readers(readers, deadline, args.timeout_seconds)
+            first = check_readers(readers, deadline, args.timeout_seconds)
+            if args.verify_stable_authority:
+                check_stable_reader_authority(first, check_readers(readers, deadline, args.timeout_seconds))
         result = {
-            "status": "db_connectivity_only" if args.db_only else "audit_pass",
+            "status": "db_connectivity_only" if args.db_only else "reader_connectivity_only" if args.readers_only else "audit_pass",
             "database_endpoint_count": len(configs),
             "reader_count": len(readers),
             "reader_get_checked": not args.db_only,
             "publication_ready": False,
         }
+        if args.verify_stable_authority:
+            result["stable_shared_authority"] = True
         print(json.dumps(result, sort_keys=True))
         return 0
     except AuditError as exc:
