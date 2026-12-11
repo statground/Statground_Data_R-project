@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import subprocess
@@ -335,6 +336,31 @@ class InternalCommunityAuditTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(json.loads(out), {"status": "owner_metadata_only", **receipt})
         db.assert_not_called()
+
+    def test_owner_bundle_digest_check_verifies_bytes_without_returning_contents(self) -> None:
+        manifest = {"files": {}}
+        for name in audit.runtime.OWNER_FILES:
+            content = f"private owner bytes for {name}".encode()
+            path = self.root / name
+            path.write_bytes(content)
+            path.chmod(0o600)
+            manifest["files"][name] = hashlib.sha256(content).hexdigest()
+        manifest_bytes = json.dumps(manifest).encode()
+        path = self.root / "manifest.json"
+        path.write_bytes(manifest_bytes)
+        path.chmod(0o600)
+
+        with mock.patch.object(audit.runtime, "OWNER_INPUT_DIR", self.root), mock.patch.object(
+            audit.runtime, "private_owner_directory", side_effect=lambda path: path.lstat()
+        ):
+            initial = audit.verify_owner_bundle_digests(manifest, manifest_bytes)
+            (self.root / "reader-tokens.json").write_bytes(b"changed")
+            changed = audit.verify_owner_bundle_digests(manifest, manifest_bytes)
+            self.assertTrue(all(initial.values()))
+            self.assertEqual([name for name, matched in changed.items() if not matched], ["reader-tokens.json"])
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(audit.AuditError, "bundle changed"):
+                audit.verify_owner_bundle_digests(manifest, manifest_bytes)
 
 
 if __name__ == "__main__":

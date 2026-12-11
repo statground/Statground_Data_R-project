@@ -1,0 +1,96 @@
+name: Web-R Community Backfill Admission
+
+on:
+  push:
+    tags: ["webr-community-backfill-admission-20261211"]
+
+permissions:
+  contents: read
+
+jobs:
+  writer-readback:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
+      github.event.created && github.ref == 'refs/tags/webr-community-backfill-admission-20261211'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      CH_DATABASE: Data_R_Community_Service
+      CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME: clickhouse-s1-r1
+    steps:
+      - name: Checkout exact diagnostic source
+        id: source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read replica pressure for the historical replay boundaries
+        env:
+          CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
+          CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
+          CH_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
+          CH_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
+          CH_SECURE: ${{ secrets.CH_SECURE || secrets.CLICKHOUSE_SECURE || 'false' }}
+          CLICKHOUSE_PRESSURE_GATE_TARGETS: >-
+            replica:Data_R_Community_Raw.r_community_item_raw_local,
+            replica:Data_R_Community_Service.r_community_item_current_local,
+            replica:Data_R_Community_Service.r_community_item_read_current_local,
+            replica:Data_R_Community_Service.r_community_daily_digest_local,
+            local:Data_R_Community_Log.r_project_direct_insert_outbox
+        run: python3 scripts/clickhouse_pressure_gate.py
+
+      - name: Check existing writer grants without inserting
+        if: always() && !cancelled() && steps.source.outcome == 'success'
+        env:
+          PYTHONPATH: scripts
+          CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
+          CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
+          CH_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
+          CH_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
+          CH_SECURE: ${{ secrets.CH_SECURE || secrets.CLICKHOUSE_SECURE || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          from clickhouse_http import build_clickhouse_url
+          from webr_community_internal_audit import HTTP_OPENER
+
+          user = os.environ.get("CH_USER", "")
+          password = os.environ.get("CH_PASSWORD", "")
+          if not user or not password:
+              raise SystemExit("Collector credential is unavailable.")
+          auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+          endpoint = build_clickhouse_url(os.environ, max_execution_time="8", max_threads="1")
+
+          def query(sql):
+              request = urllib.request.Request(endpoint, data=sql.encode(), headers={"Authorization": auth}, method="POST")
+              with HTTP_OPENER.open(request, timeout=12) as response:
+                  row = json.loads(response.read(2048))
+              if not isinstance(row, dict) or len(row) != 1:
+                  raise ValueError("Unexpected probe result.")
+              return next(iter(row.values()))
+
+          checks = {}
+          queries = {
+              "read_only_setting_disabled": "SELECT toUInt8(getSetting('readonly') = 0) AS allowed",
+              "raw_select": "CHECK GRANT SELECT ON Data_R_Community_Raw.r_community_item_raw",
+              "raw_insert": "CHECK GRANT INSERT ON Data_R_Community_Raw.r_community_item_raw",
+              "current_select": "CHECK GRANT SELECT ON Data_R_Community_Service.v_r_community_latest",
+              "digest_insert": "CHECK GRANT INSERT ON Data_R_Community_Service.r_community_daily_digest",
+          }
+          for name, statement in queries.items():
+              try:
+                  checks[name] = query(statement) == 1
+              except urllib.error.HTTPError as exc:
+                  checks[name] = f"http_{exc.code}"
+                  exc.close()
+              except (OSError, ValueError):
+                  checks[name] = "unverified"
+          print(json.dumps({"status": "grant_readback_only", **checks}, sort_keys=True))
+          raise SystemExit(0 if all(value is True for value in checks.values()) else 2)
+          PY

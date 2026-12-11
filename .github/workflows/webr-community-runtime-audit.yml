@@ -2,7 +2,7 @@ name: Web-R Community Runtime Audit
 
 on:
   push:
-    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211"]
+    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211", "webr-community-owner-digest-check-20261211"]
 
 permissions:
   contents: read
@@ -12,7 +12,8 @@ jobs:
     if: >-
       github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
       github.event.created && (github.ref == 'refs/tags/webr-community-operating-runtime-audit-20261211' ||
-      github.ref == 'refs/tags/webr-community-owner-history-readback-20261211')
+      github.ref == 'refs/tags/webr-community-owner-history-readback-20261211' ||
+      github.ref == 'refs/tags/webr-community-owner-digest-check-20261211')
     runs-on: [self-hosted, linux, x64, webr-community-publisher]
     environment: web-r-community-publication
     timeout-minutes: 5
@@ -43,6 +44,10 @@ jobs:
       - name: Compare stored manifest with its recorded workflow history
         if: github.ref == 'refs/tags/webr-community-owner-history-readback-20261211'
         run: python3 scripts/webr_community_internal_audit.py --owner-metadata --compare-reviewed-workflow
+
+      - name: Check private owner files against their reviewed digests
+        if: github.ref == 'refs/tags/webr-community-owner-digest-check-20261211'
+        run: python3 scripts/webr_community_internal_audit.py --owner-metadata --verify-owner-bundle-digests
 
       - name: Check runner, publisher inputs and steady readers
         if: steps.manifest.outputs.pins_match == 'true'

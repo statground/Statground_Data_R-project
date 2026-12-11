@@ -332,7 +332,7 @@ def owner_manifest_checks(manifest: dict[str, Any], workflow_sha: str, materiali
     }
 
 
-def read_owner_manifest_checks(*, include_history: bool = False) -> dict[str, Any]:
+def read_owner_manifest_checks(*, include_history: bool = False, verify_bundle_bytes: bool = False) -> dict[str, Any]:
     source = os.environ.get("GITHUB_SHA", "")
     if (os.geteuid() == 0 or not runtime.SHA40.fullmatch(source)
             or os.environ.get("RUNNER_NAME") != runtime.RUNNER_NAME
@@ -360,7 +360,7 @@ def read_owner_manifest_checks(*, include_history: bool = False) -> dict[str, An
     if not isinstance(manifest, dict):
         raise AuditError("owner manifest must be a JSON object")
     checks: dict[str, Any] = dict(owner_manifest_checks(manifest, hashes[workflow], hashes[materializer]))
-    if include_history:
+    if include_history or verify_bundle_bytes:
         reviewed = manifest.get("source_sha")
         history: dict[str, bool] = {}
         candidates = [("stored_workflow_matches_pre_hold", "611e524634a7326e28b0fa99bfd2582592bae273")]
@@ -377,7 +377,31 @@ def read_owner_manifest_checks(*, include_history: bool = False) -> dict[str, An
             else:
                 history[key] = hashlib.sha256(historical).hexdigest() == manifest.get("workflow_sha256")
         checks["history"] = history
+    if verify_bundle_bytes:
+        if not all(passed for key, passed in checks.items() if key not in {"workflow_hash_matches", "history"}):
+            raise AuditError("owner bundle digests require valid runtime metadata")
+        if not checks["history"].get("stored_workflow_matches_its_reviewed_source"):
+            raise AuditError("owner bundle digests require the reviewed workflow source")
+        checks["custody"] = verify_owner_bundle_digests(manifest, raw)
     return checks
+
+
+def verify_owner_bundle_digests(manifest: dict[str, Any], manifest_bytes: bytes) -> dict[str, bool]:
+    owner_dir = runtime.OWNER_INPUT_DIR
+    try:
+        before = runtime.private_owner_directory(owner_dir)
+        checks = {}
+        for name in runtime.OWNER_FILES:
+            content = runtime.private_owner_bytes(owner_dir / name, runtime.MAX_BUNDLE_BYTES)
+            checks[name] = hashlib.sha256(content).hexdigest() == manifest["files"][name]
+        after = runtime.private_owner_directory(owner_dir)
+        if ((before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns)
+                or runtime.private_owner_bytes(owner_dir / "manifest.json", 16 * 1024) != manifest_bytes):
+            raise AuditError("owner bundle changed during digest verification")
+        return checks
+    except (OSError, RuntimeError):
+        raise AuditError("owner bundle digest verification could not establish custody") from None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -391,12 +415,14 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--readers-only", action="store_true", help="skip native database connectivity checks")
     mode.add_argument("--owner-metadata", action="store_true", help="report manifest comparisons without reading private runtime bundles")
     parser.add_argument("--compare-reviewed-workflow", action="store_true", help="also compare the stored workflow pin to its reviewed and pre-hold Git sources")
+    parser.add_argument("--verify-owner-bundle-digests", action="store_true", help="check owner bundle bytes against reviewed digests without using credentials")
     parser.add_argument("--verify-stable-authority", action="store_true", help="repeat reader GETs and check stable epochs and shared serving authority")
     args = parser.parse_args(argv)
     try:
         if args.owner_metadata:
-            checks = read_owner_manifest_checks(include_history=args.compare_reviewed_workflow)
-            print(json.dumps({"status": "owner_metadata_only", **checks}, sort_keys=True))
+            checks = read_owner_manifest_checks(include_history=args.compare_reviewed_workflow, verify_bundle_bytes=args.verify_owner_bundle_digests)
+            status = "owner_digest_proof_only" if args.verify_owner_bundle_digests else "owner_metadata_only"
+            print(json.dumps({"status": status, **checks}, sort_keys=True))
             return 0
         if not 0 < args.timeout_seconds <= 10:
             raise AuditError("per-call timeout must be between 0 and 10 seconds")
