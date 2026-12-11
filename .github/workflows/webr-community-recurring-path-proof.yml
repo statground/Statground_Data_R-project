@@ -1,0 +1,19 @@
+name: Web-R Community Scheduled Collection Path Proof
+
+on:
+  push:
+    tags: [webr-community-collection-path-proof-20261212]
+
+permissions:
+  contents: write
+
+jobs:
+  collection:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.event.created &&
+      github.run_attempt == 1 && github.ref == 'refs/tags/webr-community-collection-path-proof-20261212'
+    uses: ./.github/workflows/r-project-all.yml
+    with:
+      scope: community
+      r_community_since_days: ${{ vars.R_COMMUNITY_SINCE_DAYS || '7' }}
+    secrets: inherit
