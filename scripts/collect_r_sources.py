@@ -2,8 +2,8 @@
 """
 Statground R-language source collector.
 
-No external API keys are required. The collector uses public RSS/Atom feeds,
-public HTML pages, and public no-auth endpoints where providers expose them.
+The collector uses public feeds and pages where providers expose them.
+Reddit collection uses a registered Reddit Data API OAuth client.
 
 Output: JSON Lines, one normalized item per line.
 """
@@ -56,6 +56,8 @@ DEFAULT_USER_AGENT = "StatgroundRCollector/1.0 (+https://www.statground.net)"
 DEFAULT_REDDIT_REQUEST_DELAY = 2.0
 DEFAULT_REDDIT_429_COOLDOWN = 12.0
 DEFAULT_REQUIRED_REDDIT_SOURCE_IDS = ("reddit:r/rstats", "reddit:r/rprogramming")
+REDDIT_TOKEN_URL = "https://www.reddit.com/api/v1/access_token"
+REDDIT_API_BASE = "https://oauth.reddit.com"
 
 
 @dataclass
@@ -85,6 +87,14 @@ class CollectorError(RuntimeError):
     pass
 
 
+class RedditRequestError(CollectorError):
+    pass
+
+
+class RedditTransientError(RedditRequestError):
+    pass
+
+
 class RSourceCollector:
     def __init__(self, config: dict[str, Any], since_days: int | None, request_delay: float) -> None:
         self.config = config
@@ -99,6 +109,12 @@ class RSourceCollector:
         self.started_at = dt.datetime.now(KST).isoformat(timespec="seconds")
         self.reddit_request_delay = env_float("R_COMMUNITY_REDDIT_REQUEST_DELAY", max(request_delay, DEFAULT_REDDIT_REQUEST_DELAY))
         self.reddit_429_cooldown = env_float("R_COMMUNITY_REDDIT_429_COOLDOWN", DEFAULT_REDDIT_429_COOLDOWN)
+        self.reddit_session = requests.Session()
+        self.reddit_session.trust_env = False
+        self.reddit_access_token = ""
+        self.reddit_token_expires_at = 0.0
+        self.reddit_token_failure = ""
+        self.reddit_user_agent = os.environ.get("R_COMMUNITY_REDDIT_USER_AGENT", "").strip()
         self.session = self._make_session()
         self.context = {
             "year": dt.datetime.now(KST).year,
@@ -163,7 +179,7 @@ class RSourceCollector:
                 if (
                     source_type == "reddit_subreddit"
                     and str(source_id or "").strip() not in required_reddit_source_ids()
-                    and is_transient_reddit_error(str(exc))
+                    and isinstance(exc, RedditTransientError)
                 ):
                     logging.warning("optional reddit source transient failed id=%s err=%s", source_id, exc)
                 else:
@@ -197,7 +213,7 @@ class RSourceCollector:
                 logging.info("skip required reddit retry id=%s reason=upstream_inactive_for_collection_window", source_id)
                 continue
             source_errors = [error for error in self.errors if error.get("source_id") == source_id]
-            if source_errors and not any(is_transient_reddit_error(str(error.get("message") or "")) for error in source_errors):
+            if source_errors and not any(error["error_type"] == "RedditTransientError" for error in source_errors):
                 continue
             for attempt in range(1, attempts + 1):
                 if self.reddit_429_cooldown > 0:
@@ -206,9 +222,17 @@ class RSourceCollector:
                 before = self.counts.get(source_id, 0)
                 try:
                     self.collect_reddit_subreddit(source)
-                except Exception as exc:  # noqa: BLE001
+                except RedditTransientError as exc:
                     logging.warning("required reddit retry failed id=%s attempt=%s err=%s", source_id, attempt, exc)
                     continue
+                except Exception as exc:  # noqa: BLE001 - a single source must not abort the collection
+                    self.errors = [error for error in self.errors if error.get("source_id") != source_id]
+                    self.errors.append(
+                        {"source_id": source_id, "source_type": source["type"],
+                         "error_type": type(exc).__name__, "message": str(exc)}
+                    )
+                    logging.warning("required reddit retry stopped id=%s err=%s", source_id, exc)
+                    break
                 if self.counts.get(source_id, 0) > before:
                     self.errors = [error for error in self.errors if error.get("source_id") != source_id]
                     break
@@ -414,110 +438,95 @@ class RSourceCollector:
                 )
         return result
 
+    def _reddit_request_json(
+        self, method: str, url: str, operation: str, *, headers: dict[str, str] | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        request_headers = {"User-Agent": self.reddit_user_agent, "Accept": "application/json"}
+        request_headers.update(headers or {})
+        time.sleep(self.reddit_request_delay)
+        try:
+            response = self.reddit_session.request(
+                method, url, headers=request_headers, timeout=25, allow_redirects=False, **kwargs
+            )
+        except requests.RequestException:
+            raise RedditTransientError(f"Reddit {operation} request failed") from None
+        if response.status_code != 200:
+            message = f"Reddit {operation} returned HTTP {response.status_code}"
+            if response.status_code == 429 or 500 <= response.status_code < 600:
+                raise RedditTransientError(message)
+            raise RedditRequestError(message)
+        try:
+            payload = response.json()
+        except ValueError:
+            raise RedditRequestError(f"Reddit {operation} returned invalid JSON") from None
+        if not isinstance(payload, dict):
+            raise RedditRequestError(f"Reddit {operation} returned an invalid response")
+        return payload
+
+    def _reddit_bearer(self) -> str:
+        if self.reddit_token_failure:
+            raise RedditRequestError(self.reddit_token_failure)
+        if self.reddit_access_token and time.monotonic() < self.reddit_token_expires_at:
+            return self.reddit_access_token
+        client_id = os.environ.get("R_COMMUNITY_REDDIT_CLIENT_ID", "").strip()
+        client_secret = os.environ.get("R_COMMUNITY_REDDIT_CLIENT_SECRET", "").strip()
+        if not client_id or not client_secret or not self.reddit_user_agent:
+            raise RedditRequestError("Reddit OAuth requires a registered client and Reddit User-Agent")
+        if (
+            not re.fullmatch(r"[!-~]+", client_id)
+            or not re.fullmatch(r"[!-~]+", client_secret)
+            or not re.fullmatch(r"[ -~]+", self.reddit_user_agent)
+        ):
+            raise RedditRequestError("Reddit OAuth client or User-Agent has an invalid format")
+        try:
+            payload = self._reddit_request_json(
+                "POST", REDDIT_TOKEN_URL, "OAuth",
+                auth=(client_id, client_secret), data={"grant_type": "client_credentials"},
+            )
+            token = payload.get("access_token")
+            token_type = payload.get("token_type")
+            lifetime = payload.get("expires_in")
+            if (
+                not isinstance(token, str)
+                or not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token)
+                or not isinstance(token_type, str)
+                or token_type.lower() != "bearer"
+                or type(lifetime) is not int
+                or lifetime <= 0
+            ):
+                raise RedditRequestError("Reddit OAuth returned an invalid token response")
+        except RedditTransientError:
+            raise
+        except RedditRequestError as exc:
+            self.reddit_token_failure = str(exc)
+            raise
+        self.reddit_access_token = token
+        self.reddit_token_expires_at = time.monotonic() + max(0, lifetime - 30)
+        return token
+
     def collect_reddit_subreddit(self, source: dict[str, Any]) -> None:
-        configured_subreddit = str(source["subreddit"]).strip()
-        subreddit = normalize_subreddit_name(configured_subreddit)
-        if not subreddit:
-            raise CollectorError("reddit_subreddit requires a subreddit name")
+        subreddit = normalize_subreddit_name(source["subreddit"])
+        if not re.fullmatch(r"[A-Za-z0-9_]+", subreddit):
+            raise RedditRequestError("reddit_subreddit requires a valid subreddit name")
         limit = int(source.get("limit", source.get("max_items", 100)))
         source_id = source.get("id") or f"reddit:r/{subreddit}"
         source_url = f"https://www.reddit.com/r/{subreddit}/"
-        rss_urls = [
-            f"https://www.reddit.com/r/{subreddit}/new/.rss?limit={limit}",
-            f"https://old.reddit.com/r/{subreddit}/new/.rss?limit={limit}",
-        ]
-        collected = 0
-        last_error: Exception | None = None
-        rss_first = env_bool("R_COMMUNITY_REDDIT_RSS_FIRST", True)
-        is_required_source = source_id in required_reddit_source_ids()
-        if rss_first:
-            collected, last_error, rss_reachable = self._collect_reddit_rss_urls(
-                source,
-                source_id,
-                source_url,
-                subreddit,
-                configured_subreddit,
-                rss_urls,
-                is_required_source=is_required_source,
-            )
-            if collected or rss_reachable:
-                return
-            if last_error and not is_required_source and is_transient_reddit_error(str(last_error)):
-                raise last_error
-
-        if source.get("json_fallback", True):
-            try:
-                collected = self._collect_reddit_json(source, source_id, source_url, subreddit, limit)
-                if collected:
-                    return
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                self._cooldown_after_reddit_429(exc, subreddit, is_required_source=is_required_source)
-                logging.warning("reddit json failed subreddit=%s err=%s", subreddit, exc)
-
-        if not rss_first:
-            collected, last_error, rss_reachable = self._collect_reddit_rss_urls(
-                source,
-                source_id,
-                source_url,
-                subreddit,
-                configured_subreddit,
-                rss_urls,
-                is_required_source=is_required_source,
-            )
-            if collected or rss_reachable:
-                return
-
-        if last_error:
-            raise last_error
-
-    def _collect_reddit_rss_urls(
-        self,
-        source: dict[str, Any],
-        source_id: str,
-        source_url: str,
-        subreddit: str,
-        configured_subreddit: str,
-        rss_urls: list[str],
-        *,
-        is_required_source: bool,
-    ) -> tuple[int, Exception | None, bool]:
-        collected = 0
-        last_error: Exception | None = None
-        for rss_url in rss_urls:
-            try:
-                feed_items = self._parse_feed_url(
-                    rss_url,
-                    source=source,
-                    source_id=source_id,
-                    source_url=source_url,
-                    min_delay=self.reddit_request_delay,
-                )
-                for item in feed_items:
-                    # Reddit Atom entries may include HTML tables; keep plain text only.
-                    item.platform = "reddit"
-                    item.tags.append(f"r/{subreddit}")
-                    item.raw["configured_subreddit"] = configured_subreddit
-                    item.raw["normalized_subreddit"] = subreddit
-                    item.raw["subreddit"] = subreddit
-                    self.add_item(item)
-                    collected += 1
-                return collected, None, True
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                self._cooldown_after_reddit_429(exc, subreddit, is_required_source=is_required_source)
-                logging.warning("reddit rss failed subreddit=%s url=%s err=%s", subreddit, rss_url, exc)
-                if not is_required_source and is_transient_reddit_error(str(exc)):
-                    return collected, last_error, False
-        return collected, last_error, False
-
-    def _collect_reddit_json(self, source: dict[str, Any], source_id: str, source_url: str, subreddit: str, limit: int) -> int:
-        url = f"https://www.reddit.com/r/{subreddit}/new.json?limit={limit}"
-        response = self.fetch(url, accept="application/json", min_delay=self.reddit_request_delay)
-        data = response.json()
-        collected = 0
-        for child in data.get("data", {}).get("children", []):
-            post = child.get("data", {})
+        listing = self._reddit_request_json(
+            "GET", f"{REDDIT_API_BASE}/r/{subreddit}/new", "listing",
+            params={"limit": min(100, max(1, limit)), "raw_json": 1},
+            headers={"Authorization": f"Bearer {self._reddit_bearer()}"},
+        )
+        data = listing.get("data")
+        children = data.get("children") if isinstance(data, dict) else None
+        if listing.get("kind") != "Listing" or not isinstance(children, list):
+            raise RedditRequestError("Reddit returned an invalid subreddit listing")
+        posts = []
+        for child in children:
+            post = child.get("data") if isinstance(child, dict) else None
+            if not isinstance(post, dict) or normalize_subreddit_name(post.get("subreddit")).lower() != subreddit.lower():
+                raise RedditRequestError("Reddit listing contained a post from a different or missing subreddit")
+            posts.append(post)
+        for post in posts:
             permalink = post.get("permalink")
             canonical_url = urljoin("https://www.reddit.com", permalink) if permalink else post.get("url") or source_url
             haystack = "\n".join(
@@ -550,7 +559,7 @@ class RSourceCollector:
                 language=source.get("language"),
                 tags=[f"r/{subreddit}", "reddit"],
                 raw={
-                    "collector": "reddit_json_noauth",
+                    "collector": "reddit_oauth",
                     "configured_subreddit": source.get("subreddit"),
                     "normalized_subreddit": subreddit,
                     "subreddit": subreddit,
@@ -586,8 +595,6 @@ class RSourceCollector:
             )
             item.platform = "reddit"
             self.add_item(item)
-            collected += 1
-        return collected
 
     def record_source_observed_item_at(self, source_id: str, value: str | None) -> None:
         parsed = parse_datetime(value)
@@ -604,19 +611,6 @@ class RSourceCollector:
         started = parse_datetime(self.started_at) or dt.datetime.now(KST)
         cutoff = started.astimezone(dt.timezone.utc) - dt.timedelta(days=float(self.since_days))
         return observed.astimezone(dt.timezone.utc) < cutoff
-
-    def _cooldown_after_reddit_429(self, exc: Exception, subreddit: str, *, is_required_source: bool) -> None:
-        if self.reddit_429_cooldown <= 0:
-            return
-        message = str(exc).lower()
-        response = getattr(exc, "response", None)
-        status_code = getattr(response, "status_code", None)
-        if status_code != 429 and not is_transient_reddit_error(message):
-            return
-        if not is_required_source:
-            return
-        logging.warning("reddit rate limited subreddit=%s cooldown=%.1fs", subreddit, self.reddit_429_cooldown)
-        time.sleep(self.reddit_429_cooldown)
 
     def collect_mastodon_tag(self, source: dict[str, Any]) -> None:
         tag = source["tag"].strip().lstrip("#")
@@ -1884,19 +1878,6 @@ def prioritize_required_reddit_sources(sources: list[Any]) -> list[Any]:
         return (1, index)
 
     return [source for _, source in sorted(indexed, key=priority)]
-
-
-def is_transient_reddit_error(message: str) -> bool:
-    lowered = str(message or "").lower()
-    return (
-        "429" in lowered
-        or "too many" in lowered
-        or "temporarily unavailable" in lowered
-        or "503" in lowered
-        or "403" in lowered
-        or "blocked" in lowered
-        or "forbidden" in lowered
-    )
 
 
 def json_safe(value: Any) -> Any:

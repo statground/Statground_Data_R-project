@@ -137,7 +137,6 @@ sources:
     subreddit: rstats
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, rstats, reddit]
 
@@ -149,7 +148,6 @@ sources:
     subreddit: RStudio
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, RStudio, Posit, reddit]
 
@@ -161,7 +159,6 @@ sources:
     subreddit: Rlanguage
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, R language, reddit]
 
@@ -173,7 +170,6 @@ sources:
     subreddit: rprogramming
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, R programming, reddit]
 
@@ -185,7 +181,6 @@ sources:
     subreddit: rshiny
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, Shiny, reddit]
 
@@ -197,7 +192,6 @@ sources:
     subreddit: quarto
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, Quarto, reddit]
 
@@ -209,7 +203,6 @@ sources:
     subreddit: tidymodels
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, tidymodels, reddit]
 
@@ -221,7 +214,6 @@ sources:
     subreddit: rstatsmemes
     limit: 100
     max_items: 100
-    json_fallback: true
     language: en
     tags: [R, rstats, memes, reddit]
 
@@ -236,7 +228,6 @@ sources:
     subreddit: librarians
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: &pubmed_reddit_item_regex 'PubMed|MEDLINE|PubMed Central|\bPMC\b|\bNCBI\b|\bNLM\b|(?-i:\bMeSH\b)|E[- ]utilities|\bEntrez\b|literature search|literature review|systematic review|scoping review|search strateg|evidence synthesis|biomedical literature|medical librarian|clinical literature|database search'
     language: en
     tags: [PubMed, MEDLINE, MeSH, librarians, literature-search, reddit]
@@ -249,7 +240,6 @@ sources:
     subreddit: research
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, research, literature-search, systematic-review, reddit]
@@ -262,7 +252,6 @@ sources:
     subreddit: bioinformatics
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, NCBI, Entrez, bioinformatics, literature-mining, reddit]
@@ -275,7 +264,6 @@ sources:
     subreddit: labrats
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, lab-research, literature-search, reddit]
@@ -288,7 +276,6 @@ sources:
     subreddit: AskAcademia
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, academia, literature-search, systematic-review, reddit]
@@ -301,7 +288,6 @@ sources:
     subreddit: medicine
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, medicine, clinical-literature, evidence-based-medicine, reddit]
@@ -314,7 +300,6 @@ sources:
     subreddit: pharmacy
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, pharmacy, clinical-literature, evidence-based-medicine, reddit]
@@ -327,7 +312,6 @@ sources:
     subreddit: DataHoarder
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, NLM, archive, data-preservation, reddit]
@@ -340,7 +324,6 @@ sources:
     subreddit: healthIT
     limit: 100
     max_items: 100
-    json_fallback: true
     item_include_regex: *pubmed_reddit_item_regex
     language: en
     tags: [PubMed, healthIT, biomedical-data, literature-search, reddit]

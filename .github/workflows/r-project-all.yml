@@ -553,6 +553,10 @@ jobs:
         env:
           STATGROUND_USER_AGENT: ${{ vars.STATGROUND_USER_AGENT || 'StatgroundRCollector/1.0 (+https://www.statground.net)' }}
           R_COMMUNITY_REQUEST_DELAY: ${{ vars.R_COMMUNITY_REQUEST_DELAY || '0.5' }}
+          R_COMMUNITY_REQUIRED_SOURCE_IDS: ${{ vars.R_COMMUNITY_REQUIRED_SOURCE_IDS || '' }}
+          R_COMMUNITY_REDDIT_CLIENT_ID: ${{ secrets.R_COMMUNITY_REDDIT_CLIENT_ID }}
+          R_COMMUNITY_REDDIT_CLIENT_SECRET: ${{ secrets.R_COMMUNITY_REDDIT_CLIENT_SECRET }}
+          R_COMMUNITY_REDDIT_USER_AGENT: ${{ vars.R_COMMUNITY_REDDIT_USER_AGENT }}
         run: |
           python scripts/collect_r_sources.py \
             --config config/r_sources.yaml \
