@@ -1721,7 +1721,7 @@ func writeCommunityDigestPlan(path string, records []communityDigestRecord) erro
 }
 
 func fetchCommunityDigestSourceRows(cfg clickHouseQueryConfig, sinceDays int) ([]map[string]any, error) {
-	allowed := splitCSV(envString("R_COMMUNITY_DIGEST_SOURCE_TYPES", "community_forum,qna_feed,social_tag,fediverse_group"))
+	allowed := splitCSV(envString("R_COMMUNITY_DIGEST_SOURCE_TYPES", "community_forum,qna_feed,social_tag,fediverse_group,organization_social"))
 	quoted := make([]string, 0, len(allowed))
 	for _, value := range allowed {
 		value = strings.TrimSpace(value)
@@ -2024,7 +2024,8 @@ func communityDigestFallbackTitle(record communityDigestRecord) string {
 		return "R 질문 해결 사례"
 	case sourceType == "community_forum" || strings.Contains(platform, "posit"):
 		return "R 사용 문의 정리"
-	case sourceType == "social_tag" || sourceType == "fediverse_group" || strings.Contains(platform, "mastodon"):
+	case sourceType == "social_tag" || sourceType == "fediverse_group" ||
+		sourceType == "organization_social" || strings.Contains(platform, "mastodon"):
 		return "R 커뮤니티 활동 정리"
 	default:
 		return "R 커뮤니티 주요 토픽"

@@ -318,16 +318,20 @@ class RSourceCollector:
         feed_title = getattr(feed, "title", None)
         result: list[NormalizedItem] = []
         max_items = int(source.get("max_items", 200))
-        emit_feed_item = bool(source.get("emit_feed_item", not bool(source.get("expand_entry_links", False))))
+        feed_link_only = bool(source.get("feed_link_only", False))
+        expand_entry_links = not feed_link_only and bool(source.get("expand_entry_links", False))
+        emit_feed_item = bool(source.get("emit_feed_item", not expand_entry_links))
         for entry in parsed.entries[:max_items]:
             link = entry.get("link") or entry.get("id") or url
             title = html_to_text(entry.get("title") or link)
-            summary = entry_summary(entry)
+            summary = None if feed_link_only else entry_summary(entry)
             haystack = f"{title}\n{summary or ''}\n{link}"
             if not source_item_allowed(source, haystack):
                 continue
             native_id = entry.get("id") or entry.get("guid") or link
             published_at = entry_datetime(entry)
+            if feed_link_only and (not entry.get("link") or not published_at):
+                continue
             self.record_source_observed_item_at(source_id, published_at)
             if self.since_days is not None and published_at:
                 parsed_at = parse_datetime(published_at)
@@ -338,27 +342,32 @@ class RSourceCollector:
             raw = {
                 "collector": "rss",
                 "feed_url": url,
-                "feed_title": feed_title,
-                "feed_link": feed.get("link"),
-                "feed_subtitle": html_to_text(feed.get("subtitle")),
-                "feed_language": feed.get("language"),
-                "feed_updated": feed.get("updated"),
-                "feed_updated_parsed": struct_time_to_iso(feed.get("updated_parsed")) if feed.get("updated_parsed") else None,
                 "entry_id": native_id,
                 "link": link,
                 "published": entry.get("published"),
                 "updated": entry.get("updated"),
-                "author": entry.get("author"),
-                "author_detail": json_safe(entry.get("author_detail") or {}),
-                "tags": tags,
-                "title_detail": json_safe(entry.get("title_detail") or {}),
-                "summary_detail": json_safe(entry.get("summary_detail") or {}),
-                "links": json_safe(entry.get("links") or []),
-                "enclosures": json_safe(entry.get("enclosures") or []),
-                "media_content": json_safe(entry.get("media_content") or []),
-                "media_thumbnail": json_safe(entry.get("media_thumbnail") or []),
-                "content": json_safe(entry.get("content") or []),
             }
+            if not feed_link_only:
+                raw.update(
+                    {
+                        "feed_title": feed_title,
+                        "feed_link": feed.get("link"),
+                        "feed_subtitle": html_to_text(feed.get("subtitle")),
+                        "feed_language": feed.get("language"),
+                        "feed_updated": feed.get("updated"),
+                        "feed_updated_parsed": struct_time_to_iso(feed.get("updated_parsed")) if feed.get("updated_parsed") else None,
+                        "author": entry.get("author"),
+                        "author_detail": json_safe(entry.get("author_detail") or {}),
+                        "tags": tags,
+                        "title_detail": json_safe(entry.get("title_detail") or {}),
+                        "summary_detail": json_safe(entry.get("summary_detail") or {}),
+                        "links": json_safe(entry.get("links") or []),
+                        "enclosures": json_safe(entry.get("enclosures") or []),
+                        "media_content": json_safe(entry.get("media_content") or []),
+                        "media_thumbnail": json_safe(entry.get("media_thumbnail") or []),
+                        "content": json_safe(entry.get("content") or []),
+                    }
+                )
             if emit_feed_item:
                 korean_meta = rss_package_display_metadata(source_id, source.get("name") or source_id, title, summary)
                 result.append(
@@ -373,14 +382,14 @@ class RSourceCollector:
                         summary=summary,
                         summary_ko=korean_meta.get("summary_ko"),
                         content_ko=korean_meta.get("content_ko"),
-                        author=entry.get("author"),
+                        author=None if feed_link_only else entry.get("author"),
                         published_at=published_at,
                         language=entry.get("language") or source.get("language"),
                         tags=tags,
                         raw=raw,
                     )
                 )
-            if source.get("expand_entry_links", False):
+            if expand_entry_links:
                 entry_html = entry_html_value(entry)
                 if not entry_html:
                     continue
