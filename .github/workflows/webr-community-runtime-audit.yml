@@ -2,7 +2,7 @@ name: Web-R Community Runtime Audit
 
 on:
   push:
-    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211", "webr-community-owner-digest-check-20261211", "webr-community-held-reader-proof-20261212", "webr-community-held-native-lease-proof-20261212", "webr-community-held-recovered-alias-proof-20261212", "webr-community-held-full-http-pressure-20261212"]
+    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211", "webr-community-owner-digest-check-20261211", "webr-community-held-reader-proof-20261212", "webr-community-held-native-lease-proof-20261212", "webr-community-held-recovered-alias-proof-20261212", "webr-community-held-full-http-pressure-20261212", "webr-community-held-q1-binding-20261212"]
 
 permissions:
   contents: read
@@ -17,7 +17,8 @@ jobs:
       github.ref == 'refs/tags/webr-community-held-reader-proof-20261212' ||
       github.ref == 'refs/tags/webr-community-held-native-lease-proof-20261212' ||
       github.ref == 'refs/tags/webr-community-held-recovered-alias-proof-20261212' ||
-      github.ref == 'refs/tags/webr-community-held-full-http-pressure-20261212')
+      github.ref == 'refs/tags/webr-community-held-full-http-pressure-20261212' ||
+      github.ref == 'refs/tags/webr-community-held-q1-binding-20261212')
     runs-on: [self-hosted, linux, x64, webr-community-publisher]
     environment: web-r-community-publication
     timeout-minutes: 7
@@ -28,6 +29,62 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Compare live owner metadata with the retained prelease source binding
+        if: github.ref == 'refs/tags/webr-community-held-q1-binding-20261212'
+        run: |
+          PYTHONPATH=scripts python3 - <<'PY'
+          import ast
+          import hashlib
+          import json
+          import subprocess
+
+          from webr_community_internal_audit import (
+              PUBLISHER_MATERIALIZER,
+              PUBLISHER_WORKFLOW,
+              checked_owner_manifest,
+              runtime,
+          )
+
+          source = "c65289fb8a2606e7228a1ce2ab71f63af7c13afd"
+          sql = "6ef76aa0586dbcd212722040a958d6a091b00160"
+          root, _, body, manifest = checked_owner_manifest()
+
+          def frozen(path):
+              return subprocess.check_output(
+                  ["git", "-C", str(root), "show", f"{source}:{path}"],
+                  stderr=subprocess.DEVNULL, timeout=8,
+              )
+
+          try:
+              workflow = frozen(PUBLISHER_WORKFLOW)
+          except subprocess.CalledProcessError:
+              subprocess.run(
+                  ["git", "-C", str(root), "fetch", "--no-tags", "origin", source],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=True,
+              )
+              workflow = frozen(PUBLISHER_WORKFLOW)
+          selection = ast.parse(frozen("scripts/webr_community_prelease_selection.py")).body[-1]
+          inert = isinstance(selection, ast.Assign) and isinstance(selection.value, ast.Constant) and selection.value.value is None
+          directory = runtime.OWNER_INPUT_DIR
+          runtime.private_owner_directory(directory)
+          if runtime.private_owner_bytes(directory / "manifest.json", 16 * 1024) != body:
+              raise SystemExit("Owner metadata changed during the read.")
+          print(json.dumps({
+              "status": "held_prelease_binding_readback",
+              "active_manifest_schema": manifest.get("schema") if manifest.get("schema") in (
+                  "web-r.community.owner-inputs.v1", "web-r.community.owner-inputs.v2",
+              ) else "unknown",
+              "active_manifest_has_runtime_metadata": "prelease_runtime_proof" in manifest,
+              "owner_runtime_bundle_exists": (directory / "prelease-runtime-proof.json").is_file(),
+              "data_source_matches": manifest["source_sha"] == source,
+              "sql_source_matches": manifest["sql_commit_sha"] == sql,
+              "workflow_matches": manifest["workflow_sha256"] == hashlib.sha256(workflow).hexdigest(),
+              "materializer_matches": manifest["materializer_sha256"] == hashlib.sha256(frozen(PUBLISHER_MATERIALIZER)).hexdigest(),
+              "reviewed_source_selector_is_none": inert,
+              "publication_ready": False,
+          }, sort_keys=True))
+          PY
 
       - name: Compare owner manifest to the exact operating publisher
         if: github.ref == 'refs/tags/webr-community-operating-runtime-audit-20261211'
