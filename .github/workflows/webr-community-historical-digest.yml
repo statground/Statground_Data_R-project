@@ -1,0 +1,105 @@
+name: Web-R Community Historical Digest
+
+on:
+  push:
+    tags: ["webr-community-historical-digest-20261212"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webr-community-historical-digest-20261212
+  cancel-in-progress: false
+
+jobs:
+  digest:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
+      github.event.created && github.ref == 'refs/tags/webr-community-historical-digest-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 48
+    env:
+      CH_DATABASE: Data_R_Community_Service
+      CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME: clickhouse-s1-r1
+      CLICKHOUSE_PRESSURE_GATE_TARGETS: >-
+        replica:Data_R_Community_Service.r_community_daily_digest_local,
+        local:Data_R_Community_Log.r_project_direct_insert_outbox
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build the existing digest writer
+        run: go build -o "$RUNNER_TEMP/rproject-collector" ./cmd/rproject-collector
+
+      - name: Fill bounded KST digest windows and verify exact published IDs
+        env:
+          CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
+          CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
+          CH_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
+          CH_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
+          CH_SECURE: ${{ secrets.CH_SECURE || secrets.CLICKHOUSE_SECURE || 'false' }}
+          CH_PROTOCOL: ${{ secrets.CH_PROTOCOL || secrets.CLICKHOUSE_PROTOCOL || 'http' }}
+          CH_TIMEOUT: ${{ vars.R_COMMUNITY_DIGEST_CH_TIMEOUT || '180' }}
+          R_COMMUNITY_DIGEST_SOURCE_TYPES: ${{ vars.R_COMMUNITY_DIGEST_SOURCE_TYPES || 'community_forum,qna_feed,social_tag,fediverse_group,organization_social' }}
+          R_COMMUNITY_DIGEST_EXCLUDED_SOURCE_IDS: ${{ vars.R_COMMUNITY_DIGEST_EXCLUDED_SOURCE_IDS || 'mastodon:group:rstats' }}
+          R_COMMUNITY_DIGEST_ITEMS_PER_DIGEST: ${{ vars.R_COMMUNITY_DIGEST_ITEMS_PER_DIGEST || '80' }}
+          R_COMMUNITY_DIGEST_MODEL: ${{ vars.R_COMMUNITY_DIGEST_MODEL || vars.MASTODON_TRANSLATION_MODEL || vars.RBLOGGER_TRANSLATION_MODEL || 'google/gemini-2.5-flash-lite' }}
+          R_COMMUNITY_DIGEST_TRANSIENT_FAIL_OPEN: "false"
+          RPROJECT_CLICKHOUSE_CHUNK_SIZE: "1"
+          RPROJECT_CLICKHOUSE_ATTEMPTS: ${{ vars.R_COMMUNITY_DIGEST_CLICKHOUSE_ATTEMPTS || '4' }}
+          RPROJECT_CLICKHOUSE_BACKOFF_SECONDS: ${{ vars.R_COMMUNITY_DIGEST_CLICKHOUSE_BACKOFF_SECONDS || '3' }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          GH_MODELS_API_KEY: ${{ secrets.GH_MODELS_API_KEY }}
+        run: |
+          umask 077
+          writer="$RUNNER_TEMP/rproject-collector"
+          dir=$(mktemp -d)
+          trap 'rm -f -- "$dir"/*.json "$dir"/*.log; rmdir -- "$dir"' EXIT
+          "$writer" community-digest --from-date 2026-11-23 --through-date 2026-12-11 \
+            --plan-only --plan-output "$dir/before.json"
+          python3 - "$dir/before.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          plan = json.loads(Path(sys.argv[1]).read_text())
+          dates = sorted({r["digest_date"] for r in plan["records"]})
+          print(json.dumps({"historical_missing_groups_before": plan["record_count"], "dates": dates}))
+          PY
+          while read -r first last; do
+            python3 scripts/clickhouse_pressure_gate.py
+            "$writer" community-digest --from-date "$first" --through-date "$last" \
+              --missing-only=true --insert-clickhouse=true --publish-kafka=false \
+              --plan-output "$dir/$first.json" | tee "$dir/$first.log"
+            if grep -q 'digest_deferred=true' "$dir/$first.log"; then
+              echo "Historical digest deferred for $first through $last."
+              exit 1
+            fi
+            python3 scripts/wait_r_community_ingestion.py digest \
+              --digest-output "$dir/$first.log" --plan "$dir/$first.json" \
+              --attempts 16 --sleep 8
+          done <<'DATES'
+          2026-11-23 2026-11-25
+          2026-11-26 2026-11-28
+          2026-11-29 2026-12-01
+          2026-12-02 2026-12-04
+          2026-12-05 2026-12-07
+          2026-12-08 2026-12-11
+          DATES
+          "$writer" community-digest --from-date 2026-11-23 --through-date 2026-12-11 \
+            --plan-only --plan-output "$dir/after.json"
+          python3 - "$dir/after.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+
+          plan = json.loads(Path(sys.argv[1]).read_text())
+          print(json.dumps({"historical_missing_groups_after": plan["record_count"]}))
+          raise SystemExit(0 if plan["record_count"] == 0 else 1)
+          PY
