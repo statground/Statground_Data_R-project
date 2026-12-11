@@ -2,7 +2,7 @@ name: Web-R Community Runtime Audit
 
 on:
   push:
-    tags: ["webr-community-operating-runtime-audit-20261211"]
+    tags: ["webr-community-operating-runtime-audit-20261211", "webr-community-owner-history-readback-20261211"]
 
 permissions:
   contents: read
@@ -11,7 +11,8 @@ jobs:
   audit:
     if: >-
       github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
-      github.event.created && github.ref == 'refs/tags/webr-community-operating-runtime-audit-20261211'
+      github.event.created && (github.ref == 'refs/tags/webr-community-operating-runtime-audit-20261211' ||
+      github.ref == 'refs/tags/webr-community-owner-history-readback-20261211')
     runs-on: [self-hosted, linux, x64, webr-community-publisher]
     environment: web-r-community-publication
     timeout-minutes: 5
@@ -24,6 +25,7 @@ jobs:
           persist-credentials: false
 
       - name: Compare owner manifest to the exact operating publisher
+        if: github.ref == 'refs/tags/webr-community-operating-runtime-audit-20261211'
         id: manifest
         run: |
           metadata="$(python3 scripts/webr_community_internal_audit.py --owner-metadata)"
@@ -37,6 +39,10 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
               print("pins_match=" + str(bool(checks) and all(value is True for value in checks)).lower(), file=output)
           PY
+
+      - name: Compare stored manifest with its recorded workflow history
+        if: github.ref == 'refs/tags/webr-community-owner-history-readback-20261211'
+        run: python3 scripts/webr_community_internal_audit.py --owner-metadata --compare-reviewed-workflow
 
       - name: Check runner, publisher inputs and steady readers
         if: steps.manifest.outputs.pins_match == 'true'

@@ -332,7 +332,7 @@ def owner_manifest_checks(manifest: dict[str, Any], workflow_sha: str, materiali
     }
 
 
-def read_owner_manifest_checks() -> dict[str, bool]:
+def read_owner_manifest_checks(*, include_history: bool = False) -> dict[str, Any]:
     source = os.environ.get("GITHUB_SHA", "")
     if (os.geteuid() == 0 or not runtime.SHA40.fullmatch(source)
             or os.environ.get("RUNNER_NAME") != runtime.RUNNER_NAME
@@ -359,7 +359,25 @@ def read_owner_manifest_checks() -> dict[str, bool]:
         raise AuditError("owner manifest metadata is unavailable or invalid") from None
     if not isinstance(manifest, dict):
         raise AuditError("owner manifest must be a JSON object")
-    return owner_manifest_checks(manifest, hashes[workflow], hashes[materializer])
+    checks: dict[str, Any] = dict(owner_manifest_checks(manifest, hashes[workflow], hashes[materializer]))
+    if include_history:
+        reviewed = manifest.get("source_sha")
+        history: dict[str, bool] = {}
+        candidates = [("stored_workflow_matches_pre_hold", "611e524634a7326e28b0fa99bfd2582592bae273")]
+        if isinstance(reviewed, str) and runtime.SHA40.fullmatch(reviewed):
+            candidates.append(("stored_workflow_matches_its_reviewed_source", reviewed))
+        for key, commit in candidates:
+            try:
+                historical = subprocess.check_output(
+                    ["git", "-C", str(root), "show", commit + ":" + workflow],
+                    stderr=subprocess.DEVNULL, timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                history[key] = False
+            else:
+                history[key] = hashlib.sha256(historical).hexdigest() == manifest.get("workflow_sha256")
+        checks["history"] = history
+    return checks
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -372,11 +390,13 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--db-only", action="store_true", help="skip reader GETs and report DB connectivity only")
     mode.add_argument("--readers-only", action="store_true", help="skip native database connectivity checks")
     mode.add_argument("--owner-metadata", action="store_true", help="report manifest comparisons without reading private runtime bundles")
+    parser.add_argument("--compare-reviewed-workflow", action="store_true", help="also compare the stored workflow pin to its reviewed and pre-hold Git sources")
     parser.add_argument("--verify-stable-authority", action="store_true", help="repeat reader GETs and check stable epochs and shared serving authority")
     args = parser.parse_args(argv)
     try:
         if args.owner_metadata:
-            print(json.dumps({"status": "owner_metadata_only", **read_owner_manifest_checks()}, sort_keys=True))
+            checks = read_owner_manifest_checks(include_history=args.compare_reviewed_workflow)
+            print(json.dumps({"status": "owner_metadata_only", **checks}, sort_keys=True))
             return 0
         if not 0 < args.timeout_seconds <= 10:
             raise AuditError("per-call timeout must be between 0 and 10 seconds")
