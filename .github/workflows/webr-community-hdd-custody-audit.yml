@@ -1,0 +1,60 @@
+name: Web-R Community HDD Custody Audit
+
+on:
+  push:
+    tags: ["webr-community-hdd-custody-20261212"]
+
+permissions:
+  contents: read
+
+jobs:
+  custody:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
+      github.event.created && github.ref == 'refs/tags/webr-community-hdd-custody-20261212'
+    runs-on: [self-hosted, linux, x64, webr-community-publisher]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect existing mounts and directory access without writing
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import stat
+          import subprocess
+
+          def read_command(*args):
+              process = subprocess.run(args, capture_output=True, text=True, timeout=5)
+              return process.stdout.strip() if process.returncode == 0 else ""
+
+          def inspect(path):
+              if not path.is_dir() or path.is_symlink():
+                  return {"exists": False}
+              mode = path.stat()
+              device = read_command("findmnt", "-n", "-T", str(path), "-o", "SOURCE")
+              direct = device.startswith("/dev/") and "[" not in device
+              rotation = read_command("lsblk", "-dn", "-o", "ROTA", "--", device) if direct else ""
+              return {
+                  "exists": True,
+                  "direct_rotational": rotation == "1" if rotation in {"0", "1"} else None,
+                  "free_gib_floor": shutil.disk_usage(path).free // (1024 ** 3),
+                  "owned_by_runner": mode.st_uid == os.getuid(),
+                  "owner_only": stat.S_IMODE(mode.st_mode) & 0o077 == 0,
+                  "writable_by_runner": os.access(path, os.W_OK | os.X_OK),
+              }
+
+          paths = {
+              "runner_home": Path.home(),
+              "runner_temp": Path(os.environ["RUNNER_TEMP"]),
+              "existing_publication_inputs": Path("/var/lib/webr-community-publication-inputs"),
+              "source_capture_candidate": Path("/var/lib/webr-community-source-capture"),
+          }
+          print(json.dumps({
+              "runner_matches": os.environ.get("RUNNER_NAME") == "webr-community-publisher-local",
+              "nonroot": os.geteuid() != 0,
+              "directories": {name: inspect(path) for name, path in paths.items()},
+              "action": "storage_metadata_read_only",
+          }, sort_keys=True))
+          PY
