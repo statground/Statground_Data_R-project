@@ -362,6 +362,34 @@ class InternalCommunityAuditTest(unittest.TestCase):
             with self.assertRaisesRegex(audit.AuditError, "bundle changed"):
                 audit.verify_owner_bundle_digests(manifest, manifest_bytes)
 
+    def test_held_reader_proof_rejects_changed_workflow_before_reading_bundle(self) -> None:
+        sources = {
+            audit.PUBLISHER_WORKFLOW: b"changed",
+            audit.PUBLISHER_MATERIALIZER: b"materializer",
+        }
+        with mock.patch.object(audit, "checked_owner_manifest", return_value=(self.root, sources, b"{}", {})), mock.patch.object(
+            audit.subprocess, "check_output", side_effect=[b"pre-hold", b"hold"]
+        ), mock.patch.object(audit.runtime, "private_owner_bytes") as private_bytes:
+            with self.assertRaisesRegex(audit.AuditError, "exact held publisher"):
+                audit.held_reader_inventory()
+        private_bytes.assert_not_called()
+
+    def test_held_reader_proof_observes_second_reader_when_first_is_unavailable(self) -> None:
+        readers = [
+            {"instance_id": "www", "url": "https://www.web-r.org/internal/community-publication/transition"},
+            {"instance_id": "testgo", "url": "https://testgo.web-r.org/internal/community-publication/transition"},
+        ]
+        sample = {"testgo": ("ed161c35-e26b-44b8-85f0-2db70c28719f", "a" * 64)}
+        with mock.patch.object(audit, "check_readers", side_effect=[audit.AuditError("GET blocked"), sample, sample]):
+            report, stable = audit.held_reader_check(readers)
+        self.assertFalse(stable)
+        self.assertTrue(report["www_origin_present"])
+        self.assertTrue(report["testgo_origin_present"])
+        self.assertEqual(report["first_success_count"], 1)
+        self.assertEqual(report["second_success_count"], 1)
+        self.assertEqual(report["errors"], ["GET blocked"])
+        self.assertFalse(report["publication_ready"])
+
 
 if __name__ == "__main__":
     unittest.main()

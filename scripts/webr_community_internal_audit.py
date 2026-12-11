@@ -40,6 +40,10 @@ MAX_INVENTORY_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_READERS = 16
 TOTAL_TIMEOUT_SECONDS = 60.0
+PRE_HOLD_SOURCE = "611e524634a7326e28b0fa99bfd2582592bae273"
+HOLD_SOURCE = "116cdd92b8fa2d3646cc1bc6b7397d4bb6f93164"
+PUBLISHER_WORKFLOW = ".github/workflows/r-project-all.yml"
+PUBLISHER_MATERIALIZER = "scripts/materialize_community_publication_runtime.py"
 
 
 class AuditError(Exception):
@@ -166,6 +170,10 @@ def reader_inventory(path: Path) -> list[dict[str, str]]:
         value = json.loads(payload, object_pairs_hook=strict_object)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise AuditError("reader inventory is invalid JSON") from exc
+    return validated_readers(value)
+
+
+def validated_readers(value: Any, owner_tokens: dict[str, str] | None = None) -> list[dict[str, str]]:
     if (
         not isinstance(value, dict)
         or set(value) != {"schema", "reader_inventory_revision", "readers"}
@@ -180,10 +188,11 @@ def reader_inventory(path: Path) -> list[dict[str, str]]:
     identities: set[str] = set()
     transition_urls: set[str] = set()
     inventory_urls: set[str] = set()
+    fields = {"app_service", "instance_id", "inventory_endpoint", "url"}
+    if owner_tokens is None:
+        fields.add("token_file")
     for raw in value["readers"]:
-        if not isinstance(raw, dict) or set(raw) != {
-            "app_service", "instance_id", "inventory_endpoint", "url", "token_file"
-        }:
+        if not isinstance(raw, dict) or set(raw) != fields:
             raise AuditError("reader inventory entry has an unexpected shape")
         instance = raw["instance_id"]
         if raw["app_service"] != "web-r" or not isinstance(instance, str) or not INSTANCE_RE.fullmatch(instance):
@@ -201,16 +210,18 @@ def reader_inventory(path: Path) -> list[dict[str, str]]:
             or raw["url"] in transition_urls
         ):
             raise AuditError("reader inventory identities or origins do not match")
-        if not isinstance(raw["token_file"], str):
-            raise AuditError("reader token path is invalid")
-        token = owner_file(Path(raw["token_file"]), 4096, "reader token")
-        if b"\n" in token or b"\r" in token:
-            raise AuditError("reader token contains a newline")
-        try:
-            decoded_token = token.decode("utf-8")
-        except UnicodeError as exc:
-            raise AuditError("reader token is invalid UTF-8") from exc
-        if len(decoded_token) < 32 or any(not 0x21 <= ord(character) <= 0x7E for character in decoded_token):
+        if owner_tokens is None:
+            if not isinstance(raw["token_file"], str):
+                raise AuditError("reader token path is invalid")
+            token = owner_file(Path(raw["token_file"]), 4096, "reader token")
+            try:
+                decoded_token = token.decode("utf-8")
+            except UnicodeError as exc:
+                raise AuditError("reader token is invalid UTF-8") from exc
+        else:
+            decoded_token = owner_tokens.get(instance)
+        if (not isinstance(decoded_token, str) or not 32 <= len(decoded_token) <= 4096
+                or any(not 0x21 <= ord(character) <= 0x7E for character in decoded_token)):
             raise AuditError("reader token is invalid")
         identities.add(instance)
         inventory_urls.add(raw["inventory_endpoint"])
@@ -266,8 +277,9 @@ def check_readers(readers: list[dict[str, str]], deadline: float, per_call: floa
         except AuditError:
             raise
         except urllib.error.HTTPError as exc:
+            status = exc.code
             exc.close()
-            raise AuditError("reader inventory GET failed") from None
+            raise AuditError(f"reader inventory GET failed with HTTP {status}") from None
         except (urllib.error.URLError, OSError, TimeoutError):
             raise AuditError("reader inventory GET failed") from None
         if len(payload) > MAX_RESPONSE_BYTES:
@@ -332,7 +344,7 @@ def owner_manifest_checks(manifest: dict[str, Any], workflow_sha: str, materiali
     }
 
 
-def read_owner_manifest_checks(*, include_history: bool = False, verify_bundle_bytes: bool = False) -> dict[str, Any]:
+def checked_owner_manifest() -> tuple[Path, dict[str, bytes], bytes, dict[str, Any]]:
     source = os.environ.get("GITHUB_SHA", "")
     if (os.geteuid() == 0 or not runtime.SHA40.fullmatch(source)
             or os.environ.get("RUNNER_NAME") != runtime.RUNNER_NAME
@@ -340,18 +352,16 @@ def read_owner_manifest_checks(*, include_history: bool = False, verify_bundle_b
             or os.environ.get("GITHUB_REPOSITORY") != "statground/Statground_Data_R-project"):
         raise AuditError("owner metadata read requires the expected publisher runner context")
     root = Path(__file__).resolve().parents[1]
-    workflow = ".github/workflows/r-project-all.yml"
-    materializer = "scripts/materialize_community_publication_runtime.py"
     try:
         head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, timeout=5).decode().strip()
         if head != source:
             raise AuditError("owner metadata read requires the exact checked-out source")
-        hashes = {}
-        for name in (workflow, materializer):
+        source_files = {}
+        for name in (PUBLISHER_WORKFLOW, PUBLISHER_MATERIALIZER):
             committed = subprocess.check_output(["git", "-C", str(root), "show", source + ":" + name], stderr=subprocess.DEVNULL, timeout=5)
             if len(committed) > 512 * 1024 or (root / name).read_bytes() != committed:
                 raise AuditError("owner metadata read found changed publication source files")
-            hashes[name] = hashlib.sha256(committed).hexdigest()
+            source_files[name] = committed
         runtime.private_owner_directory(runtime.OWNER_INPUT_DIR)
         raw = runtime.private_owner_bytes(runtime.OWNER_INPUT_DIR / "manifest.json", 16 * 1024)
         manifest = runtime.private_json(raw)
@@ -359,17 +369,24 @@ def read_owner_manifest_checks(*, include_history: bool = False, verify_bundle_b
         raise AuditError("owner manifest metadata is unavailable or invalid") from None
     if not isinstance(manifest, dict):
         raise AuditError("owner manifest must be a JSON object")
-    checks: dict[str, Any] = dict(owner_manifest_checks(manifest, hashes[workflow], hashes[materializer]))
+    return root, source_files, raw, manifest
+
+
+def read_owner_manifest_checks(*, include_history: bool = False, verify_bundle_bytes: bool = False) -> dict[str, Any]:
+    root, source_files, raw, manifest = checked_owner_manifest()
+    workflow_sha = hashlib.sha256(source_files[PUBLISHER_WORKFLOW]).hexdigest()
+    materializer_sha = hashlib.sha256(source_files[PUBLISHER_MATERIALIZER]).hexdigest()
+    checks: dict[str, Any] = dict(owner_manifest_checks(manifest, workflow_sha, materializer_sha))
     if include_history or verify_bundle_bytes:
         reviewed = manifest.get("source_sha")
         history: dict[str, bool] = {}
-        candidates = [("stored_workflow_matches_pre_hold", "611e524634a7326e28b0fa99bfd2582592bae273")]
+        candidates = [("stored_workflow_matches_pre_hold", PRE_HOLD_SOURCE)]
         if isinstance(reviewed, str) and runtime.SHA40.fullmatch(reviewed):
             candidates.append(("stored_workflow_matches_its_reviewed_source", reviewed))
         for key, commit in candidates:
             try:
                 historical = subprocess.check_output(
-                    ["git", "-C", str(root), "show", commit + ":" + workflow],
+                    ["git", "-C", str(root), "show", commit + ":" + PUBLISHER_WORKFLOW],
                     stderr=subprocess.DEVNULL, timeout=5,
                 )
             except (OSError, subprocess.SubprocessError):
@@ -404,6 +421,83 @@ def verify_owner_bundle_digests(manifest: dict[str, Any], manifest_bytes: bytes)
         raise AuditError("owner bundle digest verification could not establish custody") from None
 
 
+def held_reader_inventory() -> list[dict[str, str]]:
+    root, source_files, owner_bytes, manifest = checked_owner_manifest()
+
+    def git_file(commit: str, name: str) -> bytes:
+        return subprocess.check_output(
+            ["git", "-C", str(root), "show", commit + ":" + name], stderr=subprocess.DEVNULL, timeout=5,
+        )
+
+    try:
+        old_workflow = git_file(PRE_HOLD_SOURCE, PUBLISHER_WORKFLOW)
+        held_workflow = git_file(HOLD_SOURCE, PUBLISHER_WORKFLOW)
+        materializer = source_files[PUBLISHER_MATERIALIZER]
+        if (source_files[PUBLISHER_WORKFLOW] != held_workflow
+                or materializer != git_file(HOLD_SOURCE, PUBLISHER_MATERIALIZER)
+                or materializer != git_file(PRE_HOLD_SOURCE, PUBLISHER_MATERIALIZER)):
+            raise AuditError("reader-only proof requires the exact held publisher sources")
+        checks = owner_manifest_checks(manifest, hashlib.sha256(old_workflow).hexdigest(), hashlib.sha256(materializer).hexdigest())
+        if not all(checks.values()):
+            raise AuditError("reader-only proof requires the exact reviewed owner manifest")
+        reviewed = manifest["source_sha"]
+        ancestry = subprocess.run(
+            ["git", "-C", str(root), "merge-base", "--is-ancestor", reviewed, PRE_HOLD_SOURCE],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False,
+        )
+        if (ancestry.returncode != 0 or git_file(reviewed, PUBLISHER_WORKFLOW) != old_workflow
+                or git_file(reviewed, PUBLISHER_MATERIALIZER) != materializer):
+            raise AuditError("reader-only proof requires an ancestor with the reviewed byte hashes")
+        runtime.private_owner_directory(runtime.OWNER_INPUT_DIR)
+        inputs = []
+        for name in runtime.OWNER_FILES:
+            body = runtime.private_owner_bytes(runtime.OWNER_INPUT_DIR / name, runtime.MAX_BUNDLE_BYTES)
+            if hashlib.sha256(body).hexdigest() != manifest["files"][name]:
+                raise AuditError("reader-only proof found a changed owner bundle")
+            inputs.append(runtime.private_json(body))
+        if runtime.private_owner_bytes(runtime.OWNER_INPUT_DIR / "manifest.json", 16 * 1024) != owner_bytes:
+            raise AuditError("reader-only proof found a changed owner manifest")
+        configs, inventory, tokens = inputs
+        runtime.validate_bundles(configs, inventory, tokens)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        raise AuditError("reader-only proof could not establish private owner binding") from None
+    if inventory["reader_inventory_revision"] != manifest["reader_inventory_revision"]:
+        raise AuditError("reader-only proof found a different reader revision")
+    return validated_readers(inventory, tokens)
+
+
+def held_reader_check(readers: list[dict[str, str]]) -> tuple[dict[str, Any], bool]:
+    deadline = time.monotonic() + TOTAL_TIMEOUT_SECONDS
+    first: dict[str, tuple[Any, Any]] = {}
+    second: dict[str, tuple[Any, Any]] = {}
+    errors = []
+    for reader in readers:
+        try:
+            first.update(check_readers([reader], deadline, 10))
+            second.update(check_readers([reader], deadline, 10))
+        except AuditError as exc:
+            errors.append(str(exc))
+    stable = len(first) == len(readers) and len(second) == len(readers) and not errors
+    if stable:
+        try:
+            check_stable_reader_authority(first, second)
+        except AuditError as exc:
+            stable = False
+            errors.append(str(exc))
+    origins = {urllib.parse.urlsplit(reader["url"]).hostname for reader in readers}
+    return {
+        "status": "held_reader_only",
+        "reader_count": len(readers),
+        "first_success_count": len(first),
+        "second_success_count": len(second),
+        "stable_shared_authority": stable,
+        "www_origin_present": "www.web-r.org" in origins,
+        "testgo_origin_present": "testgo.web-r.org" in origins,
+        "errors": errors,
+        "publication_ready": False,
+    }, stable
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", action="append", default=[], help="name=/absolute/owner-only/client.xml")
@@ -414,11 +508,16 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--db-only", action="store_true", help="skip reader GETs and report DB connectivity only")
     mode.add_argument("--readers-only", action="store_true", help="skip native database connectivity checks")
     mode.add_argument("--owner-metadata", action="store_true", help="report manifest comparisons without reading private runtime bundles")
+    mode.add_argument("--held-reader-proof", action="store_true", help="read reader inventories while the exact publisher hold remains in source")
     parser.add_argument("--compare-reviewed-workflow", action="store_true", help="also compare the stored workflow pin to its reviewed and pre-hold Git sources")
     parser.add_argument("--verify-owner-bundle-digests", action="store_true", help="check owner bundle bytes against reviewed digests without using credentials")
     parser.add_argument("--verify-stable-authority", action="store_true", help="repeat reader GETs and check stable epochs and shared serving authority")
     args = parser.parse_args(argv)
     try:
+        if args.held_reader_proof:
+            report, stable = held_reader_check(held_reader_inventory())
+            print(json.dumps(report, sort_keys=True))
+            return 0 if stable else 2
         if args.owner_metadata:
             checks = read_owner_manifest_checks(include_history=args.compare_reviewed_workflow, verify_bundle_bytes=args.verify_owner_bundle_digests)
             status = "owner_digest_proof_only" if args.verify_owner_bundle_digests else "owner_metadata_only"
