@@ -138,6 +138,7 @@ sources:
     limit: 100
     max_items: 100
     public_listing_origin: https://redlib.lorscapa.com
+    public_listing_fallback_origin: https://redlib.hbubli.cc
     public_listing_pages: 2
     language: en
     tags: [R, rstats, reddit]
@@ -175,6 +176,7 @@ sources:
     limit: 100
     max_items: 100
     public_listing_origin: https://redlib.lorscapa.com
+    public_listing_fallback_origin: https://redlib.hbubli.cc
     public_listing_pages: 2
     language: en
     tags: [R, R programming, reddit]

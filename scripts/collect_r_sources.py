@@ -601,7 +601,20 @@ class RSourceCollector:
     def collect_reddit_public_listing(
         self, source: dict[str, Any], source_id: str, source_url: str, subreddit: str, limit: int
     ) -> None:
-        origin = urlparse(source["public_listing_origin"])
+        primary = source["public_listing_origin"]
+        fallback = source.get("public_listing_fallback_origin")
+        try:
+            self.collect_reddit_listing_origin(source, source_id, source_url, subreddit, limit, primary)
+        except (CollectorError, requests.RequestException) as exc:
+            if not fallback or fallback == primary:
+                raise
+            logging.warning("public Reddit listing failed for %s, trying the configured alternate: %s", source_id, exc)
+            self.collect_reddit_listing_origin(source, source_id, source_url, subreddit, limit, fallback)
+
+    def collect_reddit_listing_origin(
+        self, source: dict[str, Any], source_id: str, source_url: str, subreddit: str, limit: int, origin_url: str
+    ) -> None:
+        origin = urlparse(origin_url)
         if (
             origin.scheme != "https" or not origin.hostname or origin.username or origin.password
             or origin.path not in ("", "/") or origin.query or origin.fragment
@@ -610,7 +623,8 @@ class RSourceCollector:
         listing_path = f"/r/{subreddit}/new/"
         listing_url = urlunparse((origin.scheme, origin.netloc, listing_path, "", "", ""))
         cursor = None
-        visited: set[str] = set()
+        items: dict[str, NormalizedItem] = {}
+        latest_observed = None
         cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=self.since_days) if self.since_days is not None else None
         for _ in range(int(source.get("public_listing_pages", 1))):
             page_url = f"{listing_url}?{urlencode({'sort': 'new', 'after': cursor})}" if cursor else listing_url
@@ -623,11 +637,11 @@ class RSourceCollector:
                 raise CollectorError("Reddit public listing returned no dated posts for this subreddit")
             reference = capture_reddit_listing(self.rss_capture_dir, source_id, page_url, response) if self.rss_capture_dir is not None else {}
             for post_id, path, title, published_at in posts:
-                self.record_source_observed_item_at(source_id, published_at.isoformat())
-                if post_id in visited or not source_item_allowed(source, f"{title}\n{path}"):
+                if latest_observed is None or published_at > latest_observed:
+                    latest_observed = published_at
+                if post_id in items or not source_item_allowed(source, f"{title}\n{path}"):
                     continue
-                visited.add(post_id)
-                self.add_item(self.make_item(
+                items[post_id] = self.make_item(
                     source=source,
                     source_id=source_id,
                     source_url=source_url,
@@ -648,12 +662,16 @@ class RSourceCollector:
                         "listing_url": page_url,
                         **reference,
                     },
-                ))
-                if len(visited) >= limit:
-                    return
-            if next_cursor is None or next_cursor == cursor or (cutoff and min(post[3] for post in posts) < cutoff):
-                return
+                )
+                if len(items) >= limit:
+                    break
+            if len(items) >= limit or next_cursor is None or next_cursor == cursor or (cutoff and min(post[3] for post in posts) < cutoff):
+                break
             cursor = next_cursor
+        if latest_observed is not None:
+            self.record_source_observed_item_at(source_id, latest_observed.isoformat())
+        for item in items.values():
+            self.add_item(item)
 
     def _collect_reddit_rss_urls(
         self,
