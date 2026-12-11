@@ -87,7 +87,7 @@ class CollectorError(RuntimeError):
     pass
 
 
-def write_rss_capture_file(path: Path, payload: bytes) -> None:
+def write_capture_file(path: Path, payload: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
         temporary = Path(handle.name)
@@ -111,7 +111,7 @@ def capture_rss(capture_dir: Path, source_id: str, requested_url: str, response:
     capture_id = str(uuid.uuid4())
     payload_sha256 = hashlib.sha256(response.content).hexdigest()
     object_path = Path("l0") / f"{payload_sha256}.xml"
-    write_rss_capture_file(capture_dir / object_path, response.content)
+    write_capture_file(capture_dir / object_path, response.content)
 
     reference = {"rss_capture_id": capture_id, "rss_payload_sha256": payload_sha256}
     receipt = {
@@ -126,8 +126,64 @@ def capture_rss(capture_dir: Path, source_id: str, requested_url: str, response:
         "object_path": object_path.as_posix(),
     }
     receipt_path = capture_dir / "inbound" / f"{capture_id}.json"
-    write_rss_capture_file(receipt_path, (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8"))
+    write_capture_file(receipt_path, (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8"))
     return reference
+
+
+def capture_reddit_listing(capture_dir: Path, source_id: str, url: str, response: requests.Response) -> dict[str, str]:
+    digest = hashlib.sha256(response.content).hexdigest()
+    object_path = Path("l0") / f"{digest}.html"
+    capture_id = str(uuid.uuid4())
+    reference = {"listing_capture_id": capture_id, "listing_payload_sha256": digest}
+    receipt = {
+        "schema": "webr.reddit_listing_capture.v1",
+        **reference,
+        "source_id": source_id,
+        "url": url,
+        "resolved_url": response.url,
+        "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "content_type": response.headers.get("Content-Type"),
+        "status": response.status_code,
+        "object_path": object_path.as_posix(),
+    }
+    write_capture_file(capture_dir / object_path, response.content)
+    write_capture_file(capture_dir / "inbound" / f"{capture_id}.json", (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8"))
+    return reference
+
+
+def parse_reddit_public_listing(payload: bytes, subreddit: str) -> tuple[list[tuple[str, str, str, dt.datetime]], str | None]:
+    document = BeautifulSoup(payload, "html.parser")
+    permalink = re.compile(rf"^/r/{re.escape(subreddit)}/comments/([a-z0-9]+)(?:/|$)", re.IGNORECASE)
+    posts = []
+    for card in document.select(".post[id]"):
+        link = card.select_one("a.post_comments[href]")
+        title_node = card.select_one(".post_title a") or card.select_one(".post_title")
+        timestamp = card.select_one(".post_header .created[title]")
+        if link is None or title_node is None or timestamp is None:
+            continue
+        path = urlparse(link["href"])
+        match = permalink.match(path.path)
+        if path.netloc or path.scheme or match is None or match[1] != card["id"]:
+            continue
+        title = title_node.get_text(" ", strip=True)
+        try:
+            published = dt.datetime.strptime(timestamp["title"], "%b %d %Y, %H:%M:%S UTC").replace(tzinfo=dt.timezone.utc)
+        except ValueError:
+            continue
+        if title and title.lower() not in {"[deleted]", "[removed]"} and published <= dt.datetime.now(dt.timezone.utc):
+            posts.append((match[1], path.path, title, published))
+
+    next_cursor = None
+    for link in document.select("a[href*='after=']"):
+        href = urlparse(link["href"])
+        if href.scheme or href.netloc or href.path not in ("", f"/r/{subreddit}/new/", f"/r/{subreddit}/new"):
+            continue
+        parameters = dict(parse_qsl(href.query))
+        after = parameters.get("after", "")
+        if parameters.get("sort") == "new" and re.fullmatch(r"t3_[a-z0-9]+", after):
+            next_cursor = after
+            break
+    return posts, next_cursor
 
 
 class RSourceCollector:
@@ -490,6 +546,9 @@ class RSourceCollector:
         limit = int(source.get("limit", source.get("max_items", 100)))
         source_id = source.get("id") or f"reddit:r/{subreddit}"
         source_url = f"https://www.reddit.com/r/{subreddit}/"
+        if source.get("public_listing_origin"):
+            self.collect_reddit_public_listing(source, source_id, source_url, subreddit, limit)
+            return
         rss_urls = [
             f"https://www.reddit.com/r/{subreddit}/new/.rss?limit={limit}",
             f"https://old.reddit.com/r/{subreddit}/new/.rss?limit={limit}",
@@ -538,6 +597,63 @@ class RSourceCollector:
 
         if last_error:
             raise last_error
+
+    def collect_reddit_public_listing(
+        self, source: dict[str, Any], source_id: str, source_url: str, subreddit: str, limit: int
+    ) -> None:
+        origin = urlparse(source["public_listing_origin"])
+        if (
+            origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+            or origin.path not in ("", "/") or origin.query or origin.fragment
+        ):
+            raise CollectorError("Reddit public listing requires an HTTPS origin")
+        listing_path = f"/r/{subreddit}/new/"
+        listing_url = urlunparse((origin.scheme, origin.netloc, listing_path, "", "", ""))
+        cursor = None
+        visited: set[str] = set()
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=self.since_days) if self.since_days is not None else None
+        for _ in range(int(source.get("public_listing_pages", 1))):
+            page_url = f"{listing_url}?{urlencode({'sort': 'new', 'after': cursor})}" if cursor else listing_url
+            response = self.fetch(page_url, accept="text/html", min_delay=self.reddit_request_delay)
+            resolved = urlparse(response.url)
+            if (resolved.scheme, resolved.netloc, resolved.path.rstrip("/")) != (origin.scheme, origin.netloc, listing_path.rstrip("/")):
+                raise CollectorError("Reddit public listing left its configured source")
+            posts, next_cursor = parse_reddit_public_listing(response.content, subreddit)
+            if not posts:
+                raise CollectorError("Reddit public listing returned no dated posts for this subreddit")
+            reference = capture_reddit_listing(self.rss_capture_dir, source_id, page_url, response) if self.rss_capture_dir is not None else {}
+            for post_id, path, title, published_at in posts:
+                self.record_source_observed_item_at(source_id, published_at.isoformat())
+                if post_id in visited or not source_item_allowed(source, f"{title}\n{path}"):
+                    continue
+                visited.add(post_id)
+                self.add_item(self.make_item(
+                    source=source,
+                    source_id=source_id,
+                    source_url=source_url,
+                    canonical_url=urljoin("https://www.reddit.com", path),
+                    native_id=f"t3_{post_id}",
+                    title=title,
+                    published_at=published_at.astimezone(KST).isoformat(timespec="seconds"),
+                    tags=[f"r/{subreddit}", "reddit"],
+                    raw={
+                        "collector": "reddit_public_html",
+                        "configured_subreddit": source.get("subreddit"),
+                        "normalized_subreddit": subreddit,
+                        "subreddit": subreddit,
+                        "reddit_id": post_id,
+                        "name": f"t3_{post_id}",
+                        "permalink": path,
+                        "created_utc": int(published_at.timestamp()),
+                        "listing_url": page_url,
+                        **reference,
+                    },
+                ))
+                if len(visited) >= limit:
+                    return
+            if next_cursor is None or next_cursor == cursor or (cutoff and min(post[3] for post in posts) < cutoff):
+                return
+            cursor = next_cursor
 
     def _collect_reddit_rss_urls(
         self,
@@ -2241,7 +2357,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Collect R language official/community sources without external API keys.")
     parser.add_argument("--config", default="config/r_sources.yaml", help="YAML source configuration path")
     parser.add_argument("--out-dir", default="data/collected/r", help="Output directory")
-    parser.add_argument("--rss-capture-dir", type=Path, help="Directory for RSS source receipts and replayable XML")
+    parser.add_argument("--rss-capture-dir", "--source-capture-dir", type=Path, help="Directory for public RSS and Reddit listing receipts and original payloads")
     parser.add_argument("--since-days", type=int, default=14, help="Keep items newer than N days when published_at exists. Use -1 for no date filtering.")
     parser.add_argument("--request-delay", type=float, default=0.8, help="Delay between HTTP requests in seconds")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])

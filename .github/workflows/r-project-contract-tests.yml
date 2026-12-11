@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+    tags: ["webr-r-community-source-probe-20261211"]
   workflow_dispatch:
 
 permissions:
@@ -15,6 +16,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.ref_type != 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -40,7 +42,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python3 -m pip install PyYAML==6.0.2
+          python3 -m pip install -r scripts/requirements.txt
           python3 -m unittest discover -s scripts -p 'test_*.py'
 
       - name: Set up Go for actionlint
@@ -51,3 +53,39 @@ jobs:
 
       - name: Validate workflow syntax
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.11 -shellcheck= -pyflakes= -format '{{json .}}' .github/workflows/*.yml
+
+  required-source-probe:
+    if: github.event_name == 'push' && github.event.created && github.ref == 'refs/tags/webr-r-community-source-probe-20261211'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Read and validate the configured required sources
+        env:
+          PYTHONPATH: scripts
+          REQUIRED_SOURCE_IDS: ${{ vars.R_COMMUNITY_REQUIRED_SOURCE_IDS }}
+        run: |
+          python -m pip install -r scripts/requirements.txt
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from collect_r_sources import RSourceCollector
+          from validate_r_community_collection import DEFAULT_REQUIRED_SOURCE_IDS, load_json_or_yaml, merge_required_sources
+
+          config = load_json_or_yaml(Path("config/r_sources.yaml"))
+          required = merge_required_sources(DEFAULT_REQUIRED_SOURCE_IDS, os.environ.get("REQUIRED_SOURCE_IDS", ""), [])
+          config["sources"] = [source for source in config["sources"] if source["id"] in required]
+          collector = RSourceCollector(config, since_days=7, request_delay=0.8)
+          collector.run()
+          collector.write_outputs(Path(os.environ["RUNNER_TEMP"]) / "webr-source-probe")
+          PY
+          python scripts/validate_r_community_collection.py \
+            --jsonl "$RUNNER_TEMP/webr-source-probe/latest.jsonl" \
+            --report "$RUNNER_TEMP/webr-source-probe/latest_report.json" \
+            --required-sources "$REQUIRED_SOURCE_IDS"

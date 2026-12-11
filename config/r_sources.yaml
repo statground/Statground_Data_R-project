@@ -127,7 +127,7 @@ sources:
     tags: [R, Bioconductor, packages, release-notes]
 
   # ---------------------------------------------------------------------------
-  # Reddit R communities. API key 없이 RSS/Atom 우선, public JSON fallback 사용.
+  # Required Reddit communities use the verified public HTML listing.
   # ---------------------------------------------------------------------------
   - id: reddit:r/rstats
     type: reddit_subreddit
@@ -137,7 +137,8 @@ sources:
     subreddit: rstats
     limit: 100
     max_items: 100
-    json_fallback: true
+    public_listing_origin: https://redlib.lorscapa.com
+    public_listing_pages: 2
     language: en
     tags: [R, rstats, reddit]
 
@@ -173,7 +174,8 @@ sources:
     subreddit: rprogramming
     limit: 100
     max_items: 100
-    json_fallback: true
+    public_listing_origin: https://redlib.lorscapa.com
+    public_listing_pages: 2
     language: en
     tags: [R, R programming, reddit]
 
