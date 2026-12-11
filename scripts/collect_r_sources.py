@@ -33,6 +33,8 @@ from dateutil import parser as dateparser
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from reddit_dropbox import RedditDropboxInbox, RedditInboxError, SUBREDDITS as REDDIT_INBOX_SOURCES
+
 KST = dt.timezone(dt.timedelta(hours=9), name="Asia/Seoul")
 DATE_TZINFOS = {
     "UTC": dt.timezone.utc,
@@ -99,6 +101,8 @@ class RSourceCollector:
         self.started_at = dt.datetime.now(KST).isoformat(timespec="seconds")
         self.reddit_request_delay = env_float("R_COMMUNITY_REDDIT_REQUEST_DELAY", max(request_delay, DEFAULT_REDDIT_REQUEST_DELAY))
         self.reddit_429_cooldown = env_float("R_COMMUNITY_REDDIT_429_COOLDOWN", DEFAULT_REDDIT_429_COOLDOWN)
+        reddit_inbox_root = os.environ.get("R_COMMUNITY_REDDIT_DROPBOX_PATH", "").strip()
+        self.reddit_inbox = RedditDropboxInbox(reddit_inbox_root) if reddit_inbox_root else None
         self.session = self._make_session()
         self.context = {
             "year": dt.datetime.now(KST).year,
@@ -192,6 +196,8 @@ class RSourceCollector:
         for source_id in sorted(required_ids):
             source = source_by_id.get(source_id)
             if not source or self.counts.get(source_id, 0) > 0:
+                continue
+            if self.reddit_inbox is not None and normalize_subreddit_name(source.get("subreddit")).lower() in REDDIT_INBOX_SOURCES:
                 continue
             if self.source_inactive_for_collection_window(source_id):
                 logging.info("skip required reddit retry id=%s reason=upstream_inactive_for_collection_window", source_id)
@@ -422,6 +428,9 @@ class RSourceCollector:
         limit = int(source.get("limit", source.get("max_items", 100)))
         source_id = source.get("id") or f"reddit:r/{subreddit}"
         source_url = f"https://www.reddit.com/r/{subreddit}/"
+        if self.reddit_inbox is not None and subreddit.lower() in REDDIT_INBOX_SOURCES:
+            self.collect_reddit_inbox(source, source_id, source_url, subreddit.lower(), limit)
+            return
         rss_urls = [
             f"https://www.reddit.com/r/{subreddit}/new/.rss?limit={limit}",
             f"https://old.reddit.com/r/{subreddit}/new/.rss?limit={limit}",
@@ -470,6 +479,28 @@ class RSourceCollector:
 
         if last_error:
             raise last_error
+
+    def collect_reddit_inbox(
+        self, source: dict[str, Any], source_id: str, source_url: str, subreddit: str, limit: int
+    ) -> None:
+        posts = self.reddit_inbox.posts(subreddit, limit, self.since_days)
+        for post in posts:
+            if not source_item_allowed(source, "\n".join((post["title"], post["content"], post["url"]))):
+                continue
+            item = self.make_item(
+                source=source, source_id=source_id, source_url=source_url, canonical_url=post["url"],
+                native_id=post["id"], title=post["title"], summary=post["content"],
+                published_at=post["published_at"], language=source.get("language"),
+                tags=[f"r/{subreddit}", "reddit"],
+                raw={"collector": "reddit_ifttt_dropbox", "configured_subreddit": source["subreddit"],
+                     "normalized_subreddit": subreddit, "reddit_id": post["id"][3:]},
+            )
+            item.platform = "reddit"
+            self.add_item(item)
+        # A push inbox can be stale because delivery stopped. Its age does not
+        # prove upstream inactivity, so leave source_observed_latest_item_at alone.
+        if self.counts[source_id] == 0:
+            raise RedditInboxError("Reddit inbox contains no current matching posts")
 
     def _collect_reddit_rss_urls(
         self,
