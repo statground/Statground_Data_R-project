@@ -1,0 +1,92 @@
+name: Web-R Community Historical Layer Readback
+
+on:
+  push:
+    tags: ["webr-community-historical-layers-20261212"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
+      github.event.created && github.ref == 'refs/tags/webr-community-historical-layers-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Read the exact SQL-owner revision against the live read models
+        env:
+          PYTHONPATH: scripts
+          SQL_READ_TOKEN: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+          CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
+          CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
+          CH_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
+          CH_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
+          CH_SECURE: ${{ secrets.CH_SECURE || secrets.CLICKHOUSE_SECURE || 'false' }}
+          CH_DATABASE: Data_R_Community_Service
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+          from datetime import date, timedelta
+
+          from clickhouse_http import build_clickhouse_url
+          from webr_community_replay_transport import OPENER, PRIVATE_REPO, github_json
+
+          sql_blob = "cea06189cbc78498109f3eafea24affdc8fbe1c2"
+          sql_hash = "dcb1b5d94e55b8fac685df02c06f4137204ac27d64569bf647df606f99b58a4e"
+          try:
+              blob = github_json(PRIVATE_REPO, f"git/blobs/{sql_blob}", os.environ.get("SQL_READ_TOKEN"))
+              source = base64.b64decode("".join(blob["content"].split()), validate=True)
+              if blob["sha"] != sql_blob or hashlib.sha256(source).hexdigest() != sql_hash:
+                  raise ValueError()
+              sql = "\n".join(line for line in source.decode().splitlines() if not line.startswith("--"))
+              statements = [statement.strip() for statement in sql.split(";") if statement.strip()]
+              if len(statements) != 3 or any(not statement.startswith(("SELECT", "WITH")) for statement in statements):
+                  raise ValueError()
+              auth = base64.b64encode(f"{os.environ['CH_USER']}:{os.environ['CH_PASSWORD']}".encode()).decode()
+              endpoint = build_clickhouse_url(os.environ, max_execution_time="20", max_threads="2")
+              results = []
+              for statement in statements:
+                  request = urllib.request.Request(endpoint, data=statement.encode(), headers={"Authorization": "Basic " + auth})
+                  with OPENER.open(request, timeout=22) as res:
+                      body = res.read(32769)
+                  if len(body) > 32768:
+                      raise ValueError()
+                  results.append([json.loads(line) for line in body.splitlines()])
+          except urllib.error.HTTPError as error:
+              error.close()
+              raise SystemExit(f"Layer readback failed with HTTP {error.code}.") from None
+          except (KeyError, OSError, ValueError):
+              raise SystemExit("Layer readback failed verification.") from None
+          raw, projections, digest = results
+          expected = {(date(2026, 11, 23) + timedelta(days=offset)).isoformat() for offset in range(19)}
+          actual = {row["digest_date"] for row in digest if int(row["visible_digest_ids"]) > 0}
+          item_ids = sum(int(row["replay_item_ids"]) for row in raw)
+          projection_counts = {row["projection"]: int(row["projected_item_ids"]) for row in projections}
+          print(json.dumps({
+              "raw_days": len({row["source_day"] for row in raw}),
+              "raw_items": item_ids,
+              "projection_counts": projection_counts,
+              "digest_days": len(actual),
+              "digest_groups": sum(int(row["visible_digest_ids"]) for row in digest),
+              "missing_days": sorted(expected - actual),
+              "expected_days": len(expected),
+          }, sort_keys=True))
+          if item_ids != 185 or {row["source_day"] for row in raw} != expected:
+              raise SystemExit("Historical raw coverage differs from the approved archive.")
+          if projection_counts != {"current": 185, "detail_index": 185}:
+              raise SystemExit("Historical physical projection coverage differs from raw.")
+          if actual != expected:
+              raise SystemExit("Historical digest coverage is incomplete.")
+          PY
