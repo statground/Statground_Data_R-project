@@ -1,0 +1,25 @@
+name: Web-R Notebook backfill December 2026
+
+on:
+  push:
+    tags:
+      - webr-notebook-backfill-2026-10-26
+      - webr-notebook-backfill-2026-11-03
+      - webr-notebook-backfill-2026-12-04
+
+permissions:
+  contents: write
+
+jobs:
+  notebook:
+    name: Generate a missing Notebook
+    if: github.event.created && !github.event.deleted
+    uses: ./.github/workflows/r-project-all.yml
+    with:
+      scope: notebook
+      webr_notebook_date: >-
+        ${{ fromJSON('{"webr-notebook-backfill-2026-10-26":"2026-10-26","webr-notebook-backfill-2026-11-03":"2026-11-03","webr-notebook-backfill-2026-12-04":"2026-12-04"}')[github.ref_name] }}
+      webr_notebook_force_new: ${{ 'false' }}
+      webr_notebook_dry_run: ${{ 'false' }}
+      webr_notebook_count: ${{ '1' }}
+    secrets: inherit
