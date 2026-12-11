@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -76,7 +77,28 @@ def read_only_client(publisher, binary, endpoints):
             if not statement.lstrip().startswith(("SELECT", "WITH")) or ";" in statement:
                 raise AuditError("native recovery audit rejected a non-SELECT statement")
             settings = ["--readonly=2", "--max_execution_time=12", "--max_threads=2"]
-            return super()._run(endpoint, settings + list(args))
+            try:
+                return super()._run(endpoint, settings + list(args))
+            except publisher.PublishError as error:
+                text = str(error)
+                code = re.search(r"Code:\s*(\d{1,4})\.", text)
+                kind = re.search(r"\(([A-Z][A-Z0-9_]{1,60})\)(?:\s|$)", text)
+                if "source_rows AS" in statement:
+                    phase = "restored_source"
+                elif "dim_userinfo" in statement:
+                    phase = "userinfo_completion"
+                elif "active_count" in statement:
+                    phase = "publication_lease"
+                elif "AS now" in statement:
+                    phase = "database_clock"
+                else:
+                    phase = "serving_authority"
+                reason = {
+                    "status": "blocked", "endpoint": endpoint, "phase": phase,
+                    "clickhouse_code": int(code[1]) if code else None,
+                    "clickhouse_error": kind[1] if kind else ("TIMEOUT" if "timed out" in text else "UNCLASSIFIED"),
+                }
+                raise AuditError(json.dumps(reason, sort_keys=True)) from None
 
     return ReadOnlyClient(binary, endpoints)
 
@@ -156,5 +178,6 @@ if __name__ == "__main__":
     try:
         raise SystemExit(0 if readback(options.client, options.sql_directory) else 2)
     except (AuditError, OSError, ValueError, KeyError) as error:
-        print(json.dumps({"status": "blocked", "reason": str(error) if isinstance(error, AuditError) else "invalid bounded source input"}))
+        detail = str(error) if isinstance(error, AuditError) else "invalid bounded source input"
+        print(detail if detail.startswith("{") else json.dumps({"status": "blocked", "reason": detail}))
         raise SystemExit(2) from None
