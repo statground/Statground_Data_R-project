@@ -8,11 +8,13 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime
+from collections.abc import Iterable
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -29,7 +31,16 @@ def main() -> int:
     parser.add_argument("--env", default=".env", help="env file with ClickHouse credentials")
     parser.add_argument("--jsonl", default="data/collected/r/latest.jsonl", help="collector JSONL path")
     parser.add_argument("--dry-run", action="store_true", help="build rows but do not insert")
+    parser.add_argument("--verify-rss-archive", type=Path, help="verify a local RSS recovery archive before DB reconciliation")
     args = parser.parse_args()
+
+    if args.verify_rss_archive is not None:
+        try:
+            proof = verify_rss_archive(args.verify_rss_archive)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise SystemExit(f"RSS recovery archive verification failed: {exc}") from exc
+        print(json.dumps(proof))
+        return 0
 
     env = load_env(Path(args.env))
     rows = load_jsonl(Path(args.jsonl))
@@ -51,19 +62,102 @@ def main() -> int:
     return 0
 
 
+def verify_rss_archive(root: Path) -> dict[str, Any]:
+    manifest = json.loads((root / "coverage.json").read_text(encoding="utf-8"))
+    first_day, last_day = (date.fromisoformat(value) for value in manifest["period_kst"])
+    if last_day < first_day:
+        raise ValueError("invalid archive date range")
+
+    items_path = root / "l1/latest.jsonl"
+    items_payload = items_path.read_bytes()
+    items_sha256 = hashlib.sha256(items_payload).hexdigest()
+    if items_sha256 != manifest["l1_sha256"]:
+        raise ValueError("normalized row file hash mismatch")
+    items = parse_jsonl(items_path, items_payload.decode("utf-8").splitlines())
+    if len(items) != manifest["l1_rows"] or not items:
+        raise ValueError("normalized row count mismatch or empty archive")
+
+    receipts: dict[str, dict[str, Any]] = {}
+    object_hashes: set[str] = set()
+    for path in sorted((root / "inbound").glob("*.json")):
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid source receipt")
+        digest = receipt.get("rss_payload_sha256")
+        expected_object = f"l0/{digest}.xml"
+        if (
+            receipt.get("schema") != "webr.rss_capture.v1"
+            or receipt.get("status") != 200
+            or receipt.get("rss_capture_id") != path.stem
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            or receipt.get("object_path") != expected_object
+        ):
+            raise ValueError("invalid source receipt")
+        if digest not in object_hashes:
+            if hashlib.sha256((root / expected_object).read_bytes()).hexdigest() != digest:
+                raise ValueError("original feed object hash mismatch")
+            object_hashes.add(digest)
+        receipts[path.stem] = receipt
+    if len(receipts) != manifest["inbound_receipts"] or len(object_hashes) != manifest["l0_payloads"]:
+        raise ValueError("source receipt or object count mismatch")
+
+    external_ids: set[str] = set()
+    covered_days: set[date] = set()
+    for item in items:
+        external_id = text(item.get("external_id"))
+        raw = item.get("raw")
+        if not external_id or external_id in external_ids or not isinstance(raw, dict):
+            raise ValueError("invalid or repeated normalized identity")
+        receipt = receipts.get(text(raw.get("rss_capture_id")))
+        if (
+            receipt is None or raw.get("collector") != "rss"
+            or raw.get("rss_payload_sha256") != receipt.get("rss_payload_sha256")
+            or item.get("source_id") != receipt.get("source_id")
+            or raw.get("feed_url") != receipt.get("url")
+        ):
+            raise ValueError("normalized row source receipt mismatch")
+        posted_at = datetime.fromisoformat(text(item.get("published_at")).replace("Z", "+00:00"))
+        if posted_at.utcoffset() is None:
+            raise ValueError("publication timestamp lacks an offset")
+        posted_day = posted_at.astimezone(KST).date()
+        if not first_day <= posted_day <= last_day:
+            raise ValueError("publication date outside archive range")
+        external_ids.add(external_id)
+        covered_days.add(posted_day)
+
+    return {
+        "state": "verified_local_archive",
+        "inbound_receipts": len(receipts),
+        "l0_payloads": len(object_hashes),
+        "l1_rows": len(items),
+        "l1_sha256": items_sha256,
+        "days_with_candidates": len(covered_days),
+        "dates_without_candidates": [
+            current.isoformat()
+            for offset in range((last_day - first_day).days + 1)
+            if (current := first_day + timedelta(days=offset)) not in covered_days
+        ],
+    }
+
+
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
     with path.open(encoding="utf-8") as fp:
-        for line_no, line in enumerate(fp, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise SystemExit(f"{path}:{line_no}: invalid JSONL: {exc}") from exc
-            if isinstance(row, dict):
-                out.append(row)
+        return parse_jsonl(path, fp)
+
+
+def parse_jsonl(path: Path, lines: Iterable[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for line_no, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"{path}:{line_no}: invalid JSONL: {exc}") from exc
+        if isinstance(row, dict):
+            out.append(row)
     return out
 
 
