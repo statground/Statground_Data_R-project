@@ -153,9 +153,15 @@ def capture_batch(root: Path, config_path: Path, since_days: int, delay: float) 
     check_hdd(root)
     required = required_sources()
     config = scoped_config(yaml.safe_load(config_path.read_bytes()), required)
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True
+    ).strip()
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("capture source has no immutable Git revision")
     batch = Path(tempfile.mkdtemp(prefix="community-", dir=root))
     write_capture_file(batch / "capture_config.yaml", yaml.safe_dump(config, sort_keys=True).encode())
-    collector = RSourceCollector(config, since_days, delay, rss_capture_dir=batch / "capture")
+    window = None if since_days < 0 else since_days
+    collector = RSourceCollector(config, window, delay, rss_capture_dir=batch / "capture")
     try:
         collector.run()
     finally:
@@ -168,9 +174,7 @@ def capture_batch(root: Path, config_path: Path, since_days: int, delay: float) 
         finally:
             os.close(descriptor)
     checkpoint = batch_checkpoint(batch, required)
-    checkpoint["source_code_commit"] = subprocess.check_output(
-        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True
-    ).strip()
+    checkpoint["source_code_commit"] = revision
     write_capture_file(batch / "checkpoint.json", (json.dumps(checkpoint, sort_keys=True) + "\n").encode())
     return batch
 
