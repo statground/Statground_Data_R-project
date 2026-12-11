@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
+import fcntl
 import hashlib
 import json
 import logging
@@ -16,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-from collect_r_sources import RSourceCollector, write_capture_file
+from collect_r_sources import KST, RSourceCollector, write_capture_file
 from validate_r_community_collection import DEFAULT_REQUIRED_SOURCE_IDS, merge_required_sources
 
 
@@ -36,6 +38,8 @@ def assert_private(path: Path, expected_kind: int) -> None:
 
 def check_hdd(root: Path) -> None:
     assert_private(root, stat.S_IFDIR)
+    if root.resolve() != root.absolute():
+        raise ValueError("source archive path must not traverse a symlink")
     device = subprocess.check_output(["findmnt", "-n", "-T", str(root), "-o", "SOURCE"], text=True).strip()
     if not device.startswith("/dev/") or "[" in device:
         raise ValueError("source archive has no directly identifiable block device")
@@ -162,6 +166,7 @@ def capture_batch(root: Path, config_path: Path, since_days: int, delay: float) 
     write_capture_file(batch / "capture_config.yaml", yaml.safe_dump(config, sort_keys=True).encode())
     window = None if since_days < 0 else since_days
     collector = RSourceCollector(config, window, delay, rss_capture_dir=batch / "capture")
+    collector.session.trust_env = False
     try:
         collector.run()
     finally:
@@ -209,11 +214,52 @@ def verify_batch(batch: Path) -> dict:
     }
 
 
+def capture_daily(root: Path, config_path: Path, since_days: int, delay: float) -> dict:
+    check_hdd(root)
+    lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        day = root / datetime.now(KST).date().isoformat()
+        day.mkdir(mode=0o700, exist_ok=True)
+        assert_private(day, stat.S_IFDIR)
+        os.fsync(lock)
+        marker = day / "completed.json"
+        try:
+            completed = json.loads(read_private(marker))
+        except FileNotFoundError:
+            pass
+        else:
+            name = completed["batch"]
+            if not re.fullmatch(r"community-[a-z0-9_]{8}", name):
+                raise ValueError("daily marker has an invalid batch identity")
+            proof = verify_batch(day / name)
+            if proof["required_incomplete"] or proof["checkpoint_sha256"] != completed["checkpoint_sha256"]:
+                raise ValueError("daily marker does not identify a complete verified capture")
+            return {**proof, "day": day.name, "reused": True}
+
+        # A completed capture can survive interruption before the daily marker was written.
+        for batch in sorted(day.glob("community-*")):
+            if (batch / "checkpoint.json").exists():
+                proof = verify_batch(batch)
+                if not proof["required_incomplete"]:
+                    break
+        else:
+            proof = verify_batch(capture_batch(day, config_path, since_days, delay))
+
+        if not proof["required_incomplete"]:
+            completed = {"batch": proof["batch"], "checkpoint_sha256": proof["checkpoint_sha256"]}
+            write_capture_file(marker, (json.dumps(completed, sort_keys=True) + "\n").encode())
+        return {**proof, "day": day.name, "reused": False}
+    finally:
+        os.close(lock)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--root", type=Path, help="Existing owner-only rotational archive directory")
     source.add_argument("--verify", type=Path, help="Previously captured batch directory")
+    source.add_argument("--daily-root", type=Path, help="Owner-only HDD archive of one verified capture per KST day")
     parser.add_argument("--config", type=Path, default=Path("config/r_sources.yaml"))
     parser.add_argument("--since-days", type=int, default=7)
     parser.add_argument("--request-delay", type=float, default=0.5)
@@ -221,8 +267,11 @@ def main() -> int:
     os.umask(0o077)
     logging.basicConfig(level=logging.WARNING)
     try:
-        batch = args.verify or capture_batch(args.root, args.config, args.since_days, args.request_delay)
-        proof = verify_batch(batch)
+        if args.daily_root:
+            proof = capture_daily(args.daily_root, args.config, args.since_days, args.request_delay)
+        else:
+            batch = args.verify or capture_batch(args.root, args.config, args.since_days, args.request_delay)
+            proof = verify_batch(batch)
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as exc:
         logging.error("Community source checkpoint failed: %s", exc)
         return 2

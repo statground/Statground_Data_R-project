@@ -2,14 +2,53 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
-from capture_webr_community import batch_checkpoint, scoped_config, verify_batch
+from capture_webr_community import batch_checkpoint, capture_daily, scoped_config, verify_batch
 from collect_r_sources import write_capture_file
 
 
 class WebRCommunityCaptureTest(unittest.TestCase):
+    def test_daily_capture_retries_incomplete_collection_and_reuses_verified_batch(self):
+        with tempfile.TemporaryDirectory() as archive:
+            root = Path(archive)
+            batches = {}
+
+            def capture(day, *_):
+                index = len(batches)
+                batch = day / f"community-{index:08d}"
+                batch.mkdir(mode=0o700)
+                write_capture_file(batch / "checkpoint.json", b"{}")
+                batches[batch] = {
+                    "batch": batch.name,
+                    "checkpoint_sha256": f"{index:064d}",
+                    "required_incomplete": ["reddit:r/rstats"] if index == 0 else [],
+                }
+                return batch
+
+            with (
+                patch("capture_webr_community.check_hdd"),
+                patch("capture_webr_community.capture_batch", side_effect=capture) as collect,
+                patch("capture_webr_community.verify_batch", side_effect=batches.__getitem__),
+            ):
+                first = capture_daily(root, Path("config.yaml"), 7, 0.5)
+                marker = root / first["day"] / "completed.json"
+                self.assertFalse(marker.exists())
+                self.assertEqual(first["required_incomplete"], ["reddit:r/rstats"])
+
+                complete = capture_daily(root, Path("config.yaml"), 7, 0.5)
+                # Recover a capture sealed before the daily marker was written.
+                marker.unlink()
+                recovered = capture_daily(root, Path("config.yaml"), 7, 0.5)
+                latest = capture_daily(root, Path("config.yaml"), 7, 0.5)
+
+            self.assertEqual(recovered, complete)
+            self.assertEqual(latest, {**complete, "reused": True})
+            self.assertEqual(collect.call_count, 2)
+            self.assertTrue(marker.is_file())
+
     def test_public_scope_preserves_required_sources_and_excludes_api_collectors(self):
         feed = {"id": "required-rss", "source_type": "community_forum", "type": "rss"}
         reddit = {
