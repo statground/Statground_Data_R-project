@@ -1,0 +1,67 @@
+name: Web-R Community Runtime Audit
+
+on:
+  push:
+    tags: ["webr-community-runtime-audit-20261211"]
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
+      github.event.created && github.ref == 'refs/tags/webr-community-runtime-audit-20261211'
+    runs-on: [self-hosted, linux, x64, webr-community-publisher]
+    environment: web-r-community-publication
+    timeout-minutes: 5
+    steps:
+      - name: Checkout exact diagnostic source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check runner, publisher inputs and steady readers
+        env:
+          WEBR_COMMUNITY_CLICKHOUSE_CONFIGS_B64: ${{ secrets.WEBR_COMMUNITY_CLICKHOUSE_CONFIGS_B64 }}
+          WEBR_COMMUNITY_READER_INVENTORY_B64: ${{ secrets.WEBR_COMMUNITY_READER_INVENTORY_B64 }}
+          WEBR_COMMUNITY_READER_TOKENS_B64: ${{ secrets.WEBR_COMMUNITY_READER_TOKENS_B64 }}
+        run: |
+          set -eu
+          umask 077
+          audit_parent="$(mktemp -d "$RUNNER_TEMP/webr-runtime-audit.XXXXXXXX")"
+          trap 'rm -rf -- "$audit_parent"' EXIT
+          runtime="$audit_parent/materialized"
+
+          PYTHONPATH=scripts python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          from materialize_community_publication_runtime import OWNER_INPUT_DIR, RUNNER_NAME
+
+          print(json.dumps({
+              "expected_runner_name": os.environ.get("RUNNER_NAME") == RUNNER_NAME,
+              "nonroot": os.geteuid() != 0,
+              "owner_directory_visible": OWNER_INPUT_DIR.is_dir(),
+              "owner_manifest_visible": (OWNER_INPUT_DIR / "manifest.json").is_file(),
+              "trusted_native_client_present": os.access(Path("/usr/bin/clickhouse-client"), os.X_OK),
+          }, sort_keys=True))
+          PY
+
+          python3 scripts/materialize_community_publication_runtime.py \
+            --runtime-dir "$runtime" --runner-temp "$audit_parent" \
+            --owner-input-dir /var/lib/webr-community-publication-inputs \
+            --source-sha "$GITHUB_SHA" --sql-sha 05c486996a6bf31b9485c820292b56851b7894e3
+
+          python3 scripts/webr_community_internal_audit.py \
+            --reader-inventory "$runtime/reader-inventory.json" \
+            --readers-only --verify-stable-authority --timeout-seconds 10
+
+          if [ -x /usr/bin/clickhouse-client ]; then
+            python3 scripts/webr_community_internal_audit.py --db-only --timeout-seconds 5 \
+              --endpoint "s1r1=$runtime/endpoints/s1r1.xml" --endpoint "s1r2=$runtime/endpoints/s1r2.xml" \
+              --endpoint "s2r1=$runtime/endpoints/s2r1.xml" --endpoint "s2r2=$runtime/endpoints/s2r2.xml"
+          fi

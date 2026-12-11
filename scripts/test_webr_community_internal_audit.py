@@ -270,6 +270,56 @@ class InternalCommunityAuditTest(unittest.TestCase):
         self.assertFalse(out)
         self.assertIn("steady reader", err)
 
+    def test_stable_reader_authority_requires_unchanged_distinct_epochs_and_agreement(self) -> None:
+        first = {
+            "web-r-1": ("ed161c35-e26b-44b8-85f0-2db70c28719f", "a" * 64),
+            "web-r-2": ("f08e8583-3170-4107-8b56-a2c58ec0ab75", "a" * 64),
+        }
+        audit.check_stable_reader_authority(first, dict(first))
+        drifted = {**first, "web-r-2": (first["web-r-2"][0], "b" * 64)}
+        with self.assertRaisesRegex(audit.AuditError, "stable epochs"):
+            audit.check_stable_reader_authority(first, drifted)
+        with self.assertRaisesRegex(audit.AuditError, "same serving authority"):
+            audit.check_stable_reader_authority(drifted, drifted)
+        with self.assertRaisesRegex(audit.AuditError, "distinct epochs"):
+            shared_epoch = {**first, "web-r-2": first["web-r-1"]}
+            audit.check_stable_reader_authority(shared_epoch, shared_epoch)
+
+    def test_reader_only_probe_twice_does_not_run_a_native_command(self) -> None:
+        epoch_by_instance = {
+            "web-r-1": "ed161c35-e26b-44b8-85f0-2db70c28719f",
+            "web-r-2": "f08e8583-3170-4107-8b56-a2c58ec0ab75",
+        }
+        inventory = json.loads(self.inventory.read_bytes())
+        reader = inventory["readers"][0]
+        inventory["readers"].append({
+            **reader, "instance_id": "web-r-2",
+            "url": reader["url"].replace(":8080/", ":8081/"),
+            "inventory_endpoint": reader["inventory_endpoint"].replace(":8080/", ":8081/"),
+        })
+        self.inventory.write_text(json.dumps(inventory), encoding="utf-8")
+        nonces = set()
+
+        def reader_response(request, **kwargs):
+            payload = json.loads(self.reader_success(request, **kwargs).payload)
+            if urllib_parse.urlsplit(request.full_url).port == 8081:
+                payload["reader_instance"] = "web-r-2"
+            payload["reader_epoch_uuid"] = epoch_by_instance[payload["reader_instance"]]
+            payload["serving_authority_sha256"] = "a" * 64
+            nonces.add(payload["inventory_nonce"])
+            return FakeResponse(request.full_url, json.dumps(payload).encode())
+
+        with mock.patch.object(audit.subprocess, "run") as db, mock.patch.object(
+            audit.HTTP_OPENER, "open", side_effect=reader_response
+        ):
+            code, out, err = self.run_main("--readers-only", "--verify-stable-authority")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(len(nonces), 4)
+        self.assertTrue(json.loads(out)["stable_shared_authority"])
+        self.assertFalse(json.loads(out)["publication_ready"])
+        self.assertNotIn("a" * 64, out)
+        db.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
