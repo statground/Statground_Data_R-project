@@ -396,6 +396,16 @@ class InternalCommunityAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(audit.AuditError, "exact pinned SQL publisher source"):
             audit.pinned_sql_module(path)
 
+    def test_active_lease_check_requires_exact_four_endpoint_consensus(self) -> None:
+        completed = {endpoint: [{"active_count": 0}] for endpoint in audit.ENDPOINT_NAMES}
+        self.assertEqual(audit.check_active_lease_counts(completed), 0)
+        completed["s2r2"] = [{"active_count": 1}]
+        with self.assertRaisesRegex(audit.AuditError, "disagree"):
+            audit.check_active_lease_counts(completed)
+        del completed["s2r2"]
+        with self.assertRaisesRegex(audit.AuditError, "requires all four"):
+            audit.check_active_lease_counts(completed)
+
 
 if __name__ == "__main__":
     unittest.main()

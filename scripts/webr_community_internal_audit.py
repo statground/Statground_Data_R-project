@@ -47,6 +47,12 @@ HOLD_SOURCE = "116cdd92b8fa2d3646cc1bc6b7397d4bb6f93164"
 PUBLISHER_WORKFLOW = ".github/workflows/r-project-all.yml"
 PUBLISHER_MATERIALIZER = "scripts/materialize_community_publication_runtime.py"
 PUBLISHER_SQL_MODULE_SHA256 = "68f988fbab0beee89138cb291da24b6acfce922cabb01294457cf054b2151bf9"
+ACTIVE_COMMUNITY_LEASE_SQL = """
+SELECT toUInt64(count()) AS active_count
+FROM mart_webr.community_feed_publish_lease_v1_local
+WHERE lease_name = 'community-feed-v1' AND lease_until > now64(6, 'UTC')
+SETTINGS max_execution_time = 6, max_threads = 1
+"""
 
 
 class AuditError(Exception):
@@ -523,6 +529,22 @@ def pinned_sql_module(path: Path) -> Any:
     return module
 
 
+def check_active_lease_counts(result: dict[str, list[dict[str, Any]]]) -> int:
+    if set(result) != set(ENDPOINT_NAMES):
+        raise AuditError("active lease readback requires all four endpoints")
+    counts = []
+    for rows in result.values():
+        value = rows[0].get("active_count") if len(rows) == 1 else None
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+            value = int(value)
+        if type(value) is not int or value < 0:
+            raise AuditError("active lease result is incomplete")
+        counts.append(value)
+    if len(set(counts)) != 1:
+        raise AuditError("active lease counts disagree between endpoints")
+    return counts[0]
+
+
 def held_native_readback(binary: Path, sql_path: Path) -> dict[str, Any]:
     configs, readers = held_owner_inputs()
     module = pinned_sql_module(sql_path)
@@ -538,6 +560,7 @@ def held_native_readback(binary: Path, sql_path: Path) -> dict[str, Any]:
             publisher = module.Publisher(client, endpoints)
             state = publisher.latest_state()
             authority = module.canonical_json_hash(state.authority())
+            lease_count = check_active_lease_counts(publisher.all_queries(ACTIVE_COMMUNITY_LEASE_SQL))
         except (module.PublishError, OSError, ValueError, KeyError):
             raise AuditError("native read did not prove a single current authority on all four endpoints") from None
     deadline = time.monotonic() + 45
@@ -552,6 +575,7 @@ def held_native_readback(binary: Path, sql_path: Path) -> dict[str, Any]:
         "live_reader_count": len(readers),
         "native_current_matches_readers": True,
         "published_day": state.published_at[:10],
+        "active_publication_lease_count": lease_count,
         "publication_ready": False,
     }
 

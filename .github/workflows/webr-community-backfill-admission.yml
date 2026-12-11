@@ -2,7 +2,7 @@ name: Web-R Community Backfill Admission
 
 on:
   push:
-    tags: ["webr-community-backfill-admission-20261211"]
+    tags: ["webr-community-backfill-admission-20261211", "webr-community-private-transport-readback-20261212"]
 
 permissions:
   contents: read
@@ -93,4 +93,58 @@ jobs:
                   checks[name] = "unverified"
           print(json.dumps({"status": "grant_readback_only", **checks}, sort_keys=True))
           raise SystemExit(0 if all(value is True for value in checks.values()) else 2)
+          PY
+
+  private-transport-readback:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
+      github.event.created && github.ref == 'refs/tags/webr-community-private-transport-readback-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify read access to a known immutable file in the private SQL repository
+        env:
+          SQL_READ_TOKEN: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          token = os.environ.get("SQL_READ_TOKEN", "")
+          if not token:
+              raise SystemExit("The configured private SQL reader is unavailable.")
+          endpoint = "https://api.github.com/repos/statground/Statground_SQL/git/blobs/699aed8e6bc22a654c767d9f68d1e0721c4099aa"
+          request = urllib.request.Request(endpoint, headers={
+              "Authorization": "Bearer " + token,
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          })
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+          try:
+              with opener.open(request, timeout=15) as response:
+                  raw = response.read(1024 * 1024 + 1)
+                  if len(raw) > 1024 * 1024 or response.status != 200 or response.geturl() != endpoint:
+                      raise ValueError()
+              blob = json.loads(raw)
+              if blob["encoding"] != "base64":
+                  raise ValueError()
+              payload = base64.b64decode("".join(blob["content"].split()), validate=True)
+              digest = hashlib.sha256(payload).hexdigest()
+              ok = digest == "68f988fbab0beee89138cb291da24b6acfce922cabb01294457cf054b2151bf9"
+          except urllib.error.HTTPError as error:
+              print(json.dumps({"status": "private_transport_read_only", "http_status": error.code}))
+              error.close()
+              raise SystemExit(2) from None
+          except (KeyError, ValueError, OSError):
+              raise SystemExit("The private blob read could not be verified.") from None
+          print(json.dumps({"status": "private_transport_read_only", "immutable_blob_matches": ok}))
+          raise SystemExit(0 if ok else 2)
           PY
