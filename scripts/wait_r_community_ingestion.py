@@ -31,6 +31,7 @@ DEFAULT_DIGEST_SOURCE_TYPES = (
     "qna_feed",
     "social_tag",
     "fediverse_group",
+    "organization_social",
 )
 DEFAULT_EXCLUDED_DIGEST_SOURCE_IDS = ("mastodon:group:rstats",)
 PUBMED_REDDIT_SOURCE_IDS = (

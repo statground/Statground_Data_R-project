@@ -40,7 +40,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
-          python3 -m pip install PyYAML==6.0.2
+          python3 -m pip install -r scripts/requirements.txt
           python3 -m unittest discover -s scripts -p 'test_*.py'
 
       - name: Set up Go for actionlint

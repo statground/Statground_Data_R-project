@@ -127,7 +127,7 @@ sources:
     tags: [R, Bioconductor, packages, release-notes]
 
   # ---------------------------------------------------------------------------
-  # Reddit R communities. API key 없이 RSS/Atom 우선, public JSON fallback 사용.
+  # Required Reddit communities use the verified public HTML listing.
   # ---------------------------------------------------------------------------
   - id: reddit:r/rstats
     type: reddit_subreddit
@@ -137,7 +137,8 @@ sources:
     subreddit: rstats
     limit: 100
     max_items: 100
-    json_fallback: true
+    public_listing_origin: https://redlib.lorscapa.com
+    public_listing_pages: 2
     language: en
     tags: [R, rstats, reddit]
 
@@ -173,7 +174,8 @@ sources:
     subreddit: rprogramming
     limit: 100
     max_items: 100
-    json_fallback: true
+    public_listing_origin: https://redlib.lorscapa.com
+    public_listing_pages: 2
     language: en
     tags: [R, R programming, reddit]
 
@@ -346,8 +348,7 @@ sources:
     tags: [PubMed, healthIT, biomedical-data, literature-search, reddit]
 
   # ---------------------------------------------------------------------------
-  # Mastodon/Fediverse. API 키 없이 태그 RSS → no-auth public tag API fallback.
-  # Instances can disable public preview; such failures are expected and logged.
+  # Mastodon/Fediverse public RSS feeds. Each instance can fail independently.
   # ---------------------------------------------------------------------------
   - id: mastodon:tag:rstats
     type: mastodon_tag
@@ -362,7 +363,7 @@ sources:
       - vis.social
       - mathstodon.xyz
     limit: 40
-    public_api_fallback: true
+    public_api_fallback: false
     language: en
     tags: [R, rstats, Mastodon]
 
@@ -378,7 +379,7 @@ sources:
       - hachyderm.io
       - vis.social
     limit: 40
-    public_api_fallback: true
+    public_api_fallback: false
     language: en
     tags: [R, TidyTuesday, Mastodon]
 
@@ -440,6 +441,17 @@ sources:
     language: en
     tags: [R, Shiny, Stack Overflow, Q&A]
 
+  - id: community:crossvalidated:r
+    type: rss
+    source_type: qna_feed
+    platform: cross-validated
+    name: Cross Validated newest [r] questions
+    url: https://stats.stackexchange.com/feeds/tag?tagnames=r&sort=newest
+    source_url: https://stats.stackexchange.com/questions/tagged/r?tab=Newest
+    max_items: 30
+    language: en
+    tags: [R, statistics, Cross Validated, Q&A]
+
   - id: community:posit:latest-r-filtered
     type: rss
     source_type: community_forum
@@ -462,6 +474,77 @@ sources:
     max_items: 80
     language: en
     tags: [R, Posit Community, workshop, event, conference]
+
+  - id: community:mailarchive:r-help
+    type: rss
+    source_type: community_forum
+    platform: r-mailing-list
+    name: R-help mailing list
+    url: https://www.mail-archive.com/r-help@r-project.org/maillist.xml
+    source_url: https://www.mail-archive.com/r-help@r-project.org/
+    max_items: 25
+    feed_link_only: true
+    language: en
+    tags: [R, R-help, mailing list]
+
+  - id: community:mailarchive:r-devel
+    type: rss
+    source_type: community_forum
+    platform: r-mailing-list
+    name: R-devel mailing list
+    url: https://www.mail-archive.com/r-devel@r-project.org/maillist.xml
+    source_url: https://www.mail-archive.com/r-devel@r-project.org/
+    max_items: 25
+    feed_link_only: true
+    language: en
+    tags: [R, R-devel, mailing list]
+
+  - id: community:mailarchive:r-package-devel
+    type: rss
+    source_type: community_forum
+    platform: r-mailing-list
+    name: R-package-devel mailing list
+    url: https://www.mail-archive.com/r-package-devel@r-project.org/maillist.xml
+    source_url: https://www.mail-archive.com/r-package-devel@r-project.org/
+    max_items: 25
+    feed_link_only: true
+    language: en
+    tags: [R, package development, mailing list]
+
+  - id: community:mailarchive:r-sig-ecology
+    type: rss
+    source_type: community_forum
+    platform: r-mailing-list
+    name: R-sig-ecology mailing list
+    url: https://www.mail-archive.com/r-sig-ecology@r-project.org/maillist.xml
+    source_url: https://www.mail-archive.com/r-sig-ecology@r-project.org/
+    max_items: 25
+    feed_link_only: true
+    language: en
+    tags: [R, ecology, mailing list]
+
+  - id: community:bluesky:ropensci
+    type: rss
+    source_type: organization_social
+    platform: bluesky
+    name: rOpenSci on Bluesky
+    url: https://bsky.app/profile/ropensci.org/rss
+    source_url: https://bsky.app/profile/ropensci.org
+    max_items: 12
+    language: en
+    tags: [R, rOpenSci, Bluesky]
+
+  - id: community:bluesky:posit
+    type: rss
+    source_type: organization_social
+    platform: bluesky
+    name: Posit on Bluesky
+    url: https://bsky.app/profile/posit.co/rss
+    source_url: https://bsky.app/profile/posit.co
+    item_include_regex: '\bR\b|RStudio|Shiny|tidyverse|tidymodels|ggplot|dplyr|RMarkdown'
+    max_items: 12
+    language: en
+    tags: [R, Posit, Bluesky]
 
   - id: community:ropensci:blog
     type: rss
