@@ -1,0 +1,83 @@
+name: Web-R Community Historical Replay
+
+on:
+  push:
+    tags: ["webr-community-historical-raw-20261212"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webr-community-historical-raw-20261212
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
+      github.event.created && github.ref == 'refs/tags/webr-community-historical-raw-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    env:
+      REPLAY_ARCHIVE_SHA256: fb17835e1b5e8c948439beb95aeff8d073b0c4f2b5fd99ffe546c167a55f1612
+      REPLAY_MANIFEST_SHA256: 3909869a2f484f7a4f4900950ec0f51f1a04cd0bc69eaf85e6ed948af96afbe8
+      CH_DATABASE: Data_R_Community_Service
+      CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME: clickhouse-s1-r1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Prepare and announce ephemeral recipient
+        env:
+          CERTIFICATE_REF_TOKEN: ${{ github.token }}
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/community-replay"
+          openssl req -x509 -newkey rsa:3072 -nodes -sha256 -days 1 \
+            -subj "/CN=Web-R replay $GITHUB_RUN_ID" \
+            -keyout "$RUNNER_TEMP/community-replay/recipient.key" \
+            -out "$RUNNER_TEMP/community-replay/recipient.pem" 2>/dev/null
+          python3 scripts/webr_community_replay_transport.py announce "$RUNNER_TEMP/community-replay/recipient.pem"
+
+      - name: Read encrypted archive from the private SQL repository
+        env:
+          SQL_READ_TOKEN: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+        run: |
+          umask 077
+          relay="$RUNNER_TEMP/community-replay"
+          python3 scripts/webr_community_replay_transport.py receive "$relay/envelope.der"
+          openssl cms -decrypt -binary -inform DER -in "$relay/envelope.der" \
+            -recip "$relay/recipient.pem" -inkey "$relay/recipient.key" -out "$relay/input.tar.gz"
+          printf '%s  %s\n' "$REPLAY_ARCHIVE_SHA256" "$relay/input.tar.gz" | sha256sum --check --status
+          test -s "$relay/input.tar.gz"
+
+      - name: Verify and apply missing historical raw identities
+        env:
+          CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
+          CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
+          CH_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
+          CH_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
+          CH_SECURE: ${{ secrets.CH_SECURE || secrets.CLICKHOUSE_SECURE || 'false' }}
+        run: |
+          python3 scripts/backfill_r_community_jsonl_to_clickhouse.py \
+            --replay-bundle "$RUNNER_TEMP/community-replay/input.tar.gz" \
+            --manifest-sha256 "$REPLAY_MANIFEST_SHA256" --apply-replay
+          result=$(python3 scripts/backfill_r_community_jsonl_to_clickhouse.py \
+            --replay-bundle "$RUNNER_TEMP/community-replay/input.tar.gz" \
+            --manifest-sha256 "$REPLAY_MANIFEST_SHA256" --reconcile-replay)
+          if [[ "$result" != '{"input_rows": 185, "existing": 185, "insertable": 0}' ]]; then
+            echo 'Historical identity readback did not match the exact approved archive.'
+            exit 1
+          fi
+          printf '%s\n' "$result"
+
+      - name: Dispose of single-run key and runner copy
+        if: always()
+        run: |
+          relay="$RUNNER_TEMP/community-replay"
+          rm -f -- "$relay/recipient.key" "$relay/recipient.pem" "$relay/envelope.der" "$relay/input.tar.gz"
+          if [[ -d "$relay" ]]; then rmdir -- "$relay"; fi
