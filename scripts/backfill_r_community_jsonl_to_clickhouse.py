@@ -63,6 +63,10 @@ def main() -> int:
 
 
 def verify_rss_archive(root: Path) -> dict[str, Any]:
+    import feedparser
+
+    from collect_r_sources import canonicalize_url, compact_text, entry_datetime, html_to_text, make_external_id
+
     manifest = json.loads((root / "coverage.json").read_text(encoding="utf-8"))
     first_day, last_day = (date.fromisoformat(value) for value in manifest["period_kst"])
     if last_day < first_day:
@@ -78,7 +82,7 @@ def verify_rss_archive(root: Path) -> dict[str, Any]:
         raise ValueError("normalized row count mismatch or empty archive")
 
     receipts: dict[str, dict[str, Any]] = {}
-    object_hashes: set[str] = set()
+    objects: dict[str, list[Any]] = {}
     for path in sorted((root / "inbound").glob("*.json")):
         receipt = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(receipt, dict):
@@ -94,13 +98,25 @@ def verify_rss_archive(root: Path) -> dict[str, Any]:
             or receipt.get("object_path") != expected_object
         ):
             raise ValueError("invalid source receipt")
-        if digest not in object_hashes:
-            if hashlib.sha256((root / expected_object).read_bytes()).hexdigest() != digest:
+        if digest not in objects:
+            payload = (root / expected_object).read_bytes()
+            if hashlib.sha256(payload).hexdigest() != digest:
                 raise ValueError("original feed object hash mismatch")
-            object_hashes.add(digest)
+            objects[digest] = feedparser.parse(payload).entries
         receipts[path.stem] = receipt
-    if len(receipts) != manifest["inbound_receipts"] or len(object_hashes) != manifest["l0_payloads"]:
+    if len(receipts) != manifest["inbound_receipts"] or len(objects) != manifest["l0_payloads"]:
         raise ValueError("source receipt or object count mismatch")
+
+    feed_entries: dict[str, set[tuple[str, str, str, str]]] = {}
+    for capture_id, receipt in receipts.items():
+        entries = feed_entries[capture_id] = set()
+        for entry in objects[receipt["rss_payload_sha256"]]:
+            link = entry.get("link") or entry.get("id") or receipt["url"]
+            native_id = entry.get("id") or entry.get("guid") or link
+            title = compact_text(html_to_text(entry.get("title") or link))[:500]
+            published_at = entry_datetime(entry)
+            if published_at:
+                entries.add((native_id, link, title, published_at))
 
     external_ids: set[str] = set()
     covered_days: set[date] = set()
@@ -109,7 +125,8 @@ def verify_rss_archive(root: Path) -> dict[str, Any]:
         raw = item.get("raw")
         if not external_id or external_id in external_ids or not isinstance(raw, dict):
             raise ValueError("invalid or repeated normalized identity")
-        receipt = receipts.get(text(raw.get("rss_capture_id")))
+        capture_id = text(raw.get("rss_capture_id"))
+        receipt = receipts.get(capture_id)
         if (
             receipt is None or raw.get("collector") != "rss"
             or raw.get("rss_payload_sha256") != receipt.get("rss_payload_sha256")
@@ -123,13 +140,22 @@ def verify_rss_archive(root: Path) -> dict[str, Any]:
         posted_day = posted_at.astimezone(KST).date()
         if not first_day <= posted_day <= last_day:
             raise ValueError("publication date outside archive range")
+        native_id = text(raw.get("entry_id"))
+        link = text(raw.get("link"))
+        if (
+            (native_id, link, text(item.get("title")), posted_at.astimezone(KST).isoformat(timespec="seconds"))
+            not in feed_entries[capture_id]
+            or external_id != make_external_id(receipt["source_id"], native_id)
+            or item.get("canonical_url") != canonicalize_url(link)
+        ):
+            raise ValueError("normalized entry does not match the captured feed")
         external_ids.add(external_id)
         covered_days.add(posted_day)
 
     return {
         "state": "verified_local_archive",
         "inbound_receipts": len(receipts),
-        "l0_payloads": len(object_hashes),
+        "l0_payloads": len(objects),
         "l1_rows": len(items),
         "l1_sha256": items_sha256,
         "days_with_candidates": len(covered_days),
