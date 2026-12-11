@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+from datetime import date
 from pathlib import Path
 import sys
 import tarfile
@@ -8,8 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from backfill_r_community_jsonl_to_clickhouse import main, verify_replay_bundle, verify_replay_write_pressure
-from collect_r_sources import make_external_id
+from backfill_r_community_jsonl_to_clickhouse import main, prepare_replay_bundle, verify_replay_bundle, verify_replay_write_pressure
+from capture_webr_community import batch_checkpoint
+from collect_r_sources import make_external_id, write_capture_file
 
 
 def encode(value):
@@ -93,6 +95,34 @@ class CommunityReplayBundleTest(unittest.TestCase):
         self.assertEqual(rows, self.rows)
         self.assertEqual(proof["capture_count"], 2)
         self.assertEqual(proof["covered_dates"], 2)
+
+    def test_prepare_replay_from_archive_deduplicates_rows_and_never_replaces_output(self):
+        batch = self.path.parent / "captured"
+        batch.mkdir(mode=0o700)
+        for name in ("capture", "capture/inbound", "capture/l0", "normalized"):
+            (batch / name).mkdir(mode=0o700)
+        for name, body in self.files.items():
+            write_capture_file(batch / "capture" / name, body)
+        required = frozenset(row["source_id"] for row in self.rows)
+        write_capture_file(batch / "capture_config.yaml", encode({"sources": [{"id": source} for source in sorted(required)]}))
+        write_capture_file(batch / "normalized/latest.jsonl", b"".join(encode(row) + b"\n" for row in self.rows))
+        write_capture_file(batch / "normalized/latest_report.json", encode({
+            "item_count": 2, "started_at": "2026-11-26T10:00:00+09:00", "finished_at": "2026-11-26T10:01:00+09:00",
+            "source_counts": dict.fromkeys(required, 1), "errors": [],
+        }))
+        checkpoint = batch_checkpoint(batch, required)
+        write_capture_file(batch / "checkpoint.json", encode({**checkpoint, "source_code_commit": "a" * 40}))
+
+        first_day, last_day = date(2026, 11, 24), date(2026, 11, 26)
+        proof = prepare_replay_bundle(self.path, [batch, batch], first_day, last_day)
+        original = self.path.read_bytes()
+        rows, _ = verify_replay_bundle(self.path, proof["manifest_sha256"])
+        self.assertEqual({row["external_id"] for row in rows}, {row["external_id"] for row in self.rows})
+        self.assertEqual(proof["unobserved_dates"], 1)
+        self.assertEqual(proof["archive_checkpoints"], 1)
+        with self.assertRaises(FileExistsError):
+            prepare_replay_bundle(self.path, [batch], first_day, last_day)
+        self.assertEqual(self.path.read_bytes(), original)
 
     def test_rejects_altered_content_and_untrusted_archive_members(self):
         digest = self.write_archive(changed=next(iter(self.files)))

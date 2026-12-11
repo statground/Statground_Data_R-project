@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
@@ -46,6 +49,10 @@ def main() -> int:
     parser.add_argument("--verify-rss-archive", type=Path, help="verify a local RSS recovery archive before DB reconciliation")
     parser.add_argument("--replay-bundle", type=Path, help="verify a sealed RSS and Reddit historical archive")
     parser.add_argument("--manifest-sha256", help="trusted digest of the sealed replay manifest")
+    parser.add_argument("--prepare-replay", type=Path, help="seal a local replay bundle without accessing ClickHouse")
+    parser.add_argument("--archive-batch", action="append", type=Path, default=[], help="source capture batch to use for replay; repeatable")
+    parser.add_argument("--from-date", type=date.fromisoformat, help="first original publication date in Korea time")
+    parser.add_argument("--through-date", type=date.fromisoformat, help="last original publication date in Korea time")
     replay = parser.add_mutually_exclusive_group()
     replay.add_argument("--reconcile-replay", action="store_true", help="compare a verified replay with ClickHouse without inserting")
     replay.add_argument("--apply-replay", action="store_true", help="reconcile and apply a verified replay through the existing writer")
@@ -55,6 +62,18 @@ def main() -> int:
         parser.error("replay options require --replay-bundle")
     if args.replay_bundle and (not args.manifest_sha256 or args.verify_rss_archive or (args.apply_replay and args.dry_run)):
         parser.error("--replay-bundle requires --manifest-sha256 and accepts one verification or write mode")
+
+    if args.prepare_replay:
+        if args.verify_rss_archive or args.replay_bundle or not (args.archive_batch and args.from_date and args.through_date):
+            parser.error("--prepare-replay requires --archive-batch and both dates, with no other replay mode")
+        try:
+            proof = prepare_replay_bundle(args.prepare_replay, args.archive_batch, args.from_date, args.through_date)
+        except (KeyError, OSError, TypeError, ValueError, tarfile.TarError) as exc:
+            raise SystemExit(f"replay preparation failed: {exc}") from exc
+        print(json.dumps(proof, sort_keys=True))
+        return 0
+    if args.archive_batch or args.from_date or args.through_date:
+        parser.error("archive batch and date options require --prepare-replay")
 
     if args.verify_rss_archive is not None:
         try:
@@ -136,6 +155,104 @@ def read_replay_files(path: Path) -> dict[str, bytes]:
             with handle:
                 files[member.name] = handle.read()
     return files
+
+
+def prepare_replay_bundle(output: Path, batches: list[Path], first_day: date, last_day: date) -> dict[str, Any]:
+    import stat
+
+    from capture_webr_community import assert_private, read_private, verify_batch
+
+    if last_day < first_day or not 1 <= len(batches) <= MAX_REPLAY_FILES:
+        raise ValueError("invalid replay dates or number of source batches")
+    assert_private(output.parent, stat.S_IFDIR)
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(output)
+
+    candidates: dict[str, tuple[tuple[datetime, str], Path, dict, dict]] = {}
+    for batch in batches:
+        proof = verify_batch(batch)
+        if proof["required_incomplete"]:
+            raise ValueError("source batch lacks a verified required feed")
+        checkpoint_body = read_private(batch / "checkpoint.json")
+        if hashlib.sha256(checkpoint_body).hexdigest() != proof["checkpoint_sha256"]:
+            raise ValueError("source checkpoint changed after verification")
+        checkpoint = json.loads(checkpoint_body)
+        normalized = batch / "normalized/latest.jsonl"
+        rows = read_private(normalized)
+        if hashlib.sha256(rows).hexdigest() != checkpoint["normalized_jsonl_sha256"]:
+            raise ValueError("normalized rows changed after verification")
+        rank = (datetime.fromisoformat(checkpoint["collection_finished_at"]), proof["checkpoint_sha256"])
+        for row in parse_jsonl(normalized, rows.decode("utf-8").splitlines()):
+            identity = row["external_id"]
+            if identity not in candidates or candidates[identity][0] < rank:
+                candidates[identity] = (rank, batch, checkpoint, row)
+
+    files: dict[str, bytes] = {}
+    selected = []
+    checkpoints: set[str] = set()
+    for rank, batch, checkpoint, row in (candidates[key] for key in sorted(candidates)):
+        if not row.get("published_at"):
+            continue
+        published = datetime.fromisoformat(row["published_at"].replace("Z", "+00:00"))
+        if published.utcoffset() is None:
+            raise ValueError("archived publication time lacks an offset")
+        if not first_day <= published.astimezone(KST).date() <= last_day:
+            continue
+        raw = row["raw"]
+        receipt_id = raw.get("rss_capture_id") or raw["listing_capture_id"]
+        expected = checkpoint["capture_receipts"][receipt_id]
+        receipt_name = f"inbound/{receipt_id}.json"
+        receipt_body = files.get(receipt_name)
+        if receipt_body is None:
+            receipt_body = read_private(batch / "capture" / receipt_name)
+            files[receipt_name] = receipt_body
+        if hashlib.sha256(receipt_body).hexdigest() != expected["receipt_sha256"]:
+            raise ValueError("archived receipt differs from its checkpoint")
+        object_name = json.loads(receipt_body)["object_path"]
+        if object_name not in files:
+            files[object_name] = read_private(batch / "capture" / object_name)
+        selected.append(row)
+        checkpoints.add(rank[1])
+    if not selected:
+        raise ValueError("the selected archives contain no items in the requested publication dates")
+    files["l1/latest.jsonl"] = b"".join(
+        (json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n").encode() for row in selected
+    )
+    manifest = json.dumps({
+        "schema": "webr.community.replay.v1",
+        "period_kst": [first_day.isoformat(), last_day.isoformat()],
+        "rows": len(selected),
+        "archive_checkpoints": sorted(checkpoints),
+        "files": {name: hashlib.sha256(body).hexdigest() for name, body in files.items()},
+    }, sort_keys=True).encode()
+    files["manifest.json"] = manifest
+    if len(files) > MAX_REPLAY_FILES or sum(map(len, files.values())) > MAX_REPLAY_BYTES:
+        raise ValueError("selected replay exceeds the existing bundle limit; use a smaller period")
+
+    with tempfile.NamedTemporaryFile(dir=output.parent) as temporary:
+        with (
+            gzip.GzipFile(fileobj=temporary, mode="wb", filename="", mtime=0) as compressed,
+            tarfile.open(fileobj=compressed, mode="w|") as archive,
+        ):
+            for name, body in sorted(files.items()):
+                member = tarfile.TarInfo(name)
+                member.size = len(body)
+                member.mode = 0o600
+                archive.addfile(member, io.BytesIO(body))
+        temporary.flush()
+        os.fsync(temporary.fileno())
+        _, proof = verify_replay_bundle(Path(temporary.name), hashlib.sha256(manifest).hexdigest())
+        os.link(temporary.name, output)
+    directory = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return {
+        **proof,
+        "archive_checkpoints": len(checkpoints),
+        "unobserved_dates": (last_day - first_day).days + 1 - proof["covered_dates"],
+    }
 
 
 def verify_replay_bundle(path: Path, expected_sha256: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
