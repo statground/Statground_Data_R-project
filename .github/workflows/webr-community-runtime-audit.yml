@@ -2,7 +2,7 @@ name: Web-R Community Runtime Audit
 
 on:
   push:
-    tags: ["webr-community-runtime-audit-20261211", "webr-community-owner-manifest-readback-20261211"]
+    tags: ["webr-community-operating-runtime-audit-20261211"]
 
 permissions:
   contents: read
@@ -11,8 +11,7 @@ jobs:
   audit:
     if: >-
       github.repository == 'statground/Statground_Data_R-project' && github.run_attempt == 1 &&
-      github.event.created && (github.ref == 'refs/tags/webr-community-runtime-audit-20261211' ||
-      github.ref == 'refs/tags/webr-community-owner-manifest-readback-20261211')
+      github.event.created && github.ref == 'refs/tags/webr-community-operating-runtime-audit-20261211'
     runs-on: [self-hosted, linux, x64, webr-community-publisher]
     environment: web-r-community-publication
     timeout-minutes: 5
@@ -24,8 +23,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Compare owner manifest to the exact operating publisher
+        id: manifest
+        run: |
+          metadata="$(python3 scripts/webr_community_internal_audit.py --owner-metadata)"
+          AUDIT_METADATA="$metadata" python3 - <<'PY'
+          import json
+          import os
+
+          metadata = json.loads(os.environ["AUDIT_METADATA"])
+          print(json.dumps(metadata, sort_keys=True))
+          checks = [value for key, value in metadata.items() if key != "status"]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+              print("pins_match=" + str(bool(checks) and all(value is True for value in checks)).lower(), file=output)
+          PY
+
       - name: Check runner, publisher inputs and steady readers
-        if: github.ref == 'refs/tags/webr-community-runtime-audit-20261211'
+        if: steps.manifest.outputs.pins_match == 'true'
         env:
           WEBR_COMMUNITY_CLICKHOUSE_CONFIGS_B64: ${{ secrets.WEBR_COMMUNITY_CLICKHOUSE_CONFIGS_B64 }}
           WEBR_COMMUNITY_READER_INVENTORY_B64: ${{ secrets.WEBR_COMMUNITY_READER_INVENTORY_B64 }}
@@ -67,7 +81,3 @@ jobs:
               --endpoint "s1r1=$runtime/endpoints/s1r1.xml" --endpoint "s1r2=$runtime/endpoints/s1r2.xml" \
               --endpoint "s2r1=$runtime/endpoints/s2r1.xml" --endpoint "s2r2=$runtime/endpoints/s2r2.xml"
           fi
-
-      - name: Compare owner manifest metadata without reading credentials
-        if: github.ref == 'refs/tags/webr-community-owner-manifest-readback-20261211'
-        run: python3 scripts/webr_community_internal_audit.py --owner-metadata
