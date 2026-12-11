@@ -10,6 +10,7 @@ the only query is a fixed, single-row SELECT 1.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,8 @@ import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
+
+import materialize_community_publication_runtime as runtime
 
 
 ENDPOINT_NAMES = ("s1r1", "s1r2", "s2r1", "s2r2")
@@ -310,6 +313,55 @@ def check_stable_reader_authority(first: dict[str, tuple[Any, Any]], second: dic
         raise AuditError("readers did not prove distinct epochs with the same serving authority")
 
 
+def owner_manifest_checks(manifest: dict[str, Any], workflow_sha: str, materializer_sha: str) -> dict[str, bool]:
+    fields = {"schema", "source_sha", "sql_commit_sha", "workflow_sha256", "materializer_sha256",
+              "runner_name", "reader_inventory_revision", "files"}
+    source = manifest.get("source_sha")
+    files = manifest.get("files")
+    return {
+        "manifest_fields_match": set(manifest) == fields,
+        "manifest_schema_matches": manifest.get("schema") == "web-r.community.owner-inputs.v1",
+        "reviewed_source_is_sha": isinstance(source, str) and bool(runtime.SHA40.fullmatch(source)),
+        "sql_pin_matches": manifest.get("sql_commit_sha") == runtime.SQL_SHA,
+        "runner_name_matches": manifest.get("runner_name") == runtime.RUNNER_NAME,
+        "workflow_hash_matches": manifest.get("workflow_sha256") == workflow_sha,
+        "materializer_hash_matches": manifest.get("materializer_sha256") == materializer_sha,
+        "reader_revision_valid": type(manifest.get("reader_inventory_revision")) is int and manifest["reader_inventory_revision"] > 0,
+        "file_digest_fields_valid": isinstance(files, dict) and set(files) == set(runtime.OWNER_FILES)
+        and all(isinstance(value, str) and bool(runtime.SHA64.fullmatch(value)) for value in files.values()),
+    }
+
+
+def read_owner_manifest_checks() -> dict[str, bool]:
+    source = os.environ.get("GITHUB_SHA", "")
+    if (os.geteuid() == 0 or not runtime.SHA40.fullmatch(source)
+            or os.environ.get("RUNNER_NAME") != runtime.RUNNER_NAME
+            or os.environ.get("RUNNER_ENVIRONMENT") != "self-hosted"
+            or os.environ.get("GITHUB_REPOSITORY") != "statground/Statground_Data_R-project"):
+        raise AuditError("owner metadata read requires the expected publisher runner context")
+    root = Path(__file__).resolve().parents[1]
+    workflow = ".github/workflows/r-project-all.yml"
+    materializer = "scripts/materialize_community_publication_runtime.py"
+    try:
+        head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, timeout=5).decode().strip()
+        if head != source:
+            raise AuditError("owner metadata read requires the exact checked-out source")
+        hashes = {}
+        for name in (workflow, materializer):
+            committed = subprocess.check_output(["git", "-C", str(root), "show", source + ":" + name], stderr=subprocess.DEVNULL, timeout=5)
+            if len(committed) > 512 * 1024 or (root / name).read_bytes() != committed:
+                raise AuditError("owner metadata read found changed publication source files")
+            hashes[name] = hashlib.sha256(committed).hexdigest()
+        runtime.private_owner_directory(runtime.OWNER_INPUT_DIR)
+        raw = runtime.private_owner_bytes(runtime.OWNER_INPUT_DIR / "manifest.json", 16 * 1024)
+        manifest = runtime.private_json(raw)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise AuditError("owner manifest metadata is unavailable or invalid") from None
+    if not isinstance(manifest, dict):
+        raise AuditError("owner manifest must be a JSON object")
+    return owner_manifest_checks(manifest, hashes[workflow], hashes[materializer])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", action="append", default=[], help="name=/absolute/owner-only/client.xml")
@@ -319,9 +371,13 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--db-only", action="store_true", help="skip reader GETs and report DB connectivity only")
     mode.add_argument("--readers-only", action="store_true", help="skip native database connectivity checks")
+    mode.add_argument("--owner-metadata", action="store_true", help="report manifest comparisons without reading private runtime bundles")
     parser.add_argument("--verify-stable-authority", action="store_true", help="repeat reader GETs and check stable epochs and shared serving authority")
     args = parser.parse_args(argv)
     try:
+        if args.owner_metadata:
+            print(json.dumps({"status": "owner_metadata_only", **read_owner_manifest_checks()}, sort_keys=True))
+            return 0
         if not 0 < args.timeout_seconds <= 10:
             raise AuditError("per-call timeout must be between 0 and 10 seconds")
         if args.db_only and args.verify_stable_authority:
