@@ -50,10 +50,54 @@ def pinned_loader(path, publisher):
 
 def restored_source_sql(source):
     start = "    source_rows AS\n    (\n"
-    notebook = "        SELECT\n            'notebook',"
+    source_notebook = "        SELECT\n            'notebook',"
     prefix, branches = source.split(start)
-    _, restored = branches.split(notebook)
-    sql = prefix + start + notebook + restored
+    _, restored = branches.split(source_notebook)
+    _, notebook_from = restored.split("          FROM webr_webr.v_d1_notebook AS n", 1)
+    # UNION uses names from the first branch. Preserve the article branch's
+    # aliases on the equivalent notebook expressions when omitting that branch.
+    notebook_select = """
+        SELECT
+            'notebook' AS source,
+            toString(n.uuid) AS uuid,
+            if(isNull(n.uuid_user), '', toString(n.uuid_user)) AS user_uuid,
+            '' AS source_user_nickname,
+            '' AS source_user_role,
+            'Web-R Notebook' AS category,
+            '' AS category_uuid,
+            'notebook' AS category_url,
+            '' AS category_url_sub,
+            '' AS source_type,
+            if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)) AS source_id,
+            '' AS source_name,
+            '' AS platform,
+            coalesce(nullIf(n.title, ''), '제목 없음') AS title,
+            coalesce(n.description, '') AS content,
+            '' AS file_url,
+            '' AS file_name,
+            toUInt8(if(ifNull(n.created_at, epoch) >= as_of_kst - toIntervalDay(7), 1, 0)) AS is_new,
+            toUInt8(0) AS is_secret,
+            ifNull(n.created_at, epoch) AS created_at,
+            n.updated_at AS updated_at,
+            toUInt64(0) AS cnt_read,
+            toUInt64(0) AS cnt_comment,
+            concat('/webr/notebook/view/', if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)), '/') AS url,
+            '' AS youtube_thumbnail,
+            '' AS youtube_url,
+            CAST(NULL AS Nullable(DateTime64(3, 'Asia/Seoul'))) AS youtube_publish_date,
+            toUInt64(0) AS youtube_views,
+            toInt64(0) AS sort_priority,
+            toUInt8(coalesce(n.active, 0)) AS article_active,
+            'ko' AS language_code,
+            ifNull(n.created_at, epoch) AS sort_created_at,
+            ifNull(n.created_at, epoch) AS sort_youtube_at,
+            toUInt64(0) AS sort_hot
+          FROM webr_webr.v_d1_notebook AS n"""
+    article_select = branches.split("          FROM webr_board.v_article", 1)[0]
+    aliases = r" AS ([a-z_]+)(?:,|$)"
+    if re.findall(aliases, article_select, re.M) != re.findall(aliases, notebook_select, re.M)[:-1]:
+        raise AuditError("the scoped projection column aliases differ from the pinned loader")
+    sql = prefix + start + notebook_select + notebook_from
     limits = {
         "WHERE coalesce(n.active, 0) = 1 AND coalesce(n.share, 0) = 1":
             "AND toString(n.uuid_share) IN (" + ", ".join(f"'{key}'" for key in sorted(NOTEBOOK_SHARES)) + ")",
