@@ -3,11 +3,12 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import time
 
-from clickhouse_pressure_gate import build_pressure_query, evaluate, load_targets, load_thresholds
+from clickhouse_pressure_gate import evaluate, fetch_snapshot, load_targets, load_thresholds
 from webr_community_internal_audit import (
     ACTIVE_COMMUNITY_LEASE_SQL,
     AuditError,
@@ -21,42 +22,42 @@ from webr_community_internal_audit import (
 from webr_community_recovered_publication_audit import pinned_loader, read_only_client
 
 
-def publication_targets(contents):
+def publication_pressure_env(contents, credentials):
     boundary = "      - name: Gate exact community publication write targets\n"
     marker = "          CLICKHOUSE_PRESSURE_GATE_TARGETS: >-\n"
     if contents.count(boundary) != 1:
         raise AuditError("held publication pressure step differs")
     scope = contents.split(boundary, 1)[1].split("\n      - name:", 1)[0]
     targets = scope.split(marker, 1)[1].split("\n        run:", 1)[0]
-    return load_targets({"CLICKHOUSE_PRESSURE_GATE_TARGETS": "".join(target.strip() for target in targets.splitlines())})
+    env = {
+        key: credentials[key]
+        for key in ("CH_HOST", "CH_PORT", "CH_USER", "CH_PASSWORD", "CH_SECURE")
+    }
+    setting = r'^  (CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME|CLICKHOUSE_PRESSURE_GATE_[A-Z_]+): \"?([a-z0-9.-]+)\"?$'
+    env.update(dict(re.findall(setting, contents, flags=re.M)))
+    env["CLICKHOUSE_PRESSURE_GATE_TARGETS"] = "".join(target.strip() for target in targets.splitlines())
+    if len(load_targets(env)) != 6 or not env.get("CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME"):
+        raise AuditError("held publication pressure targets or endpoint differ")
+    return env
 
 
-def pressure_guard(client, endpoints, targets):
-    query = build_pressure_query(targets)
-    thresholds = load_thresholds({})
-    expected_replica = sum(1 for kind, _, _ in targets if kind == "replica")
-    expected_local = len(targets) - expected_replica
-    measurements = {}
-    for endpoint in endpoints:
-        rows = client.query(endpoint.name, query)
-        if len(rows) != 1:
-            raise AuditError("pressure gate did not return unique local metrics")
-        row = rows[0]
-        row["expected_replica_target_count"] = expected_replica
-        row["expected_local_target_count"] = expected_local
-        row["expected_endpoint_hostname"] = f"clickhouse-{endpoint.name[:2]}-{endpoint.name[2:]}"
-        reasons = evaluate(row, thresholds)
-        if reasons:
-            raise AuditError(json.dumps({"status": "blocked", "phase": "pressure_gate", "endpoint": endpoint.name, "reasons": reasons}))
-        measurements[endpoint.name] = {
-            "replica_targets": int(row["replica_target_count"]),
-            "local_targets": int(row["local_target_count"]),
-            "iowait_normalized": row["iowait_normalized"],
-        }
-    return measurements
+def pressure_guard(env):
+    try:
+        row = fetch_snapshot(env)
+        reasons = evaluate(row, load_thresholds(env))
+    except (ValueError, RuntimeError) as error:
+        raise AuditError(json.dumps({"status": "blocked", "phase": "original_http_pressure_gate", "reason": str(error)})) from None
+    if reasons:
+        raise AuditError(json.dumps({"status": "blocked", "phase": "original_http_pressure_gate", "reasons": reasons}))
+    return {
+        "endpoint": row["endpoint_hostname"],
+        "replica_targets": int(row["replica_target_count"]),
+        "local_targets": int(row["local_target_count"]),
+        "iowait_normalized": row["iowait_normalized"],
+    }
 
 
-def audit(client, endpoints, loader_module, publisher_module, targets):
+def audit(client, endpoints, loader_module, publisher_module, pressure_env):
     loader = loader_module.Loader(client, endpoints)
     publisher = loader.publisher
     before = publisher.latest_state()
@@ -64,7 +65,7 @@ def audit(client, endpoints, loader_module, publisher_module, targets):
         raise AuditError("the held publication has no complete serving generation")
     if check_active_lease_counts(publisher.all_queries(ACTIVE_COMMUNITY_LEASE_SQL)):
         raise AuditError("an active publication lease prevented the full candidate audit")
-    pre_pressure = pressure_guard(client, endpoints, targets)
+    pre_pressure = pressure_guard(pressure_env)
     print(json.dumps({"status": "full_candidate_read_admitted", "pressure": pre_pressure}, sort_keys=True), flush=True)
 
     generation = publisher_module.format_time(publisher.database_now())
@@ -75,7 +76,7 @@ def audit(client, endpoints, loader_module, publisher_module, targets):
         raise AuditError("held serving authority changed across full candidate read")
     if check_active_lease_counts(publisher.all_queries(ACTIVE_COMMUNITY_LEASE_SQL)):
         raise AuditError("a publication lease appeared during the full candidate read")
-    pressure_guard(client, endpoints, targets)
+    pressure_guard(pressure_env)
     return {
         "status": "held_full_candidate_preflight_pass",
         "held_day": before.published_at[:10],
@@ -97,7 +98,7 @@ def main():
     parser.add_argument("--sql-directory", type=Path, required=True)
     args = parser.parse_args()
     configs, _ = held_owner_inputs()
-    targets = publication_targets(Path(PUBLISHER_WORKFLOW).read_text(encoding="utf-8"))
+    pressure_env = publication_pressure_env(Path(PUBLISHER_WORKFLOW).read_text(encoding="utf-8"), os.environ)
     publisher = pinned_sql_module(args.sql_directory / "webr_community_generation_publisher.py")
     loader = pinned_loader(args.sql_directory / "webr_community_generation_loader.py", publisher)
     with tempfile.TemporaryDirectory(prefix="webr-full-candidate-read.", dir=os.environ["RUNNER_TEMP"]) as private:
@@ -109,7 +110,7 @@ def main():
         client = read_only_client(publisher, args.client, endpoints, full_source=loader.SOURCE_SQL)
         client.set_operation_deadline(time.monotonic() + 240)
         try:
-            result = audit(client, endpoints, loader, publisher, targets)
+            result = audit(client, endpoints, loader, publisher, pressure_env)
         except publisher.PublishError as error:
             raise AuditError(str(error)) from None
     print(json.dumps(result, sort_keys=True))
