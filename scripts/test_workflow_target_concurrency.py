@@ -11,8 +11,9 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 PUBLICATION_ADMISSION_CONDITION = (
-    "always() && !cancelled() && github.event_name == 'schedule' && "
-    "github.ref == 'refs/heads/main' && github.run_attempt == '1' && "
+    "always() && !cancelled() && github.run_attempt == '1' && "
+    "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||"
+    " (github.event_name == 'push' && github.ref == 'refs/tags/webr-community-publish-recovery-20261212-once' && inputs.scope == 'publication')) && "
     "needs.collect.result == 'success' && "
     "(inputs.scope == 'publication' || ((inputs.scope == 'all' || "
     "inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))"
@@ -195,6 +196,21 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
                     self.assertFalse(evaluate(condition, scope, 100, **{
                         "needs.collect.result": "success", "needs.cdn-export.result": "success", **overrides,
                     }))
+
+    def test_only_the_approved_single_publication_tag_may_run(self):
+        condition = self.jobs["community-publication"]["if"]
+        context = {
+            "github.event_name": "push",
+            "github.ref": "refs/tags/webr-community-publish-recovery-20261212-once",
+            "needs.collect.result": "success",
+            "needs.cdn-export.result": "skipped",
+        }
+        self.assertTrue(evaluate(condition, "publication", 100, **context))
+        self.assertFalse(evaluate(condition, "all", 100, **context))
+        self.assertFalse(evaluate(condition, "cdn", 100, **context))
+        for refusal in ({"github.run_attempt": "2"}, {"cancelled": True},
+                        {"needs.collect.result": "failure"}, {"github.event_name": "workflow_dispatch"}):
+            self.assertFalse(evaluate(condition, "publication", 100, **{**context, **refusal}))
 
     def test_export_job_regates_its_exact_write_target_before_mutation(self):
         steps = self.jobs["cdn-export"]["steps"]
