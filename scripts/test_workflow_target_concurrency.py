@@ -11,8 +11,10 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 PUBLICATION_ADMISSION_CONDITION = (
-    "always() && !cancelled() && github.event_name == 'schedule' && "
-    "github.ref == 'refs/heads/main' && github.run_attempt == '1' && "
+    "always() && !cancelled() && github.run_attempt == '1' && "
+    "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
+    "(github.event_name == 'push' && github.actor == 'statground' &&"
+    " startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') && inputs.scope == 'publication')) && "
     "needs.collect.result == 'success' && "
     "(inputs.scope == 'publication' || ((inputs.scope == 'all' || "
     "inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))"
@@ -27,13 +29,14 @@ def evaluate(expression: str, scope: str, run_id: int, **values):
         "github.event_name": "schedule",
         "github.ref": "refs/heads/main",
         "github.run_attempt": "1",
+        "github.actor": "statground",
         **values,
     }
     source = expression.strip()
     if source.startswith("${{"):
         source = source[3:-2].strip()
     source = re.sub(
-        r"\b(?:inputs\.[a-z_]+|github\.(?:run_id|event_name|ref|run_attempt)|needs\.[a-z-]+\.result)\b",
+        r"\b(?:inputs\.[a-z_]+|github\.(?:run_id|event_name|ref|run_attempt|actor)|needs\.[a-z-]+\.result)\b",
         lambda match: repr(context[match.group()]),
         source,
     )
@@ -66,6 +69,9 @@ def evaluate(expression: str, scope: str, run_id: int, **values):
                 return True
             if node.func.id == "cancelled" and not node.args and not node.keywords:
                 return values.get("cancelled", False)
+            if node.func.id == "startsWith" and len(node.args) == 2 and not node.keywords:
+                text, prefix = (read(arg) for arg in node.args)
+                return text.lower().startswith(prefix.lower())
             if node.func.id == "format" and not node.keywords:
                 pattern, *args = [read(arg) for arg in node.args]
                 return pattern.format(*args)
@@ -195,6 +201,29 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
                     self.assertFalse(evaluate(condition, scope, 100, **{
                         "needs.collect.result": "success", "needs.cdn-export.result": "success", **overrides,
                     }))
+
+    def test_supplemental_publication_admission_and_write_guards(self):
+        job = self.jobs["community-publication"]
+        admission = job["if"]
+        context = {
+            "github.event_name": "push", "github.actor": "statground",
+            "github.ref": "refs/tags/webr-community-publish-fallback-2026-12-13",
+            "needs.collect.result": "success", "needs.cdn-export.result": "skipped",
+        }
+        self.assertTrue(evaluate(admission, "publication", 100, **context))
+        self.assertFalse(evaluate(admission, "cdn", 100, **context))
+        for override in (
+            {"github.actor": "other"}, {"github.run_attempt": "2"}, {"cancelled": True},
+            {"github.ref": "refs/tags/webr-community-publish-signed-prepare-20261212-once"},
+            {"needs.collect.result": "failure"},
+        ):
+            self.assertFalse(evaluate(admission, "publication", 100, **{**context, **override}))
+        steps = job["steps"]
+        gate = next(i for i, step in enumerate(steps) if step.get("id") == "publication_admission")
+        self.assertIn("webr_community_publication_fallback.py qualify", steps[gate]["run"])
+        self.assertEqual(steps[-1]["if"], "always()")
+        for step in steps[gate + 1:-1]:
+            self.assertEqual(step.get("if"), "steps.publication_admission.outputs.publish == 'true'", step["name"])
 
     def test_export_job_regates_its_exact_write_target_before_mutation(self):
         steps = self.jobs["cdn-export"]["steps"]

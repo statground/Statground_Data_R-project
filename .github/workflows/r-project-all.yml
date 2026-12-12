@@ -1415,8 +1415,10 @@ jobs:
     name: Publish exact Web-R community generation
     needs: [collect, cdn-export]
     if: >-
-      always() && !cancelled() && github.event_name == 'schedule' &&
-      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      always() && !cancelled() && github.run_attempt == '1' &&
+      ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.actor == 'statground' &&
+      startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') && inputs.scope == 'publication')) &&
       needs.collect.result == 'success' &&
       (inputs.scope == 'publication' || ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))
     concurrency:
@@ -1456,6 +1458,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Verify the Community publication trigger
+        run: python3 scripts/webr_community_publication_fallback.py identity
 
       - name: Validate protected publication settings
         env:
@@ -1548,7 +1553,14 @@ jobs:
           ln -s clickhouse "$client_root/bin/clickhouse-client"
           "$client_root/bin/clickhouse-client" --version
 
+      - name: Admit only a due supplemental publication
+        id: publication_admission
+        run: |
+          python3 scripts/webr_community_publication_fallback.py qualify \
+            --runtime-dir "$COMMUNITY_RUNTIME_DIR" --sql-source statground-sql
+
       - name: Gate exact community publication write targets
+        if: steps.publication_admission.outputs.publish == 'true'
         env:
           CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
           CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
@@ -1565,6 +1577,7 @@ jobs:
         run: python scripts/clickhouse_pressure_gate.py
 
       - name: Checkout Web-R CDN2 community
+        if: steps.publication_admission.outputs.publish == 'true'
         uses: actions/checkout@v7
         with:
           repository: statground/web-r_CDN2_community
@@ -1574,6 +1587,7 @@ jobs:
           persist-credentials: false
 
       - name: Preflight and load exact community generation
+        if: steps.publication_admission.outputs.publish == 'true'
         id: community_loader
         run: |
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
@@ -1618,6 +1632,7 @@ jobs:
           echo "generation=$generation" >> "$GITHUB_OUTPUT"
 
       - name: Export the exact loaded community generation
+        if: steps.publication_admission.outputs.publish == 'true'
         env:
           CLICKHOUSE_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
           CLICKHOUSE_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
@@ -1683,6 +1698,7 @@ jobs:
           PY
 
       - name: Commit and push exact Web-R community generation
+        if: steps.publication_admission.outputs.publish == 'true'
         id: web_r_cdn2_community
         working-directory: web-r_CDN2_community
         env:
@@ -1715,6 +1731,7 @@ jobs:
           echo "commit_sha=$commit_sha" >> "$GITHUB_OUTPUT"
 
       - name: Verify immutable jsDelivr generation and complete Workshop
+        if: steps.publication_admission.outputs.publish == 'true'
         env:
           R_ECOSYSTEM_CONTENT_KEY: ${{ secrets.R_ECOSYSTEM_CONTENT_KEY }}
         run: |
@@ -1728,6 +1745,7 @@ jobs:
             --backoff-seconds 5
 
       - name: Preflight exact application reader transition
+        if: steps.publication_admission.outputs.publish == 'true'
         id: community_preflight
         run: |
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
@@ -1758,6 +1776,7 @@ jobs:
           PY
 
       - name: Publish and reopen exact application readers
+        if: steps.publication_admission.outputs.publish == 'true'
         run: |
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
           publisher="statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py"

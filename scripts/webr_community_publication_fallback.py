@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Request or admit one supplemental publication after an overdue Web-R release."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import urllib.request
+from zoneinfo import ZoneInfo
+
+
+REPOSITORY = "statground/Statground_Data_R-project"
+GIT_ORIGIN = f"git@github.com:{REPOSITORY}.git"
+PUBLISHER_ACTOR = "statground"
+MAIN = "refs/heads/main"
+TAG_PREFIX = "refs/tags/webr-community-publish-fallback-"
+KST = ZoneInfo("Asia/Seoul")
+MAX_RELEASE_AGE = dt.timedelta(hours=24)
+# The public preview exposes the candidate creation time. The existing publisher
+# job is limited to 45 minutes, and the protected check uses the real release time.
+PUBLIC_CLOCK_MARGIN = dt.timedelta(minutes=45)
+SHA = re.compile(r"[0-9a-f]{40}")
+GENERATION = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6})(?::\d{1,20}){3}")
+
+
+class FallbackError(RuntimeError):
+    pass
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        cwd=repo,
+        check=True, capture_output=True, text=True, timeout=30,
+    ).stdout
+
+
+def remote_refs(repo: Path, *wanted: str) -> dict[str, str]:
+    result = {}
+    for line in git(repo, "ls-remote", "--refs", "origin", *wanted).splitlines():
+        digest, ref = line.split("\t")
+        if not SHA.fullmatch(digest) or ref not in wanted or ref in result:
+            raise FallbackError("unexpected Git remote ref")
+        result[ref] = digest
+    return result
+
+
+def daily_tag(now: dt.datetime) -> str:
+    return TAG_PREFIX + now.astimezone(KST).date().isoformat()
+
+
+def public_generation() -> dt.datetime:
+    markers = set()
+    for section in ("rcommunity", "community"):
+        url = f"https://www.web-r.org/homepage/content-summary/?section={section}&lang=ko"
+        request = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=12) as response:
+            if response.status != 200 or response.geturl() != url:
+                raise FallbackError("unexpected public preview response")
+            raw = response.read(65537)
+        if len(raw) > 65536:
+            raise FallbackError("public preview is too large")
+        preview = json.loads(raw)
+        if preview.get("ok") is not True or preview.get("section") != section:
+            raise FallbackError("public preview is unavailable")
+        marker = str(preview.get("community_generation", ""))
+        if preview.get("closed") is True or not GENERATION.fullmatch(marker):
+            raise FallbackError("public preview is missing a serving generation")
+        markers.add(marker)
+    if len(markers) != 1:
+        raise FallbackError("public cards report different generations")
+    match = GENERATION.fullmatch(markers.pop())
+    return dt.datetime.fromisoformat(match[1]).replace(tzinfo=dt.timezone.utc)
+
+
+def request_fallback(repo: Path, now: dt.datetime, *, apply: bool) -> dict:
+    if git(repo, "remote", "get-url", "origin").strip() != GIT_ORIGIN:
+        raise FallbackError("supplemental publisher Git origin differs")
+    tag = daily_tag(now)
+    refs = remote_refs(repo, MAIN, tag)
+    head = refs.get(MAIN)
+    if not head:
+        raise FallbackError("default branch is unavailable")
+    if tag in refs:
+        return {"status": "already_requested_today", "tag": tag}
+    created = public_generation()
+    if now - created < MAX_RELEASE_AGE + PUBLIC_CLOCK_MARGIN:
+        return {"status": "recent_publication", "generation_created_at": created.isoformat(), "tag": tag}
+    if not apply:
+        return {"status": "would_request", "tag": tag, "head": head}
+    git(repo, "fetch", "--quiet", "--no-tags", "origin", MAIN)
+    if git(repo, "rev-parse", "FETCH_HEAD").strip() != head:
+        raise FallbackError("default branch changed during fallback request")
+    git(repo, "push", "--quiet", "origin", f"{head}:{tag}")
+    if remote_refs(repo, tag).get(tag) != head:
+        raise FallbackError("supplemental publication tag did not verify")
+    return {"status": "requested", "tag": tag, "head": head}
+
+
+def verify_workflow_identity(repo: Path, env: dict[str, str]) -> str:
+    event, ref, head = (env.get(key, "") for key in ("GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_SHA"))
+    if env.get("GITHUB_REPOSITORY") != REPOSITORY or env.get("GITHUB_RUN_ATTEMPT") != "1":
+        raise FallbackError("publication workflow context differs")
+    if event == "schedule" and ref == MAIN:
+        return "scheduled"
+    if (event != "push" or env.get("GITHUB_ACTOR") != PUBLISHER_ACTOR or
+            not re.fullmatch(re.escape(TAG_PREFIX) + r"\d{4}-\d{2}-\d{2}", ref) or not SHA.fullmatch(head)):
+        raise FallbackError("supplemental publication identity differs")
+    if git(repo, "rev-parse", "HEAD").strip() != head or remote_refs(repo, MAIN, ref) != {MAIN: head, ref: head}:
+        raise FallbackError("supplemental tag must match the current default branch")
+    return "fallback"
+
+
+def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
+    # The workflow has already verified the immutable Statground SQL checkout and
+    # materialized the existing owner-only credentials for these four endpoints.
+    sys.path.insert(0, str(sql / "docker-compose" / "50005_Clickhouse_Statground"))
+    import webr_community_generation_publisher as native
+
+    endpoints = [native.Endpoint(name, runtime / "endpoints" / f"{name}.xml") for name in native.ENDPOINT_NAMES]
+    client = native.Client(runtime / "clickhouse-client" / "bin" / "clickhouse-client", endpoints)
+    publisher = native.Publisher(client, endpoints)
+    try:
+        current = publisher.latest_state()
+        now = publisher.database_now()
+    except native.PublishError as error:
+        raise FallbackError("the publisher could not verify current release authority") from error
+    if ref != daily_tag(now):
+        return {"status": "expired_publication_date", "publish": False}
+    if not current.generation_id or not current.published_at:
+        raise FallbackError("a certified serving generation is required")
+    published = native.parse_rfc3339(current.published_at, "publication time")
+    due = now - published >= MAX_RELEASE_AGE
+    return {"status": "overdue" if due else "recent_publication", "publish": due,
+            "published_at": published.isoformat(), "checked_at": now.isoformat()}
+
+
+def main() -> int:
+    cli = argparse.ArgumentParser(description=__doc__)
+    modes = cli.add_subparsers(dest="mode", required=True)
+    request = modes.add_parser("request")
+    request.add_argument("--repo", type=Path, required=True)
+    request.add_argument("--apply", action="store_true")
+    modes.add_parser("identity")
+    qualify = modes.add_parser("qualify")
+    qualify.add_argument("--runtime-dir", type=Path, required=True)
+    qualify.add_argument("--sql-source", type=Path, required=True)
+    args = cli.parse_args()
+    try:
+        if args.mode == "request":
+            result = request_fallback(args.repo, dt.datetime.now(tz=dt.timezone.utc), apply=args.apply)
+        else:
+            source = verify_workflow_identity(Path.cwd(), dict(os.environ))
+            result = {"status": source}
+            if args.mode == "qualify":
+                result = {"status": "scheduled", "publish": True} if source == "scheduled" else check_release_age(
+                    args.runtime_dir, args.sql_source, os.environ["GITHUB_REF"],
+                )
+                with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+                    output.write("publish=" + str(result["publish"]).lower() + "\n")
+    except (FallbackError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(json.dumps({"status": "blocked", "error": type(error).__name__}), file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

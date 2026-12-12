@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+import datetime as dt
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import call, patch
+
+import webr_community_publication_fallback as fallback
+
+
+NOW = dt.datetime(2026, 12, 12, 15, 5, tzinfo=dt.timezone.utc)
+HEAD = "a" * 40
+TAG = fallback.TAG_PREFIX + "2026-12-13"
+REPO = Path("/example/source")
+
+
+class DailySupplementTest(unittest.TestCase):
+    def test_timer_does_not_push_when_the_generation_is_recent_or_tag_exists(self):
+        for existing in (False, True):
+            refs = {fallback.MAIN: HEAD, **({TAG: HEAD} if existing else {})}
+            with patch.object(fallback, "git", return_value=fallback.GIT_ORIGIN) as git, \
+                    patch.object(fallback, "remote_refs", return_value=refs), \
+                    patch.object(fallback, "public_generation", return_value=NOW - dt.timedelta(hours=24)) as current:
+                result = fallback.request_fallback(REPO, NOW, apply=True)
+            self.assertEqual(result["status"], "already_requested_today" if existing else "recent_publication")
+            self.assertEqual(result["tag"], TAG)
+            self.assertEqual(current.called, not existing)
+            git.assert_called_once_with(REPO, "remote", "get-url", "origin")
+
+    def test_timer_only_pushes_the_overdue_current_main_once(self):
+        changed_head = "b" * 40
+        for apply, git_head in ((False, HEAD), (True, HEAD), (True, changed_head)):
+            with self.subTest(apply=apply, git_head=git_head):
+                with patch.object(fallback, "git", side_effect=[fallback.GIT_ORIGIN, "", git_head, ""]) as git, \
+                        patch.object(fallback, "remote_refs", side_effect=[{fallback.MAIN: HEAD}, {TAG: HEAD}]) as refs, \
+                        patch.object(fallback, "public_generation", return_value=NOW - dt.timedelta(hours=25)):
+                    if git_head != HEAD:
+                        with self.assertRaisesRegex(fallback.FallbackError, "default branch changed"):
+                            fallback.request_fallback(REPO, NOW, apply=apply)
+                        self.assertNotIn(call(REPO, "push", "--quiet", "origin", f"{HEAD}:{TAG}"), git.call_args_list)
+                        continue
+                    result = fallback.request_fallback(REPO, NOW, apply=apply)
+                self.assertEqual(result, {"status": "requested" if apply else "would_request", "tag": TAG, "head": HEAD})
+                self.assertEqual(git.call_count, 4 if apply else 1)
+                self.assertEqual(refs.call_count, 2 if apply else 1)
+
+    def test_protected_runner_requires_the_expected_identity_and_current_main(self):
+        base = {"GITHUB_EVENT_NAME": "push", "GITHUB_SHA": HEAD, "GITHUB_REF": TAG, "GITHUB_ACTOR": "statground",
+                "GITHUB_REPOSITORY": fallback.REPOSITORY, "GITHUB_RUN_ATTEMPT": "1"}
+        with patch.object(fallback, "git", return_value=HEAD), \
+                patch.object(fallback, "remote_refs", return_value={fallback.MAIN: HEAD, TAG: HEAD}):
+            self.assertEqual(fallback.verify_workflow_identity(REPO, base), "fallback")
+        for overrides in (
+            {"GITHUB_ACTOR": "other-account"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+            {"GITHUB_REF": "refs/tags/webr-community-publish-signed-prepare-20261212-once"},
+            {"GITHUB_REF": fallback.TAG_PREFIX + "2026-12-13-extra"},
+        ):
+            with self.subTest(overrides=overrides):
+                with patch.object(fallback, "git") as git:
+                    with self.assertRaises(fallback.FallbackError):
+                        fallback.verify_workflow_identity(REPO, {**base, **overrides})
+                    git.assert_not_called()
+        with patch.object(fallback, "git", return_value=HEAD), \
+                patch.object(fallback, "remote_refs", return_value={fallback.MAIN: "b" * 40, TAG: HEAD}):
+            with self.assertRaisesRegex(fallback.FallbackError, "current default branch"):
+                fallback.verify_workflow_identity(REPO, base)
+        with patch.object(fallback, "git") as git:
+            self.assertEqual(fallback.verify_workflow_identity(
+                REPO, {**base, "GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": fallback.MAIN},
+            ), "scheduled")
+            git.assert_not_called()
+
+    def test_publisher_uses_exact_24_hour_release_time_and_korean_date(self):
+        for elapsed, tag, status in (
+            (dt.timedelta(hours=23, minutes=59, seconds=59), TAG, "recent_publication"),
+            (dt.timedelta(hours=24), TAG, "overdue"),
+            (dt.timedelta(hours=24, minutes=1), fallback.TAG_PREFIX + "2026-12-12", "expired_publication_date"),
+        ):
+            with self.subTest(status=status):
+                publisher = SimpleNamespace(
+                    latest_state=lambda: SimpleNamespace(generation_id="generation", published_at=(NOW - elapsed).isoformat()),
+                    database_now=lambda: NOW,
+                )
+                native = SimpleNamespace(
+                    ENDPOINT_NAMES=("s1r1", "s1r2", "s2r1", "s2r2"),
+                    Endpoint=lambda name, config: (name, config),
+                    Client=lambda binary, endpoints: (binary, endpoints),
+                    Publisher=lambda client, endpoints: publisher,
+                    parse_rfc3339=lambda value, field: dt.datetime.fromisoformat(value),
+                )
+                with patch.dict(sys.modules, {"webr_community_generation_publisher": native}), \
+                        patch.object(sys, "path", sys.path.copy()):
+                    check = fallback.check_release_age(Path("/example/runtime"), Path("/example/sql"), tag)
+                self.assertEqual(check["status"], status)
+                self.assertEqual(check["publish"], status == "overdue")
+
+
+if __name__ == "__main__":
+    unittest.main()
