@@ -7,6 +7,8 @@ import base64
 import json
 import os
 import pathlib
+import shutil
+import tempfile
 import sys
 import subprocess
 import textwrap
@@ -94,22 +96,40 @@ class PublicationFailClosedContractTest(unittest.TestCase):
                    {"fixture": marker}]
         healthy.update({name: base64.b64encode(json.dumps(value).encode()).decode() for name, value in zip(required[3:], bundles)})
         healthy["PATH"] = os.path.dirname(sys.executable) + ":/usr/bin:/bin"
-        complete = subprocess.run(["/bin/bash", "-c", script], env=healthy, cwd=ROOT, capture_output=True, text=True, timeout=3)
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        fixture_root = pathlib.Path(fixture.name)
+        scripts = fixture_root / "scripts"
+        scripts.mkdir()
+        for name in ("materialize_community_publication_runtime.py", "webr_community_prelease_runtime_proof.py"):
+            shutil.copyfile(ROOT / "scripts" / name, scripts / name)
+        (scripts / "webr_community_prelease_selection.py").write_text(
+            "PRELEASE_RUNTIME_SOURCE_SELECTION = None\n", encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q", str(fixture_root)], check=True)
+        subprocess.run(["git", "-C", str(fixture_root), "add", "scripts"], check=True)
+        subprocess.run(
+            ["git", "-C", str(fixture_root), "-c", "user.name=fixture",
+             "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+             "commit", "-qm", "Prepare legacy publication input fixture"],
+            check=True,
+        )
+        complete = subprocess.run(["/bin/bash", "-c", script], env=healthy, cwd=fixture_root, capture_output=True, text=True, timeout=3)
         self.assertEqual(complete.returncode, 0)
         self.assertEqual(json.loads(complete.stdout), {"status": "validated", "endpoint_count": 4, "reader_count": 1})
         self.assertEqual(complete.stderr, "")
         absent = (required[0], *required[3:])
-        incomplete = subprocess.run(["/bin/bash", "-c", script], env={name: value for name, value in healthy.items() if name not in absent}, cwd=ROOT, capture_output=True, text=True, timeout=3)
+        incomplete = subprocess.run(["/bin/bash", "-c", script], env={name: value for name, value in healthy.items() if name not in absent}, cwd=fixture_root, capture_output=True, text=True, timeout=3)
         self.assertNotEqual(incomplete.returncode, 0)
         self.assertEqual(incomplete.stdout, "")
         self.assertEqual(incomplete.stderr.splitlines(), [required[0] + " is required"])
         self.assertNotIn(marker, incomplete.stdout + incomplete.stderr)
         for missing in (required[3:], required[3:5]):
-            unavailable = subprocess.run(["/bin/bash", "-c", script], env={name: value for name, value in healthy.items() if name not in missing}, cwd=ROOT, capture_output=True, text=True, timeout=3)
+            unavailable = subprocess.run(["/bin/bash", "-c", script], env={name: value for name, value in healthy.items() if name not in missing}, cwd=fixture_root, capture_output=True, text=True, timeout=3)
             self.assertNotEqual(unavailable.returncode, 0); self.assertEqual(unavailable.stdout, "")
             self.assertNotIn(marker, unavailable.stderr)
         for name in required[:3]:
-            unavailable = subprocess.run(["/bin/bash", "-c", script], env={key: value for key, value in healthy.items() if key != name}, cwd=ROOT, capture_output=True, text=True, timeout=3)
+            unavailable = subprocess.run(["/bin/bash", "-c", script], env={key: value for key, value in healthy.items() if key != name}, cwd=fixture_root, capture_output=True, text=True, timeout=3)
             self.assertNotEqual(unavailable.returncode, 0);self.assertEqual(unavailable.stderr.strip(), name + " is required")
 
     def test_local_owner_input_option_is_scoped_to_existing_protected_publisher(self) -> None:
