@@ -11,20 +11,12 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 PUBLICATION_ADMISSION_CONDITION = (
-    "always() && !cancelled() && needs.collect.result == 'success' && "
+    "always() && !cancelled() && github.event_name == 'schedule' && "
+    "github.ref == 'refs/heads/main' && github.run_attempt == '1' && "
+    "needs.collect.result == 'success' && "
     "(inputs.scope == 'publication' || ((inputs.scope == 'all' || "
     "inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))"
 )
-PUBLICATION_HOLD_CONDITION = f"false && ({PUBLICATION_ADMISSION_CONDITION})"
-
-
-def publication_admission_condition(expression: str) -> str:
-    """Keep the reviewed admission rule testable beneath the temporary hold."""
-    if expression not in (PUBLICATION_ADMISSION_CONDITION, PUBLICATION_HOLD_CONDITION):
-        raise AssertionError("Publication admission condition differs from the reviewed rule")
-    return PUBLICATION_ADMISSION_CONDITION
-
-
 def evaluate(expression: str, scope: str, run_id: int, **values):
     """Evaluate the small expression subset used by actual queue/needs rules."""
     context = {
@@ -32,13 +24,16 @@ def evaluate(expression: str, scope: str, run_id: int, **values):
         "inputs.r_package_job": "all",
         "inputs.r_package_reverse_shard_index": "0",
         "github.run_id": run_id,
+        "github.event_name": "schedule",
+        "github.ref": "refs/heads/main",
+        "github.run_attempt": "1",
         **values,
     }
     source = expression.strip()
     if source.startswith("${{"):
         source = source[3:-2].strip()
     source = re.sub(
-        r"\b(?:inputs\.[a-z_]+|github\.run_id|needs\.[a-z-]+\.result)\b",
+        r"\b(?:inputs\.[a-z_]+|github\.(?:run_id|event_name|ref|run_attempt)|needs\.[a-z-]+\.result)\b",
         lambda match: repr(context[match.group()]),
         source,
     )
@@ -100,13 +95,6 @@ class WorkflowExpressionTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "Unsupported workflow expression"):
                     evaluate(expression, "publication", 1)
 
-    def test_hold_extraction_rejects_changed_admission_rules(self):
-        for expression in ("false", "false && true", f"true && ({PUBLICATION_ADMISSION_CONDITION})",
-                           PUBLICATION_HOLD_CONDITION.replace("!cancelled()", "always()")):
-            with self.subTest(expression=expression):
-                with self.assertRaisesRegex(AssertionError, "differs from the reviewed rule"):
-                    publication_admission_condition(expression)
-
 
 class WorkflowTargetConcurrencyTest(unittest.TestCase):
     @classmethod
@@ -167,7 +155,8 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
     def test_failed_intake_or_cdn_export_cannot_publish(self):
         publisher = self.jobs["community-publication"]
         self.assertEqual(publisher["needs"], ["collect", "cdn-export"])
-        admission = publication_admission_condition(publisher["if"])
+        admission = publisher["if"]
+        self.assertEqual(admission, PUBLICATION_ADMISSION_CONDITION)
         cases = (
             ("publication", "success", "skipped", True),
             ("publication", "failure", "skipped", False),
@@ -192,19 +181,20 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
                     "cancelled": True,
                 }))
 
-    def test_temporary_publication_hold_denies_every_intake_export_and_cancellation_state(self):
+    def test_publication_requires_first_scheduled_run_on_main(self):
         condition = self.jobs["community-publication"]["if"]
-        self.assertEqual(condition, PUBLICATION_HOLD_CONDITION)
-        for scope in ("all", "package", "social", "youtube-availability", "community",
-                      "community-digest", "notebook", "cdn", "publication"):
-            for intake in ("success", "failure", "cancelled", "skipped"):
-                for export in ("success", "failure", "cancelled", "skipped"):
-                    for cancelled in (False, True):
-                        with self.subTest(scope=scope, intake=intake, export=export, cancelled=cancelled):
-                            self.assertIs(evaluate(condition, scope, 100, **{
-                                "needs.collect.result": intake, "needs.cdn-export.result": export,
-                                "cancelled": cancelled,
-                            }), False)
+        contexts = (
+            {"github.event_name": "workflow_dispatch"},
+            {"github.event_name": "push", "github.ref": "refs/tags/webr-community-publish-test"},
+            {"github.ref": "refs/heads/feature"},
+            {"github.run_attempt": "2"},
+        )
+        for scope in ("publication", "cdn", "all"):
+            for overrides in contexts:
+                with self.subTest(scope=scope, overrides=overrides):
+                    self.assertFalse(evaluate(condition, scope, 100, **{
+                        "needs.collect.result": "success", "needs.cdn-export.result": "success", **overrides,
+                    }))
 
     def test_export_job_regates_its_exact_write_target_before_mutation(self):
         steps = self.jobs["cdn-export"]["steps"]
