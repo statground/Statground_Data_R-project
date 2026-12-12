@@ -1415,8 +1415,9 @@ jobs:
     name: Publish exact Web-R community generation
     needs: [collect, cdn-export]
     if: >-
-      always() && !cancelled() && github.event_name == 'schedule' &&
-      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      always() && !cancelled() && github.run_attempt == '1' &&
+      ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && github.ref == 'refs/tags/webr-community-publish-signed-prepare-20261212-once' && inputs.scope == 'publication')) &&
       needs.collect.result == 'success' &&
       (inputs.scope == 'publication' || ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))
     concurrency:
