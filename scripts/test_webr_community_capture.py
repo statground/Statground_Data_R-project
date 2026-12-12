@@ -62,6 +62,15 @@ class WebRCommunityCaptureTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "required source"):
             scoped_config(config, required | {legacy["id"]})
 
+    def test_configured_mastodon_and_workshop_feeds_use_exact_response_capture(self):
+        mastodon = {"id": "mastodon:account:ropensci", "type": "mastodon_account",
+                    "source_type": "organization_social", "url": "https://example.org/@org.rss"}
+        events = {"id": "community:posit:events", "type": "rss", "source_type": "workshop_event"}
+        api = {"id": "mastodon:account:api-only", "type": "mastodon_account", "source_type": "organization_social"}
+        result = scoped_config({"sources": [mastodon, events, api]}, frozenset({events["id"]}))
+        self.assertEqual(result["sources"], [events, {**mastodon, "public_api_fallback": False}])
+        self.assertNotIn("public_api_fallback", mastodon)
+
     def test_failed_required_source_is_preserved_as_incomplete(self):
         with tempfile.TemporaryDirectory() as owner:
             batch = Path(owner)

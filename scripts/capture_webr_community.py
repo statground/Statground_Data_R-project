@@ -22,7 +22,7 @@ from collect_r_sources import KST, RSourceCollector, write_capture_file
 from validate_r_community_collection import DEFAULT_REQUIRED_SOURCE_IDS, merge_required_sources
 
 
-SOURCE_TYPES = {"community_forum", "qna_feed", "social_tag", "fediverse_group", "organization_social"}
+SOURCE_TYPES = {"community_forum", "qna_feed", "social_tag", "fediverse_group", "organization_social", "workshop_event"}
 RECEIPT_TYPES = {
     "webr.rss_capture.v1": ("rss_capture_id", "rss_payload_sha256", ".xml"),
     "webr.reddit_listing_capture.v1": ("listing_capture_id", "listing_payload_sha256", ".html"),
@@ -54,6 +54,13 @@ def scoped_config(config: dict, required: frozenset[str]) -> dict:
         if source.get("enabled", True) and source.get("source_type") in SOURCE_TYPES
         and (source["type"] == "rss" or (source["type"] == "reddit_subreddit" and source.get("public_listing_origin")))
     ]
+    # Use the configured public feed for account sources so every item carries
+    # the same exact-response receipt already used by the replay verifier.
+    for source in config["sources"]:
+        if (source.get("enabled", True) and source.get("source_type") in SOURCE_TYPES
+                and source["type"] == "mastodon_account"
+                and source.get("url", "").startswith("https://") and source["url"].endswith(".rss")):
+            sources.append({**source, "public_api_fallback": False})
     ids = {source["id"] for source in sources}
     if not required.issubset(ids) or len(ids) != len(sources):
         raise ValueError("public capture config must include each required source exactly once")
