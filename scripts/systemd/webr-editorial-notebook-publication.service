@@ -1,0 +1,12 @@
+[Unit]
+Description=Register verified Web-R editorial Notebooks and read back their native records
+
+[Service]
+Type=oneshot
+StateDirectory=webr-editorial-notebook
+StateDirectoryMode=0700
+UMask=0077
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStart=/usr/bin/python3 -B %h/.local/share/webr-editorial-notebook/controller/scripts/publish_webr_editorial_notebook.py --source-repository %h/django/Web-R/web-r_contents --env-file %h/django/Web-R/web_r_go/.env --lock %h/.local/state/webr-editorial-notebook/write.lock --apply
+TimeoutStartSec=8min
+Nice=10

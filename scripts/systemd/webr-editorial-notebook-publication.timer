@@ -1,0 +1,10 @@
+[Unit]
+Description=Reconcile verified Web-R editorial Notebook publications
+
+[Timer]
+OnStartupSec=20s
+OnUnitInactiveSec=2min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
