@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import datetime as dt
 import json
 import os
@@ -27,6 +28,7 @@ MAX_RELEASE_AGE = dt.timedelta(hours=24)
 PUBLIC_CLOCK_MARGIN = dt.timedelta(minutes=45)
 SHA = re.compile(r"[0-9a-f]{40}")
 GENERATION = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6})(?::\d{1,20}){3}")
+SELECTOR = "scripts/webr_community_prelease_selection.py"
 
 
 class FallbackError(RuntimeError):
@@ -79,6 +81,33 @@ def public_generation() -> dt.datetime:
     return dt.datetime.fromisoformat(match[1]).replace(tzinfo=dt.timezone.utc)
 
 
+def qualified_source_ready(repo: Path, head: str) -> bool:
+    """Keep the daily tag available until main passes the source lineage gate."""
+    try:
+        body = git(repo, "show", f"{head}:{SELECTOR}")
+        if len(body.encode()) > 65536:
+            return False
+        nodes = ast.parse(body).body
+        if (nodes and isinstance(nodes[0], ast.Expr) and isinstance(nodes[0].value, ast.Constant)
+                and isinstance(nodes[0].value.value, str)):
+            nodes = nodes[1:]
+        if len(nodes) != 1:
+            return False
+        assignment = nodes[0]
+        if (not isinstance(assignment, ast.Assign)
+                or len(assignment.targets) != 1 or not isinstance(assignment.targets[0], ast.Name)
+                or assignment.targets[0].id != "PRELEASE_RUNTIME_SOURCE_SELECTION"):
+            return False
+        selected = ast.literal_eval(assignment.value)
+        ancestor = selected["source_binding"]["data_source_sha"]
+        if not isinstance(ancestor, str) or not SHA.fullmatch(ancestor) or ancestor == head:
+            return False
+        git(repo, "merge-base", "--is-ancestor", ancestor, head)
+        return git(repo, "diff", "--name-only", ancestor, head).splitlines() == [SELECTOR]
+    except (KeyError, SyntaxError, TypeError, ValueError, subprocess.CalledProcessError):
+        return False
+
+
 def request_fallback(repo: Path, now: dt.datetime, *, apply: bool) -> dict:
     if git(repo, "remote", "get-url", "origin").strip() != GIT_ORIGIN:
         raise FallbackError("supplemental publisher Git origin differs")
@@ -97,6 +126,8 @@ def request_fallback(repo: Path, now: dt.datetime, *, apply: bool) -> dict:
     git(repo, "fetch", "--quiet", "--no-tags", "origin", MAIN)
     if git(repo, "rev-parse", "FETCH_HEAD").strip() != head:
         raise FallbackError("default branch changed during fallback request")
+    if not qualified_source_ready(repo, head):
+        return {"status": "waiting_for_qualified_source", "tag": tag, "head": head}
     git(repo, "push", "--quiet", "origin", f"{head}:{tag}")
     if remote_refs(repo, tag).get(tag) != head:
         raise FallbackError("supplemental publication tag did not verify")

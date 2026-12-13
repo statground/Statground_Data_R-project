@@ -35,6 +35,7 @@ class DailySupplementTest(unittest.TestCase):
             with self.subTest(apply=apply, git_head=git_head):
                 with patch.object(fallback, "git", side_effect=[fallback.GIT_ORIGIN, "", git_head, ""]) as git, \
                         patch.object(fallback, "remote_refs", side_effect=[{fallback.MAIN: HEAD}, {TAG: HEAD}]) as refs, \
+                        patch.object(fallback, "qualified_source_ready", return_value=True), \
                         patch.object(fallback, "public_generation", return_value=NOW - dt.timedelta(hours=25)):
                     if git_head != HEAD:
                         with self.assertRaisesRegex(fallback.FallbackError, "default branch changed"):
@@ -45,6 +46,22 @@ class DailySupplementTest(unittest.TestCase):
                 self.assertEqual(result, {"status": "requested" if apply else "would_request", "tag": TAG, "head": HEAD})
                 self.assertEqual(git.call_count, 4 if apply else 1)
                 self.assertEqual(refs.call_count, 2 if apply else 1)
+
+    def test_unqualified_main_leaves_the_daily_tag_available(self):
+        with patch.object(fallback, "git", side_effect=[fallback.GIT_ORIGIN, "", HEAD]) as git, \
+                patch.object(fallback, "remote_refs", return_value={fallback.MAIN: HEAD}), \
+                patch.object(fallback, "qualified_source_ready", return_value=False), \
+                patch.object(fallback, "public_generation", return_value=NOW - dt.timedelta(hours=25)):
+            result = fallback.request_fallback(REPO, NOW, apply=True)
+        self.assertEqual(result["status"], "waiting_for_qualified_source")
+        self.assertNotIn(call(REPO, "push", "--quiet", "origin", f"{HEAD}:{TAG}"), git.call_args_list)
+
+    def test_source_lineage_requires_only_the_selector_to_differ(self):
+        selection = {"source_binding": {"data_source_sha": "b" * 40}}
+        source = f'"""Selector."""\nPRELEASE_RUNTIME_SOURCE_SELECTION = {selection!r}\n'
+        for files, expected in ((fallback.SELECTOR, True), (fallback.SELECTOR + "\ncmd/notebook", False)):
+            with patch.object(fallback, "git", side_effect=[source, "", files]):
+                self.assertIs(fallback.qualified_source_ready(REPO, HEAD), expected)
 
     def test_protected_runner_requires_the_expected_identity_and_current_main(self):
         base = {"GITHUB_EVENT_NAME": "push", "GITHUB_SHA": HEAD, "GITHUB_REF": TAG, "GITHUB_ACTOR": "statground",
