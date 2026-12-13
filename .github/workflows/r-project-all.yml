@@ -1284,7 +1284,8 @@ jobs:
       always() && !cancelled() && github.run_attempt == '1' &&
       ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'push' && github.actor == 'statground' &&
-      startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') && inputs.scope == 'publication')) &&
+      (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') ||
+      github.ref == 'refs/tags/webr-community-publish-notebook-20261213-once') && inputs.scope == 'publication')) &&
       needs.collect.result == 'success' &&
       (inputs.scope == 'publication' || ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))
     concurrency:
@@ -1419,7 +1420,7 @@ jobs:
           ln -s clickhouse "$client_root/bin/clickhouse-client"
           "$client_root/bin/clickhouse-client" --version
 
-      - name: Admit only a due supplemental publication
+      - name: Verify Community publication eligibility
         id: publication_admission
         run: |
           python3 scripts/webr_community_publication_fallback.py qualify \

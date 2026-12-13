@@ -89,6 +89,28 @@ class DailySupplementTest(unittest.TestCase):
             ), "scheduled")
             git.assert_not_called()
 
+    def test_exact_notebook_recovery_accepts_only_approved_parent_and_source(self):
+        names = ("s1r1", "s1r2", "s2r1", "s2r2")
+        expected = [
+            {"share_id": identity, "source_action": "publish_webr_editorial_notebook",
+             "source_commit": commit, "document_sha256": document}
+            for identity, (commit, document) in sorted(fallback.NOTEBOOK_RECOVERY_VISIBLE.items())
+        ]
+        source = {name: expected for name in names}
+        current = SimpleNamespace(authority=lambda: {})
+        native = SimpleNamespace(ENDPOINT_NAMES=names,
+                                 canonical_json_hash=lambda data: fallback.NOTEBOOK_RECOVERY_PARENT)
+        publisher = SimpleNamespace(all_queries=lambda *args: source)
+        self.assertTrue(fallback.qualify_notebook_recovery(publisher, native, current, NOW)["publish"])
+        self.assertFalse(fallback.qualify_notebook_recovery(
+            publisher, native, current, NOW + dt.timedelta(days=1))["publish"])
+        native.canonical_json_hash = lambda data: "changed"
+        self.assertFalse(fallback.qualify_notebook_recovery(publisher, native, current, NOW)["publish"])
+        native.canonical_json_hash = lambda data: fallback.NOTEBOOK_RECOVERY_PARENT
+        source[names[0]] = expected + [{"share_id": fallback.NOTEBOOK_RECOVERY_WITHDRAWN}]
+        with self.assertRaisesRegex(fallback.FallbackError, "source state differs"):
+            fallback.qualify_notebook_recovery(publisher, native, current, NOW)
+
     def test_publisher_uses_exact_24_hour_release_time_and_korean_date(self):
         for elapsed, tag, status in (
             (dt.timedelta(hours=23, minutes=59, seconds=59), TAG, "recent_publication"),

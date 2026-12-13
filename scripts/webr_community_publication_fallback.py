@@ -21,6 +21,20 @@ GIT_ORIGIN = f"git@github.com:{REPOSITORY}.git"
 PUBLISHER_ACTOR = "statground"
 MAIN = "refs/heads/main"
 TAG_PREFIX = "refs/tags/webr-community-publish-fallback-"
+NOTEBOOK_RECOVERY_TAG = "refs/tags/webr-community-publish-notebook-20261213-once"
+NOTEBOOK_RECOVERY_DATE = dt.date(2026, 12, 13)
+NOTEBOOK_RECOVERY_PARENT = "a45480e6a0da30dd0e05ebeb59bb45672bb1803d892202aed9ba3a37e8d829df"
+NOTEBOOK_RECOVERY_WITHDRAWN = "43cf2794-d996-44e4-a2ca-02f25f03e240"
+NOTEBOOK_RECOVERY_VISIBLE = {
+    "98636b4b-7f39-5aeb-ad67-2ce2272e2e55": (
+        "cf6e558bde4fdecf4b84fc405957abff1d177138",
+        "aa190a9b80c204aab0abef4daede43596e0516715e87a4b3cd9ed93981c33fab",
+    ),
+    "6b194d99-9103-5a6a-a602-9d7da09f77ef": (
+        "5902df743876d48e6fdafe11273b5765a0f726c5",
+        "8c9cc9814c8da0d92199265e1accc4923176fc76ac1d6fbe8d17ec46b3850db5",
+    ),
+}
 KST = ZoneInfo("Asia/Seoul")
 MAX_RELEASE_AGE = dt.timedelta(hours=24)
 # The public preview exposes the candidate creation time. The existing publisher
@@ -140,12 +154,43 @@ def verify_workflow_identity(repo: Path, env: dict[str, str]) -> str:
         raise FallbackError("publication workflow context differs")
     if event == "schedule" and ref == MAIN:
         return "scheduled"
+    recovery = ref == NOTEBOOK_RECOVERY_TAG
     if (event != "push" or env.get("GITHUB_ACTOR") != PUBLISHER_ACTOR or
-            not re.fullmatch(re.escape(TAG_PREFIX) + r"\d{4}-\d{2}-\d{2}", ref) or not SHA.fullmatch(head)):
+            not (recovery or re.fullmatch(re.escape(TAG_PREFIX) + r"\d{4}-\d{2}-\d{2}", ref))
+            or not SHA.fullmatch(head)):
         raise FallbackError("supplemental publication identity differs")
     if git(repo, "rev-parse", "HEAD").strip() != head or remote_refs(repo, MAIN, ref) != {MAIN: head, ref: head}:
         raise FallbackError("supplemental tag must match the current default branch")
-    return "fallback"
+    return "notebook_recovery" if recovery else "fallback"
+
+
+def qualify_notebook_recovery(publisher, native, current, now: dt.datetime) -> dict:
+    if now.astimezone(KST).date() != NOTEBOOK_RECOVERY_DATE:
+        return {"status": "expired_notebook_recovery", "publish": False}
+    if native.canonical_json_hash(current.authority()) != NOTEBOOK_RECOVERY_PARENT:
+        return {"status": "notebook_recovery_parent_changed", "publish": False}
+    visible = sorted(NOTEBOOK_RECOVERY_VISIBLE)
+    rows = publisher.all_queries(
+        """
+        SELECT toString(n.uuid_share) AS share_id,
+               JSONExtractString(ifNull(n.created_log, ''), 'action') AS source_action,
+               JSONExtractString(ifNull(n.created_log, ''), 'source_commit') AS source_commit,
+               JSONExtractString(ifNull(n.created_log, ''), 'document_sha256') AS document_sha256
+          FROM webr_webr.v_d1_notebook AS n
+         WHERE n.share = 1 AND n.uuid_share IN ({first:UUID}, {second:UUID}, {removed:UUID})
+         ORDER BY share_id LIMIT 4
+        """,
+        {"first": visible[0], "second": visible[1], "removed": NOTEBOOK_RECOVERY_WITHDRAWN},
+    )
+    expected = [
+        {"share_id": identity, "source_action": "publish_webr_editorial_notebook",
+         "source_commit": NOTEBOOK_RECOVERY_VISIBLE[identity][0],
+         "document_sha256": NOTEBOOK_RECOVERY_VISIBLE[identity][1]}
+        for identity in visible
+    ]
+    if set(rows) != set(native.ENDPOINT_NAMES) or any(actual != expected for actual in rows.values()):
+        raise FallbackError("the approved Notebook source state differs")
+    return {"status": "approved_notebook_recovery", "publish": True}
 
 
 def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
@@ -160,6 +205,8 @@ def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
     try:
         current = publisher.latest_state()
         now = publisher.database_now()
+        if ref == NOTEBOOK_RECOVERY_TAG:
+            return qualify_notebook_recovery(publisher, native, current, now)
     except native.PublishError as error:
         raise FallbackError("the publisher could not verify current release authority") from error
     if ref != daily_tag(now):
