@@ -15,7 +15,7 @@ PUBLICATION_ADMISSION_CONDITION = (
     "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
     "(github.event_name == 'push' && github.actor == 'statground' &&"
     " (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') || "
-    "github.ref == 'refs/tags/webr-community-publish-notebook-20261213-once') && inputs.scope == 'publication')) && "
+    "github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) && "
     "needs.collect.result == 'success' && "
     "(inputs.scope == 'publication' || ((inputs.scope == 'all' || "
     "inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))"
@@ -213,7 +213,7 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         }
         self.assertTrue(evaluate(admission, "publication", 100, **context))
         self.assertFalse(evaluate(admission, "cdn", 100, **context))
-        recovery = {**context, "github.ref": "refs/tags/webr-community-publish-notebook-20261213-once"}
+        recovery = {**context, "github.ref": "refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once"}
         self.assertTrue(evaluate(admission, "publication", 100, **recovery))
         self.assertFalse(evaluate(admission, "publication", 100, **{**recovery, "github.run_attempt": "2"}))
         self.assertFalse(evaluate(admission, "publication", 100, **{**recovery, "github.actor": "other"}))
