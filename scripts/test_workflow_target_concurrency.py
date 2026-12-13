@@ -10,11 +10,13 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
+EDITORIAL_PUBLICATION_TAG = "refs/tags/webr-community-publish-bnlearn-user2027-20261213-once"
 PUBLICATION_ADMISSION_CONDITION = (
     "always() && !cancelled() && github.run_attempt == '1' && "
     "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
     "(github.event_name == 'push' && github.actor == 'statground' &&"
     " (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') || "
+    f"github.ref == '{EDITORIAL_PUBLICATION_TAG}' || "
     "github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) && "
     "needs.collect.result == 'success' && "
     "(inputs.scope == 'publication' || ((inputs.scope == 'all' || "
@@ -217,6 +219,14 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         self.assertTrue(evaluate(admission, "publication", 100, **recovery))
         self.assertFalse(evaluate(admission, "publication", 100, **{**recovery, "github.run_attempt": "2"}))
         self.assertFalse(evaluate(admission, "publication", 100, **{**recovery, "github.actor": "other"}))
+        editorial = {**context, "github.ref": EDITORIAL_PUBLICATION_TAG}
+        self.assertTrue(evaluate(admission, "publication", 100, **editorial))
+        for override in (
+            {"github.actor": "other"}, {"github.run_attempt": "2"}, {"cancelled": True},
+            {"github.ref": EDITORIAL_PUBLICATION_TAG + "-other"}, {"needs.collect.result": "failure"},
+        ):
+            self.assertFalse(evaluate(admission, "publication", 100, **{**editorial, **override}))
+        self.assertFalse(evaluate(admission, "cdn", 100, **editorial))
         for override in (
             {"github.actor": "other"}, {"github.run_attempt": "2"}, {"cancelled": True},
             {"github.ref": "refs/tags/webr-community-publish-signed-prepare-20261212-once"},
@@ -227,8 +237,14 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         gate = next(i for i, step in enumerate(steps) if step.get("id") == "publication_admission")
         self.assertIn("webr_community_publication_fallback.py qualify", steps[gate]["run"])
         self.assertEqual(steps[-1]["if"], "always()")
+        registration = "Register the approved bnlearn article and useR! 2027 Workshop"
         for step in steps[gate + 1:-1]:
-            self.assertEqual(step.get("if"), "steps.publication_admission.outputs.publish == 'true'", step["name"])
+            expected = "steps.publication_admission.outputs.publish == 'true'"
+            if step["name"] == registration:
+                expected += f" && github.ref == '{EDITORIAL_PUBLICATION_TAG}'"
+                self.assertIn("clickhouse_pressure_gate.py", step["run"])
+                self.assertIn("publish_webr_community_editorial.py --apply", step["run"])
+            self.assertEqual(step.get("if"), expected, step["name"])
 
     def test_export_job_regates_its_exact_write_target_before_mutation(self):
         steps = self.jobs["cdn-export"]["steps"]

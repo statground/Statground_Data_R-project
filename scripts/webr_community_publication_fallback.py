@@ -15,7 +15,7 @@ import sys
 import urllib.request
 from zoneinfo import ZoneInfo
 
-from publish_webr_community_editorial import EDITORIAL_DATE, EDITORIAL_PARENT, EDITORIAL_TAG
+from publish_webr_community_editorial import EDITORIAL_PARENT, EDITORIAL_TAG
 
 
 REPOSITORY = "statground/Statground_Data_R-project"
@@ -213,8 +213,6 @@ def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
         if ref == NOTEBOOK_RECOVERY_TAG:
             return qualify_notebook_recovery(publisher, native, current, now)
         if ref == EDITORIAL_TAG:
-            if now.astimezone(KST).date() != EDITORIAL_DATE:
-                return {"status": "expired_editorial_publication", "publish": False}
             parent_matches = native.canonical_json_hash(current.authority()) == EDITORIAL_PARENT
             status = "approved_editorial" if parent_matches else "editorial_parent_changed"
             return {"status": status, "publish": parent_matches}
