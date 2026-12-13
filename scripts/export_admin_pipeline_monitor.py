@@ -78,18 +78,6 @@ PIPELINES = [
         ],
     },
     {
-        "key": "r_project_notebook",
-        "label": "R Project Notebook Generation",
-        "repo": "statground/Statground_Data_R-project",
-        "repo_label": "Statground_Data_R-project",
-        "workflow_file": "r-project-notebook.yml",
-        "output_group": "notebook",
-        "stages": [
-            {"key": "prepare", "label": "준비", "matches": ["checkout", "set run options", "install python", "install webr", "validate clickhouse"]},
-            {"key": "notebook", "label": "Notebook 생성", "matches": ["generate and insert web-r notebook"]},
-        ],
-    },
-    {
         "key": "r_project_cdn",
         "label": "R Project CDN Publish",
         "repo": "statground/Statground_Data_R-project",

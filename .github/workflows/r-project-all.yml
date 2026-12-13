@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       scope:
-        description: "Worker scope: all, package, social, youtube-availability, community, community-digest, notebook, cdn, or publication"
+        description: "Worker scope: all, package, social, youtube-availability, community, community-digest, cdn, or publication"
         required: false
         type: string
         default: "all"
@@ -43,30 +43,10 @@ on:
         required: false
         type: string
         default: "7"
-      webr_notebook_date:
-        description: "Web-R Notebook series date in Asia/Seoul, YYYY-MM-DD. Empty means today."
-        required: false
-        type: string
-        default: ""
-      webr_notebook_force_new:
-        description: "Create another Web-R Notebook post even when today's generated post already exists."
-        required: false
-        type: string
-        default: "false"
-      webr_notebook_dry_run:
-        description: "Run webR and build the notebook row without inserting it."
-        required: false
-        type: string
-        default: "false"
-      webr_notebook_count:
-        description: "Number of distinct Notebook posts to generate in this run (1-5)"
-        required: false
-        type: string
-        default: "1"
   workflow_dispatch:
     inputs:
       scope:
-        description: "Worker scope: all, package, social, youtube-availability, community, community-digest, notebook, cdn, or publication"
+        description: "Worker scope: all, package, social, youtube-availability, community, community-digest, cdn, or publication"
         required: false
         default: "all"
       r_package_job:
@@ -89,22 +69,6 @@ on:
         description: "Only keep R Community items newer than N days when published_at exists. Use -1 for no date filtering."
         required: false
         default: "14"
-      webr_notebook_date:
-        description: "Web-R Notebook series date in Asia/Seoul, YYYY-MM-DD. Empty means today."
-        required: false
-        default: ""
-      webr_notebook_force_new:
-        description: "Create another Web-R Notebook post even when today's generated post already exists."
-        required: false
-        default: "false"
-      webr_notebook_dry_run:
-        description: "Run webR and build the notebook row without inserting it."
-        required: false
-        default: "false"
-      webr_notebook_count:
-        description: "Number of distinct Notebook posts to generate in this run (1-5)"
-        required: false
-        default: "1"
 
 permissions:
   contents: write
@@ -149,7 +113,7 @@ jobs:
         run: |
           scope="${{ inputs.scope || 'all' }}"
           case "$scope" in
-            all|package|social|youtube-availability|community|community-digest|notebook|cdn|publication) ;;
+            all|package|social|youtube-availability|community|community-digest|cdn|publication) ;;
             *)
               echo "Unsupported R Project workflow scope: $scope"
               exit 1
@@ -163,12 +127,6 @@ jobs:
           echo "rblogger_rebuild_board=${{ inputs.rblogger_rebuild_board || 'false' }}" >> "$GITHUB_OUTPUT"
           echo "mastodon_backfill_board=${{ inputs.mastodon_backfill_board || 'false' }}" >> "$GITHUB_OUTPUT"
           echo "r_community_since_days=${{ inputs.r_community_since_days || vars.R_COMMUNITY_SINCE_DAYS || '7' }}" >> "$GITHUB_OUTPUT"
-          echo "webr_notebook_date=${{ inputs.webr_notebook_date || '' }}" >> "$GITHUB_OUTPUT"
-          echo "webr_notebook_force_new=${{ inputs.webr_notebook_force_new || 'false' }}" >> "$GITHUB_OUTPUT"
-          echo "webr_notebook_dry_run=${{ inputs.webr_notebook_dry_run || 'false' }}" >> "$GITHUB_OUTPUT"
-          count="${{ inputs.webr_notebook_count || '1' }}"
-          [[ "$count" =~ ^[1-5]$ ]] || { echo "webr_notebook_count must be between 1 and 5"; exit 1; }
-          echo "webr_notebook_count=$count" >> "$GITHUB_OUTPUT"
 
       - name: Select bounded R ecosystem locale batch
         id: locale_rotation
@@ -195,38 +153,21 @@ jobs:
           cache: pip
           cache-dependency-path: scripts/requirements.txt
 
-      - uses: actions/setup-node@v6
-        if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'notebook'
-        with:
-          node-version: "22"
-
       - name: Validate Go collector packages
         if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'package' || steps.opts.outputs.scope == 'social' || steps.opts.outputs.scope == 'youtube-availability' || steps.opts.outputs.scope == 'community' || steps.opts.outputs.scope == 'community-digest'
         run: go test ./cmd/rproject-collector ./cmd/rblogger-pipeline
 
       - name: Install Python collector dependencies
-        if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'community' || steps.opts.outputs.scope == 'notebook' || steps.opts.outputs.scope == 'cdn'
+        if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'community' || steps.opts.outputs.scope == 'cdn'
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r scripts/requirements.txt
-
-      - name: Install webR for Node
-        if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'notebook'
-        run: npm install --no-save webr
 
       - name: Install yt-dlp metadata fallback
         if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'social'
         run: |
           python -m pip install --user yt-dlp
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-      - name: Validate Web-R Notebook style templates
-        if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'notebook'
-        run: |
-          python scripts/generate_webr_notebook_daily.py \
-            --runner scripts/webr_notebook_runner.mjs \
-            --validate-style-templates \
-            --output /tmp/webr_notebook_style_validation.json
 
       - name: Validate ClickHouse settings
         if: steps.opts.outputs.scope != 'publication'
@@ -244,7 +185,7 @@ jobs:
           fi
 
       - name: Gate ClickHouse writes on storage pressure
-        if: steps.opts.outputs.scope != 'publication' && steps.opts.outputs.scope != 'cdn' && (steps.opts.outputs.scope != 'notebook' || steps.opts.outputs.webr_notebook_dry_run != 'true')
+        if: steps.opts.outputs.scope != 'publication' && steps.opts.outputs.scope != 'cdn'
         env:
           CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
           CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
@@ -323,7 +264,6 @@ jobs:
           replica:Data_R_Community_Service.r_community_source_current_local,\
           replica:Data_R_Community_Mart.r_community_source_daily_local"
           digest_target="replica:Data_R_Community_Service.r_community_daily_digest_local"
-          notebook_target="replica:webr_webr.notebook_local"
           cdn_target="replica:Data_R_Community_Service.web_r_cdn_release_log_local"
           outbox_target="local:Data_R_Community_Log.r_project_direct_insert_outbox"
           youtube_availability_targets="replica:Data_R_Community_Raw.r_youtube_event_raw_local,\
@@ -333,13 +273,12 @@ jobs:
           replica:Data_R_Community_Service.r_youtube_package_mention_current_local,\
           replica:Data_R_Community_Log.api_quota_ledger_local"
           case "${{ steps.opts.outputs.scope }}" in
-            all) CLICKHOUSE_PRESSURE_GATE_TARGETS="${package_targets},${social_targets},${community_targets},${notebook_target},${cdn_target},${outbox_target}" ;;
+            all) CLICKHOUSE_PRESSURE_GATE_TARGETS="${package_targets},${social_targets},${community_targets},${cdn_target},${outbox_target}" ;;
             package) CLICKHOUSE_PRESSURE_GATE_TARGETS="${package_targets},${outbox_target}" ;;
             social) CLICKHOUSE_PRESSURE_GATE_TARGETS="${social_targets},${outbox_target}" ;;
             youtube-availability) CLICKHOUSE_PRESSURE_GATE_TARGETS="${youtube_availability_targets},${outbox_target}" ;;
             community) CLICKHOUSE_PRESSURE_GATE_TARGETS="${community_targets},${outbox_target}" ;;
             community-digest) CLICKHOUSE_PRESSURE_GATE_TARGETS="${digest_target},${outbox_target}" ;;
-            notebook) CLICKHOUSE_PRESSURE_GATE_TARGETS="${notebook_target}" ;;
             cdn) CLICKHOUSE_PRESSURE_GATE_TARGETS="${cdn_target}" ;;
             *) echo "Unsupported pressure-gate scope"; exit 1 ;;
           esac
@@ -721,79 +660,6 @@ jobs:
             --since-days "$R_COMMUNITY_DIGEST_SINCE_DAYS" \
             --attempts 36 \
             --sleep 10
-
-      - name: Generate and insert Web-R Notebook
-        if: steps.opts.outputs.scope == 'all' || steps.opts.outputs.scope == 'notebook'
-        id: generate_notebook
-        env:
-          CH_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
-          CH_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
-          CH_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
-          CH_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
-          CH_PROTOCOL: ${{ secrets.CH_PROTOCOL || secrets.CLICKHOUSE_PROTOCOL || 'http' }}
-          WEBR_NOTEBOOK_DAILY_CH_MAX_EXECUTION_TIME: ${{ vars.WEBR_NOTEBOOK_DAILY_CH_MAX_EXECUTION_TIME || '120' }}
-          WEBR_NOTEBOOK_DAILY_CH_MAX_THREADS: ${{ vars.WEBR_NOTEBOOK_DAILY_CH_MAX_THREADS || '1' }}
-          WEBR_NOTEBOOK_DAILY_HTTP_TIMEOUT: ${{ vars.WEBR_NOTEBOOK_DAILY_HTTP_TIMEOUT || '150' }}
-          WEBR_NOTEBOOK_DAILY_READ_ATTEMPTS: ${{ vars.WEBR_NOTEBOOK_DAILY_READ_ATTEMPTS || '4' }}
-          WEBR_NOTEBOOK_DAILY_READ_BACKOFF_SECONDS: ${{ vars.WEBR_NOTEBOOK_DAILY_READ_BACKOFF_SECONDS || '3' }}
-          WEBR_NOTEBOOK_DAILY_INSERT_ATTEMPTS: ${{ vars.WEBR_NOTEBOOK_DAILY_INSERT_ATTEMPTS || '6' }}
-          WEBR_NOTEBOOK_DAILY_INSERT_BACKOFF_SECONDS: ${{ vars.WEBR_NOTEBOOK_DAILY_INSERT_BACKOFF_SECONDS || '10' }}
-          WEBR_NOTEBOOK_DAILY_PUBLISH_TRANSIENT_FAIL_OPEN: ${{ vars.WEBR_NOTEBOOK_DAILY_PUBLISH_TRANSIENT_FAIL_OPEN || 'false' }}
-          WEBR_NOTEBOOK_SOURCE_CONTEXT_ENABLED: ${{ vars.WEBR_NOTEBOOK_SOURCE_CONTEXT_ENABLED || 'true' }}
-          WEBR_NOTEBOOK_SOURCE_LOOKBACK_DAYS: ${{ vars.WEBR_NOTEBOOK_SOURCE_LOOKBACK_DAYS || '21' }}
-          WEBR_NOTEBOOK_SOURCE_LIMIT: ${{ vars.WEBR_NOTEBOOK_SOURCE_LIMIT || '24' }}
-        run: |
-          args=()
-          if [[ -n "${{ steps.opts.outputs.webr_notebook_date }}" ]]; then
-            args+=(--date "${{ steps.opts.outputs.webr_notebook_date }}")
-          fi
-          if [[ "${{ steps.opts.outputs.webr_notebook_force_new }}" == "true" ]]; then
-            args+=(--force-new)
-          fi
-          if [[ "${{ steps.opts.outputs.webr_notebook_dry_run }}" == "true" ]]; then
-            args+=(--dry-run)
-          fi
-          : > /tmp/webr_notebook_daily_results.jsonl
-          count="${{ steps.opts.outputs.webr_notebook_count }}"
-          for index in $(seq 1 "$count"); do
-            iteration_args=("${args[@]}")
-            if (( index > 1 )); then
-              iteration_args+=(--force-new)
-            fi
-            output="/tmp/webr_notebook_daily_result_${index}.json"
-            python scripts/generate_webr_notebook_daily.py \
-              --runner scripts/webr_notebook_runner.mjs \
-              --output "$output" \
-              --batch-history /tmp/webr_notebook_daily_results.jsonl \
-              "${iteration_args[@]}"
-            python -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), ensure_ascii=False))' "$output" >> /tmp/webr_notebook_daily_results.jsonl
-          done
-          cp "/tmp/webr_notebook_daily_result_${count}.json" /tmp/webr_notebook_daily_result.json
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          results = [json.loads(line) for line in Path("/tmp/webr_notebook_daily_results.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-          expected = int("${{ steps.opts.outputs.webr_notebook_count }}")
-          if len(results) != expected:
-              raise SystemExit(f"Notebook batch produced {len(results)} results; expected {expected}")
-          if not all(item.get("inserted") or item.get("dry_run") for item in results):
-              raise SystemExit("Notebook batch contains a skipped or deferred insert")
-          for key in ("share_uuid", "title", "blueprint_fingerprint", "data_design", "validation_lens", "visual_grammar", "narrative_frame", "webr_package"):
-              values = [str(item.get(key, "")) for item in results]
-              if any(not value for value in values) or len(set(values)) != expected:
-                  raise SystemExit(f"Notebook batch diversity contract failed for {key}: unique={len(set(values))}/{expected}")
-
-          result = json.loads(Path("/tmp/webr_notebook_daily_result.json").read_text(encoding="utf-8"))
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              for key in ("inserted", "dry_run", "skipped", "notebook_uuid", "share_uuid", "title", "url"):
-                  value = result.get(key, "")
-                  if isinstance(value, bool):
-                      value = "true" if value else "false"
-                  print(f"{key}={value}", file=out)
-          print(json.dumps(result, ensure_ascii=False))
-          PY
 
   cdn-export:
     name: Publish Web-R content and package CDN releases

@@ -181,7 +181,8 @@ class ClickHousePressureGateTest(unittest.TestCase):
         self.assertEqual(collect.count(gate_step), 1)
         self.assertEqual(cdn_export.count(gate_step), 1)
         self.assertLess(collect.index(gate_step), collect.index("go run ./cmd/rproject-collector package"))
-        self.assertLess(collect.index(gate_step), collect.index("- name: Generate and insert Web-R Notebook"))
+        self.assertNotIn("generate_webr_notebook_daily.py", workflow)
+        self.assertFalse((root / ".github/workflows/r-project-notebook.yml").exists())
         self.assertLess(cdn_export.index(gate_step), cdn_export.index("- name: Record Web-R CDN2 releases"))
         self.assertEqual(
             workflow.count(
@@ -192,15 +193,13 @@ class ClickHousePressureGateTest(unittest.TestCase):
         self.assertNotIn("secrets.CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME", workflow)
         self.assertNotIn("vars.CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME", workflow)
         self.assertIn(
-            "if: steps.opts.outputs.scope != 'publication' && steps.opts.outputs.scope != 'cdn' && (steps.opts.outputs.scope != 'notebook' || steps.opts.outputs.webr_notebook_dry_run != 'true')",
+            "if: steps.opts.outputs.scope != 'publication' && steps.opts.outputs.scope != 'cdn'",
             workflow,
         )
         self.assertIn('case "${{ steps.opts.outputs.scope }}" in', workflow)
         self.assertIn('package) CLICKHOUSE_PRESSURE_GATE_TARGETS="${package_targets},${outbox_target}"', workflow)
-        self.assertIn('notebook) CLICKHOUSE_PRESSURE_GATE_TARGETS="${notebook_target}"', workflow)
         self.assertIn('cdn) CLICKHOUSE_PRESSURE_GATE_TARGETS="${cdn_target}"', workflow)
         self.assertIn("replica:Data_R_Package_Raw.r_package_event_raw_local", workflow)
-        self.assertIn("replica:webr_webr.notebook_local", workflow)
         self.assertIn("replica:Data_R_Community_Service.web_r_cdn_release_log_local", workflow)
         self.assertIn("local:Data_R_Community_Log.r_project_direct_insert_outbox", workflow)
         self.assertNotIn("polymarket_market_latest_v2_local", workflow)
