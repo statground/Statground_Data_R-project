@@ -1,15 +1,19 @@
-"""Register a verified Web-R editorial Notebook in the existing native store."""
+"""Register verified Web-R editorial Notebooks and reconcile public visibility."""
 
 import argparse
 from datetime import datetime
 import fcntl
 import hashlib
+from html import unescape
 from io import BytesIO
 import json
 from pathlib import Path
 import re
 import subprocess
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid5
+from xml.etree import ElementTree
 from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
@@ -28,6 +32,9 @@ ID = re.compile(r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile("[a-f0-9]{40}")
 FIELDS = ("data_markdown", "data_rcode", "data_rcode_result", "data_rpackage", "data_meta")
 KST = ZoneInfo("Asia/Seoul")
+PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
+PUBLIC_CANONICAL = PUBLIC_ORIGINS[0]
+SITEMAP_NAMESPACE = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 
 
 def encode(value):
@@ -128,6 +135,64 @@ def register(env, row, apply):
     return "registered"
 
 
+def public_response(url, fields=None):
+    headers = {"Cache-Control": "no-cache", "X-Statground-Synthetic-Probe": "true"}
+    request = Request(url, data=None if fields is None else urlencode(fields).encode(), headers=headers)
+    with urlopen(request, timeout=12) as response:
+        if response.status != 200 or response.geturl() != url:
+            raise ValueError("unexpected public Notebook response")
+        body = response.read(MAX_BYTES + 1)
+    if len(body) > MAX_BYTES:
+        raise ValueError("oversized public Notebook response")
+    return body
+
+
+def public_search_contains(origin, row, path):
+    result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", {
+        "tag": "notebook", "page": 1, "txt_search": row["title"], "search_scope": "title",
+    }))
+    if (result.get("pending") or result.get("partial") or result.get("partial_sections")
+            or result.get("ok") is False):
+        return False
+    entries = result["list"].values()
+    return sum(entry.get("url") == path and entry.get("title") == row["title"] for entry in entries) == 1
+
+
+def public_sitemap_contains(origin, path):
+    index = ElementTree.fromstring(public_response(origin + "/sitemap_notebook_index.xml"))
+    links = [loc.text for loc in index.iter(SITEMAP_NAMESPACE + "loc")]
+    # Only the registered canonical Notebook shards may be followed.
+    shard_pattern = re.escape(PUBLIC_CANONICAL) + r"(/sitemap_notebook(?:_[0-9]+)?\.xml)"
+    shards = [match[1] for link in links if link and (match := re.fullmatch(shard_pattern, link))]
+    if index.tag != SITEMAP_NAMESPACE + "sitemapindex" or not shards or len(shards) != len(set(shards)):
+        return False
+    matches = 0
+    for shard in shards:
+        sitemap = ElementTree.fromstring(public_response(origin + shard))
+        if sitemap.tag != SITEMAP_NAMESPACE + "urlset":
+            return False
+        matches += sum(loc.text == PUBLIC_CANONICAL + path for loc in sitemap.iter(SITEMAP_NAMESPACE + "loc"))
+    return matches == 1
+
+
+def public_visibility(row):
+    path = f"/webr/notebook/view/{row['uuid_share']}/"
+    status = {}
+    for origin in PUBLIC_ORIGINS:
+        checks = {}
+        for name, verify in (
+            ("detail", lambda: row["title"] in unescape(public_response(origin + path).decode("utf-8"))),
+            ("search", lambda: public_search_contains(origin, row, path)),
+            ("sitemap", lambda: public_sitemap_contains(origin, path)),
+        ):
+            try:
+                checks[name] = verify()
+            except (OSError, ValueError, KeyError, AttributeError, ElementTree.ParseError):
+                checks[name] = False
+        status[origin] = checks
+    return status
+
+
 def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], timeout=60)
 
@@ -149,7 +214,8 @@ def reconcile(repo, state, env, apply):
         if mode != "100644" or kind != "blob" or filename != READY + slug + ".zip" or not ID.fullmatch(slug):
             raise ValueError("unexpected file in the verified Notebook queue")
         receipt = state / (slug + ".json")
-        if receipt.is_file() and json.loads(receipt.read_bytes()).get("blob") == blob:
+        previous = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
+        if previous.get("blob") == blob and previous.get("status") == "published":
             continue
         try:
             if int(git(repo, "cat-file", "-s", blob)) > MAX_BYTES:
@@ -161,7 +227,13 @@ def reconcile(repo, state, env, apply):
             if request != json.loads(git(repo, "show", f"{head}:{REQUESTS}{slug}.json")):
                 raise ValueError("verified input differs from the current publication request")
             row = native_row(request, document, published)
-            result = {"status": register(env, row, apply), "id": slug, "uuid": row["uuid"], "blob": blob}
+            native_status = register(env, row, apply)
+            result = {"status": native_status, "id": slug, "uuid": row["uuid"], "blob": blob}
+            if native_status != "ready_to_register":
+                visibility = public_visibility(row)
+                complete = all(all(checks.values()) for checks in visibility.values())
+                result.update(status="published" if complete else "pending_public_visibility",
+                              native_status=native_status, public_visibility=visibility)
             print(encode(result), flush=True)
             if apply:
                 temp = receipt.with_suffix(".tmp")

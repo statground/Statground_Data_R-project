@@ -1,5 +1,5 @@
 [Unit]
-Description=Register verified Web-R editorial Notebooks and read back their native records
+Description=Register verified Web-R editorial Notebooks and verify public visibility
 
 [Service]
 Type=oneshot
