@@ -118,6 +118,7 @@ def main() -> int:
     )
     parser.add_argument("--candidate-receipt", type=Path, help="exact SQL loader receipt for --generation")
     parser.add_argument("--candidate-projection", type=Path, help="owner-only SQL candidate CDN projection for --generation")
+    parser.add_argument("--require-editorial-workshop", action="store_true")
     parser.add_argument(
         "--generation-rows-file", type=Path,
         help="owner-only exact public-serving JSONEachRow output from the SQL publisher principal",
@@ -142,7 +143,7 @@ def main() -> int:
         candidate_receipt = load_candidate_json(args.candidate_receipt, 64 * 1024)
         candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
     else:
-        if args.candidate_receipt or args.candidate_projection or args.generation_rows_file:
+        if args.candidate_receipt or args.candidate_projection or args.generation_rows_file or args.require_editorial_workshop:
             raise SystemExit("candidate evidence requires --generation")
         candidate_receipt = None
         candidate_projection = None
@@ -318,6 +319,14 @@ def main() -> int:
 
     generation_proof: dict[str, Any] | None = None
     if generation:
+        if args.require_editorial_workshop:
+            from publish_webr_community_editorial import WORKSHOP_SOURCE, approved_selection
+
+            expected = approved_selection()["workshop"]
+            registered = workshop_manifest_items.get(expected["slug"], {})
+            if (registered.get("source_id") != WORKSHOP_SOURCE
+                    or registered.get("canonical_url") != expected["canonical_url"]):
+                raise SystemExit("the exact approved Workshop is missing from the publication export")
         generation_proof = community_generation_proof(generation, manifest_items, generation_rows)
         verify_candidate_evidence(
             generation_proof,
@@ -890,6 +899,8 @@ SELECT toString(w.uuid) AS uuid,
 
 
 def workshop_event_sql(limit: int) -> str:
+    from publish_webr_community_editorial import WORKSHOP_SOURCE
+
     suffix = f"\nLIMIT {int(limit)}" if limit and limit > 0 else ""
     return f"""
 SELECT external_id,
@@ -920,6 +931,7 @@ SELECT external_id,
                   )
           )
           OR source_id = '{POSIT_COMMUNITY_EVENTS_ID}'
+          OR source_id = '{WORKSHOP_SOURCE}'
           OR (
                  platform = 'posit-community'
                  AND has(JSONExtract(tags_json, 'Array(String)'), '{POSIT_COMMUNITY_EVENT_TAG}')
@@ -1018,6 +1030,13 @@ def workshop_catalog_item(row: dict[str, Any], language: str) -> dict[str, Any]:
 
 
 def workshop_event_item(row: dict[str, Any], language: str) -> dict[str, Any]:
+    from publish_webr_community_editorial import (
+        WORKSHOP_EXTERNAL_ID,
+        WORKSHOP_SOURCE,
+        approved_selection,
+        workshop_schedule,
+    )
+
     title = text(row.get("title"))
     summary = text(row.get("summary"))
     canonical_url = text(row.get("canonical_url"))
@@ -1025,6 +1044,15 @@ def workshop_event_item(row: dict[str, Any], language: str) -> dict[str, Any]:
     source_id = text(row.get("source_id"))
     external_id = text(row.get("external_id"))
     published_at = first_text(row.get("published_at"), row.get("collected_at"))
+    editorial = None
+    starts_at, ends_at = "", ""
+    if source_id == WORKSHOP_SOURCE:
+        editorial = approved_selection()["workshop"]
+        if external_id != WORKSHOP_EXTERNAL_ID or canonical_url != editorial["canonical_url"]:
+            raise ValueError("editorial workshop differs from the approved occurrence")
+        board_key = editorial["slug"]
+        title, summary = editorial["title"], editorial["summary"]
+        starts_at, ends_at = workshop_schedule(editorial)
     if not board_key:
         if not is_posit_workshop_event_row(row) or not external_id:
             return {}
@@ -1084,13 +1112,13 @@ def workshop_event_item(row: dict[str, Any], language: str) -> dict[str, Any]:
         "path": "",
         "base_url": "",
         "title": title,
-        "subtitle": "R Project conference",
+        "subtitle": "useR! conference · LatinR" if editorial else "R Project conference",
         "summary": summary,
         "description": summary,
         "cover_image_url": "",
-        "venue": "",
-        "starts_at": "",
-        "ends_at": "",
+        "venue": editorial["venue"] if editorial else "",
+        "starts_at": starts_at,
+        "ends_at": ends_at,
         "capacity": 0,
         "status": "published",
         "registration_mode": "external",

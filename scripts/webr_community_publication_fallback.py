@@ -15,6 +15,8 @@ import sys
 import urllib.request
 from zoneinfo import ZoneInfo
 
+from publish_webr_community_editorial import EDITORIAL_DATE, EDITORIAL_PARENT, EDITORIAL_TAG
+
 
 REPOSITORY = "statground/Statground_Data_R-project"
 GIT_ORIGIN = f"git@github.com:{REPOSITORY}.git"
@@ -155,12 +157,15 @@ def verify_workflow_identity(repo: Path, env: dict[str, str]) -> str:
     if event == "schedule" and ref == MAIN:
         return "scheduled"
     recovery = ref == NOTEBOOK_RECOVERY_TAG
+    editorial = ref == EDITORIAL_TAG
     if (event != "push" or env.get("GITHUB_ACTOR") != PUBLISHER_ACTOR or
-            not (recovery or re.fullmatch(re.escape(TAG_PREFIX) + r"\d{4}-\d{2}-\d{2}", ref))
+            not (recovery or editorial or re.fullmatch(re.escape(TAG_PREFIX) + r"\d{4}-\d{2}-\d{2}", ref))
             or not SHA.fullmatch(head)):
         raise FallbackError("supplemental publication identity differs")
     if git(repo, "rev-parse", "HEAD").strip() != head or remote_refs(repo, MAIN, ref) != {MAIN: head, ref: head}:
         raise FallbackError("supplemental tag must match the current default branch")
+    if editorial:
+        return "approved_editorial"
     return "notebook_recovery" if recovery else "fallback"
 
 
@@ -207,6 +212,12 @@ def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
         now = publisher.database_now()
         if ref == NOTEBOOK_RECOVERY_TAG:
             return qualify_notebook_recovery(publisher, native, current, now)
+        if ref == EDITORIAL_TAG:
+            if now.astimezone(KST).date() != EDITORIAL_DATE:
+                return {"status": "expired_editorial_publication", "publish": False}
+            parent_matches = native.canonical_json_hash(current.authority()) == EDITORIAL_PARENT
+            status = "approved_editorial" if parent_matches else "editorial_parent_changed"
+            return {"status": status, "publish": parent_matches}
     except native.PublishError as error:
         raise FallbackError("the publisher could not verify current release authority") from error
     if ref != daily_tag(now):

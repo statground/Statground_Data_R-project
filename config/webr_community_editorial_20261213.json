@@ -1,0 +1,35 @@
+{
+  "schema": "webr.community.editorial-selection.v1",
+  "owner_intake_sha256": "52da4f489a5535c83f58395e47d58082bb3747de4bbe2c071fd65a70f11c3b88",
+  "prepared_at": "2026-12-13T20:18:04+09:00",
+  "article": {
+    "key": "bnlearn-5.3",
+    "title": "bnlearn 5.3: 타부 탐색에 무작위 재시작, 변수별로 부모 수 제한",
+    "body": "베이지안 네트워크의 구조를 데이터에서 찾을 때 모든 변수에 같은 규칙을 적용할 필요는 없습니다. 12월 11일 CRAN에 공개된 bnlearn 5.3에서는 hc()와 tabu()의 maxp로 변수마다 들어오는 화살표 수의 상한을 따로 줄 수 있습니다. 예를 들어 한 변수의 부모는 하나, 다른 변수의 부모는 두 개까지 허용하는 식입니다. tabu()는 무작위 재시작을 지원하고 max.tabu도 설정대로 적용합니다. 예전 스크립트의 fast.iamb()는 제거됐지만 일반 iamb()는 남아 있습니다. 이런 설정이 더 높은 정확도나 인과관계를 보장하는 것은 아닙니다. CRAN판은 R 4.4.0 이상을 요구하며 브라우저에서 같은 버전이 동작하는지는 별도 검증이 필요합니다.",
+    "source_links": [
+      {
+        "title": "CRAN bnlearn 5.3",
+        "canonical_url": "https://cran.r-project.org/web/packages/bnlearn/index.html"
+      },
+      {
+        "title": "bnlearn 변경 이력",
+        "canonical_url": "https://www.bnlearn.com/documentation/changelog.html"
+      },
+      {
+        "title": "hc와 tabu 함수 문서",
+        "canonical_url": "https://www.bnlearn.com/documentation/man/hc.html"
+      }
+    ]
+  },
+  "workshop": {
+    "slug": "rconf-user-2027",
+    "title": "useR! 2027·제10회 LatinR, 칠레 산티아고에서 공동 개최",
+    "summary": "useR! 2027과 제10회 LatinR은 2027년 7월 20일부터 23일까지 칠레 산티아고의 Centro de Extensión UC에서 함께 열립니다. 발표 초록은 한국시간 2026년 12월 15일 정오부터 2027년 1월 31일 오전 11시 59분까지 받습니다. 채택된 발표자는 등록하고 현장에서 발표해야 합니다. 초록 접수와 일반 참가 등록은 별개입니다.",
+    "canonical_url": "https://user2027.r-project.org/",
+    "abstracts_url": "https://events.digital-research.academy/event/148/abstracts/",
+    "venue": "Centro de Extensión UC, Santiago, Chile",
+    "timezone": "America/Santiago",
+    "starts_on": "2027-07-20",
+    "ends_on": "2027-07-23"
+  }
+}
