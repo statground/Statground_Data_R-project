@@ -1,0 +1,22 @@
+{
+  "review_head": "987d102a7c7002a9d71c335e07bd454f95ab9100",
+  "testgo_receipt_sha256": "a40f67f9fb672937b0fc1feacad3a2a5f338b5fd7f73e310d63332d36b692ffc",
+  "asset_commit": "d1bac180cc432db303c8634d3231e8db2bd82327",
+  "covers": {
+    "rconf-dsc-2005": {
+      "source_id": "official:r:conferences",
+      "canonical_url": "https://www.r-project.org/conferences/DSC-2005/",
+      "sha256": "d4a9774b7886b51310c85bfd88b355305641782857265d1ba4091927a47ebce1"
+    },
+    "rconf-r-summit-2015": {
+      "source_id": "official:r:conferences",
+      "canonical_url": "https://www.r-project.org/conferences/rsummit-2015/rsummit2015/",
+      "sha256": "e6a0fabc78ff614dea6753e1a76ceacb4f4b14c20770d1d34518e5b764dacd1f"
+    },
+    "rconf-user-2027": {
+      "source_id": "editorial:webr:user2027-latinr",
+      "canonical_url": "https://user2027.r-project.org/",
+      "sha256": "1868b8a6fef6bbe024dc249e4ac43a2c42987eee2183b10bc74e269f3cb12fbb"
+    }
+  }
+}

@@ -316,6 +316,7 @@ def main() -> int:
         workshop_manifest_items[uuid] = item
 
     add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
+    apply_reviewed_workshop_covers(workshop_manifest_items)
 
     generation_proof: dict[str, Any] | None = None
     if generation:
@@ -1220,6 +1221,28 @@ def add_r_project_conference_fallbacks(
         posts = posts_by_workshop.get(item["board_key"], [])
         payloads["workshop:" + uuid] = (rel_path, {"schema": WORKSHOP_CONTENT_SCHEMA, "workshop": item, "posts": posts})
         manifest_items[uuid] = item
+
+
+def apply_reviewed_workshop_covers(items: dict[str, dict[str, Any]]) -> None:
+    path = Path(__file__).resolve().parents[1] / "config" / "webr_workshop_covers.json"
+    revisions = json.loads(path.read_bytes())
+    commit = revisions["asset_commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("workshop cover assets require a full CDN commit")
+    base_url = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{commit}"
+    for uuid, cover in revisions["covers"].items():
+        digest = cover["sha256"]
+        if not re.fullmatch(r"rconf-[a-z0-9-]+", uuid) or not SHA256_RE.fullmatch(digest):
+            raise ValueError("invalid workshop cover identity or digest")
+        item = items.get(uuid)
+        if (
+            item
+            and item["source_id"] == cover["source_id"]
+            and item["canonical_url"] == cover["canonical_url"]
+            and not item["cover_image_url"]
+        ):
+            # Detail payloads and the catalog share the same item dictionaries.
+            item["cover_image_url"] = f"{base_url}/community/ko/workshop/cover/{uuid}-{digest[:12]}.webp"
 
 
 def event_date_range_from_text(value: str) -> tuple[str, str]:

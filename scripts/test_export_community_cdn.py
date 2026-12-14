@@ -12,6 +12,7 @@ from export_community_cdn import (
     POSIT_COMMUNITY_EVENTS_ID,
     R_PROJECT_CONFERENCE_ID,
     add_r_project_conference_fallbacks,
+    apply_reviewed_workshop_covers,
     candidate_projection_item,
     candidate_projection_json_bytes,
     community_generation_proof,
@@ -32,6 +33,25 @@ from export_community_cdn import (
 
 
 class CommunityCDNExportTest(unittest.TestCase):
+    def test_reviewed_cover_updates_the_existing_item_and_detail_only(self) -> None:
+        items = {}
+        payloads = {}
+        add_r_project_conference_fallbacks(items, payloads, {}, "ko")
+        items["rconf-r-summit-2015"]["cover_image_url"] = "https://example.org/official.webp"
+        items["rconf-user-2027"] = {
+            "source_id": "other:source",
+            "canonical_url": "https://user2027.r-project.org/",
+            "cover_image_url": "",
+        }
+        original_ids = set(items)
+        apply_reviewed_workshop_covers(items)
+        cover = items["rconf-dsc-2005"]["cover_image_url"]
+        self.assertTrue(cover.endswith("/rconf-dsc-2005-d4a9774b7886.webp"))
+        self.assertEqual(payloads["workshop:rconf-dsc-2005"][1]["workshop"]["cover_image_url"], cover)
+        self.assertEqual(items["rconf-r-summit-2015"]["cover_image_url"], "https://example.org/official.webp")
+        self.assertEqual(items["rconf-user-2027"]["cover_image_url"], "")
+        self.assertEqual(set(items), original_ids)
+
     def test_workshop_source_query_includes_exact_posit_event_tag(self) -> None:
         query = workshop_event_sql(0)
         self.assertIn("tags_json,", query)
