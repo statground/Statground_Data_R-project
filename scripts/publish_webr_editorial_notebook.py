@@ -51,7 +51,6 @@ def bounded_entry(archive, name):
 def load_bundle(data, slug):
     if not ID.fullmatch(slug) or len(data) > MAX_BYTES:
         raise ValueError("invalid Notebook identity or oversized bundle")
-    date = datetime.fromisoformat(slug[:10]).date()
     with ZipFile(BytesIO(data)) as bundle:
         prefix = slug + "/"
         request = json.loads(bounded_entry(bundle, prefix + "request.json"))
@@ -62,6 +61,15 @@ def load_bundle(data, slug):
             or not SHA.fullmatch(request["commit"]) or any(
                 type(request[k]) is not int or request[k] < 1 for k in ("pr", "run", "artifact"))):
         raise ValueError("missing immutable Notebook source provenance")
+    return check_preview(request, compiled, prepared, preview_bytes)
+
+
+def check_preview(request, compiled, prepared, preview_bytes):
+    slug = request["id"]
+    if not ID.fullmatch(slug) or len(preview_bytes) > MAX_BYTES:
+        raise ValueError("invalid Notebook identity or oversized preview")
+    date = datetime.fromisoformat(slug[:10]).date()
+    prefix = slug + "/"
     if hashlib.sha256(preview_bytes).hexdigest() != request["archive_sha256"]:
         raise ValueError("Notebook preview ZIP does not match the approved request")
     with ZipFile(BytesIO(preview_bytes)) as preview:
@@ -99,7 +107,11 @@ def native_row(request, document, published):
     timestamp = published.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     provenance = {"action": "publish_webr_editorial_notebook", "source_repo": SOURCE,
                   "editorial_id": slug, "source_commit": request["commit"],
-                  "artifact_id": request["artifact"], "document_sha256": request["document_sha256"]}
+                  "document_sha256": request["document_sha256"]}
+    if request.get("schema") == "webr.owned-notebook-shadow.v1":
+        provenance["owned_archive_sha256"] = request["archive_sha256"]
+    else:
+        provenance["artifact_id"] = request["artifact"]
     return {"uuid": identity, "uuid_share": identity, "uuid_user": NOTEBOOK_BOT_UUID,
             "active": 1, "share": 1, "title": document["title"], "description": document["description"],
             "created_at": timestamp, "updated_at": timestamp, "created_log": encode(provenance),
