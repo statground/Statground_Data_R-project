@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timedelta
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -7,13 +8,13 @@ import secrets
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Credentials, Jobs,
                                canonical, handler, signed_receipt, verify_receipt)
-from owned_publication_workers import Worker, scheduled_requests, verify_l0, verify_notebook
+from owned_publication_workers import Worker, discover_notebook, scheduled_requests, verify_l0, verify_notebook
 import publish_webr_editorial_notebook as notebook
 
 
@@ -77,6 +78,46 @@ class OwnedPublicationTests(unittest.TestCase):
     def effect_count(self):
         with closing(self.jobs.connect()) as db:
             return db.execute("SELECT count(*) FROM shadow_handoffs").fetchone()[0]
+
+    def test_owner_discovery_queues_same_approved_notebook_once(self):
+        approved = {**self.approval, "pull_request": 5}
+        repository = {"full_name": approved["repository"]}
+        due = datetime.fromisoformat(approved["run_key"])
+        pull = {"number": 5, "state": "open", "draft": False,
+                "base": {"ref": "main", "repo": repository},
+                "head": {"ref": "dot/notebook-" + SLUG, "repo": repository, "sha": approved["commit_sha"]}}
+        fetch_pull, fetch_source = Mock(return_value=pull), Mock()
+
+        self.assertIsNone(discover_notebook([approved], fetch_pull, due - timedelta(seconds=1)))
+        self.assertIsNone(discover_notebook([approved], fetch_pull, due + timedelta(days=1)))
+        fetch_pull.assert_not_called()
+        first = discover_notebook([approved], fetch_pull, due, fetch_source=fetch_source)
+        old_job, was_created = self.jobs.submit(request())
+        self.assertTrue(was_created)
+        job, was_created = self.jobs.submit(first)
+        self.assertFalse(was_created)
+        self.assertEqual(old_job["job_id"], job["job_id"])
+        fetch_pull.assert_called_once_with(5)
+        fetch_source.assert_called_once_with(Path("/reviewed"), approved["repository"], 5, approved["commit_sha"])
+        self.assertEqual(0, self.effect_count())
+
+    def test_owner_discovery_checks_pr_head_before_fetching_source(self):
+        approved = {**self.approval, "pull_request": 5}
+        repository = {"full_name": approved["repository"]}
+        due = datetime.fromisoformat(approved["run_key"])
+        body = {"number": 5, "state": "open", "draft": False,
+                "base": {"ref": "main", "repo": repository},
+                "head": {"ref": "dot/notebook-" + SLUG, "repo": repository, "sha": approved["commit_sha"]}}
+        fetch_source = Mock()
+        for invalid in ({**body, "draft": True}, {**body, "state": "closed"},
+                        {**body, "head": {**body["head"], "sha": "c" * 40}},
+                        {**body, "head": {**body["head"], "repo": {"full_name": "other/web-r_contents"}}}):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(Blocked, "notebook_pull_request_head_changed"):
+                    discover_notebook([approved], Mock(return_value=invalid), due, fetch_source=fetch_source)
+        fetch_source.assert_not_called()
+        with self.assertRaisesRegex(Blocked, "notebook_due_selection_ambiguous"):
+            discover_notebook([approved, approved], Mock(), due)
 
     def call(self, origin, url, app, role, body=None):
         opener = Request(origin + url, data=canonical(body) if body is not None else None,

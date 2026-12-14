@@ -13,10 +13,13 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
+from zoneinfo import ZoneInfo
 
-from owned_publication import (Blocked, Credentials, HEX, Jobs, SOURCE_JOB, canonical, digest,
-                               matches, private_path, signed_receipt, verify_receipt)
+from owned_publication import (Blocked, Credentials, HEX, ID, Jobs, REQUEST_SCHEMA, SOURCE_JOB,
+                               canonical, digest, matches, normalize, private_path,
+                               signed_receipt, verify_receipt)
 import publish_webr_editorial_notebook as notebook
 
 
@@ -54,10 +57,14 @@ def source_file(repo, rev, path):
     return git(repo, "show", f"{rev}:{path}")
 
 
-def exact_repo(repo, repository, commit):
+def exact_repo_origin(repo, repository):
     remote = git(repo, "remote", "get-url", "origin").decode().strip()
     if remote not in {f"git@github.com:{repository}.git", f"https://github.com/{repository}.git"}:
         raise Blocked("source_repository_mismatch")
+
+
+def exact_repo(repo, repository, commit):
+    exact_repo_origin(repo, repository)
     if git(repo, "rev-parse", f"{commit}^{{commit}}").decode().strip() != commit:
         raise Blocked("source_commit_mismatch")
 
@@ -659,11 +666,82 @@ class Worker:
 def scheduled_requests(path, now=None):
     """Use the existing KST slots from the contract, with an owner-pinned source list."""
     now = datetime.now(timezone.utc) if now is None else now
-    from owned_publication import normalize
     for raw in json.loads(private_path(path).read_bytes()):
         req = normalize(raw)
         if datetime.fromisoformat(req["run_key"]) <= now:
             yield req
+
+
+def read_notebook_pull(number, token=None):
+    url = f"https://api.github.com/repos/statground/web-r_contents/pulls/{number}"
+    limit = 256 * 1024
+    query = Request(url, headers={"Accept": "application/vnd.github+json",
+                                  "User-Agent": "owned-notebook-discovery"})
+    if token:
+        query.add_unredirected_header("Authorization", "Bearer " + token)
+    try:
+        with urlopen(query, timeout=12) as response:
+            if response.status != 200 or response.url != url:
+                raise Blocked("notebook_pull_request_unavailable")
+            data = response.read(limit + 1)
+        if len(data) > limit:
+            raise Blocked("notebook_pull_request_too_large")
+        return json.loads(data)
+    except (OSError, ValueError):
+        raise Blocked("notebook_pull_request_unavailable") from None
+
+
+def fetch_notebook_head(repo, repository, number, commit):
+    exact_repo_origin(repo, repository)
+    ref = f"refs/pull/{number}/head"
+    # Retain exact Git objects without moving the owner's checkout or local branch.
+    git(repo, "-c", "core.sshCommand=/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+        "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "origin", ref)
+    if git(repo, "ls-remote", "--exit-code", "--refs", "origin", ref).decode().split() != [commit, ref]:
+        raise Blocked("notebook_pull_request_head_changed")
+    exact_repo(repo, repository, commit)
+
+
+def discover_notebook(approvals, fetch_pull, now, *, fetch_source=fetch_notebook_head):
+    """Submit only a due, owner-approved preview, using Git and PR metadata."""
+    if not isinstance(approvals, list) or not all(isinstance(a, dict) for a in approvals):
+        raise Blocked("notebook_owner_approval_invalid")
+    slot = now.astimezone(ZoneInfo("Asia/Seoul")).replace(hour=9, minute=30, second=0, microsecond=0)
+    if now < slot:
+        return None
+    current = [a for a in approvals if a.get("job_type") == "notebook.preview"
+               and a.get("run_key") == slot.isoformat() and "pull_request" in a]
+    if not current:
+        return None
+    if len(current) != 1:
+        raise Blocked("notebook_due_selection_ambiguous")
+    approved, = current
+    number = approved["pull_request"]
+    repository = "statground/web-r_contents"
+    if type(number) is not int or number <= 0:
+        raise Blocked("notebook_pull_request_identity")
+    request = normalize({"schema": REQUEST_SCHEMA, "app": approved.get("app"),
+                         "job_type": "notebook.preview", "target_environment": "testgo",
+                         "run_key": slot.isoformat(), "repository": approved.get("repository"),
+                         "commit_sha": approved.get("commit_sha"), "content_ids": approved.get("content_ids"),
+                         "idempotency_key": "notebook-preview:" + digest(
+                             canonical([slot.isoformat(), approved.get("commit_sha"), approved.get("content_ids")]))})
+    slug, = request["content_ids"]
+    if not matches(ID, slug) or not slug.startswith(slot.date().isoformat() + "-"):
+        raise Blocked("notebook_pull_request_identity")
+    pr = fetch_pull(number)
+    try:
+        eligible = (pr["number"] == number and pr["state"] == "open" and pr["draft"] is False
+                    and pr["base"]["ref"] == "main" and pr["base"]["repo"]["full_name"] == repository
+                    and pr["head"]["repo"]["full_name"] == repository
+                    and pr["head"]["ref"] == "dot/notebook-" + slug
+                    and pr["head"]["sha"] == request["commit_sha"])
+    except (KeyError, TypeError):
+        eligible = False
+    if not eligible:
+        raise Blocked("notebook_pull_request_head_changed")
+    fetch_source(Path(approved["repository_path"]), repository, number, request["commit_sha"])
+    return request
 
 
 def main():
@@ -676,7 +754,11 @@ def main():
     mode.add_argument("--retry", metavar="JOB")
     mode.add_argument("--submit-due", type=Path)
     mode.add_argument("--stage-notebook", metavar="JOB")
+    mode.add_argument("--discover-notebook", action="store_true")
+    parser.add_argument("--github-token-file", type=Path)
     args = parser.parse_args()
+    if args.github_token_file and not args.discover_notebook:
+        parser.error("--github-token-file is only used by --discover-notebook")
     os.umask(0o077)
     creds = Credentials(json.loads(private_path(args.credentials).read_bytes()))
     jobs = Jobs(args.state)
@@ -690,6 +772,21 @@ def main():
         for request in scheduled_requests(args.submit_due):
             job, _created = jobs.submit(request)
             print(canonical({"job_id": job["job_id"], "state": job["state"]}).decode())
+        return
+    if args.discover_notebook:
+        token = private_path(args.github_token_file).read_text().strip() if args.github_token_file else None
+        approvals = json.loads(private_path(args.approvals).read_bytes())
+        try:
+            request = discover_notebook(approvals, lambda n: read_notebook_pull(n, token), datetime.now(timezone.utc))
+        except (Blocked, ValueError, KeyError) as error:
+            print(canonical({"state": "blocked", "reason": str(error) if isinstance(error, Blocked)
+                             else "notebook_owner_approval_invalid"}).decode())
+            raise SystemExit(1)
+        if request is None:
+            print(canonical({"state": "nothing_due"}).decode())
+            return
+        job, created = jobs.submit(request)
+        print(canonical({"job_id": job["job_id"], "state": job["state"], "created": created}).decode())
         return
     worker = Worker(jobs, creds.keys, json.loads(private_path(args.approvals).read_bytes()))
     if args.retry is not None and (not matches(HEX, args.retry) or jobs.get(args.retry) is None):
