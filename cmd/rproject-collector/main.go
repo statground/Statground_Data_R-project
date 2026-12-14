@@ -283,6 +283,8 @@ func main() {
 		err = runCommunity(ctx, os.Args[2:])
 	case "community-digest":
 		err = runCommunityDigest(ctx, os.Args[2:])
+	case "community-digest-test-apply":
+		err = applyIsolatedCommunityDigest(ctx, os.Args[2:])
 	case "mastodon":
 		err = runMastodon(ctx, os.Args[2:])
 	case "mastodon-locale":
@@ -1499,9 +1501,13 @@ func runCommunityDigest(ctx context.Context, args []string) error {
 	missingOnly := fs.Bool("missing-only", envBool("R_COMMUNITY_DIGEST_MISSING_ONLY", false), "only publish or insert digest groups not already present in the latest digest view")
 	latestPerSource := fs.Bool("latest-per-source", envBool("R_COMMUNITY_DIGEST_LATEST_PER_SOURCE", true), "publish at most the newest missing digest group per source in one run")
 	planOutput := fs.String("plan-output", envString("R_COMMUNITY_DIGEST_PLAN_OUTPUT", ""), "write planned digest ids to this JSON file for visibility wait")
+	directRowsOutput := fs.String("direct-rows-output", "", "write native ClickHouse rows to a new file in dry-run mode")
 	publishKafka := fs.Bool("publish-kafka", envBool("R_COMMUNITY_DIGEST_PUBLISH_KAFKA", false), "publish digest events to Kafka after optional direct ClickHouse insert")
 	fs.Parse(args)
 
+	if *directRowsOutput != "" && (!*dryRun || *insertClickHouse) {
+		return errors.New("direct rows output requires dry-run without ClickHouse insertion")
+	}
 	cfg, err := newClickHouseQueryConfig()
 	if err != nil {
 		return err
@@ -1520,6 +1526,11 @@ func runCommunityDigest(ctx context.Context, args []string) error {
 	}
 	if err := writeCommunityDigestPlan(*planOutput, records); err != nil {
 		return err
+	}
+	if *directRowsOutput != "" {
+		if err := writeCommunityDigestDirectRows(*directRowsOutput, records); err != nil {
+			return err
+		}
 	}
 	if *insertClickHouse {
 		deferred, err := insertCommunityDigestRecords(ctx, cfg, records)
@@ -2466,7 +2477,7 @@ func insertCommunityDigestRecords(ctx context.Context, cfg clickHouseQueryConfig
 	if err != nil {
 		return false, err
 	}
-	return insertDirectRowsWithDeferred(ctx, cfg, "Data_R_Community_Service.r_community_daily_digest", rows)
+	return insertDirectRowsWithDeferred(ctx, cfg, communityDigestTable, rows)
 }
 
 func communityDigestDirectRows(records []communityDigestRecord, now time.Time) ([]map[string]any, error) {
@@ -9175,17 +9186,11 @@ func insertDirectRowsChunkWithSplit(ctx context.Context, cfg clickHouseQueryConf
 	if len(rows) == 0 {
 		return false, nil
 	}
-	var b strings.Builder
-	b.WriteString(genericRawEventInsertPrefix(cfg, table))
-	for _, row := range rows {
-		body, err := json.Marshal(row)
-		if err != nil {
-			return false, err
-		}
-		b.Write(body)
-		b.WriteByte('\n')
+	statement, err := directRowsInsertStatement(cfg, table, rows)
+	if err != nil {
+		return false, err
 	}
-	err := execClickHouseDirectChunk(ctx, cfg, b.String(), table, len(rows))
+	err = execClickHouseDirectChunk(ctx, cfg, statement, table, len(rows))
 	if err == nil {
 		return false, nil
 	}
@@ -9201,7 +9206,7 @@ func insertDirectRowsChunkWithSplit(ctx context.Context, cfg clickHouseQueryConf
 	}
 	if shouldEnqueueWebRDirectOutbox(err) {
 		label := webRDirectTableLabel(table)
-		if outboxErr := enqueueWebRDirectOutbox(ctx, cfg, table, label, b.String(), len(rows), err); outboxErr == nil {
+		if outboxErr := enqueueWebRDirectOutbox(ctx, cfg, table, label, statement, len(rows), err); outboxErr == nil {
 			fmt.Printf("[clickhouse] queued Web-R direct outbox target=%s rows=%d reason=%s\n", label, len(rows), publicClickHouseError(err))
 			return true, nil
 		} else {
@@ -9210,6 +9215,20 @@ func insertDirectRowsChunkWithSplit(ctx context.Context, cfg clickHouseQueryConf
 		}
 	}
 	return false, err
+}
+
+func directRowsInsertStatement(cfg clickHouseQueryConfig, table string, rows []map[string]any) (string, error) {
+	var body strings.Builder
+	body.WriteString(genericRawEventInsertPrefix(cfg, table))
+	for _, row := range rows {
+		encoded, err := json.Marshal(row)
+		if err != nil {
+			return "", err
+		}
+		body.Write(encoded)
+		body.WriteByte('\n')
+	}
+	return body.String(), nil
 }
 
 func shouldEnqueueWebRDirectOutbox(err error) bool {

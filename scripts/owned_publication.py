@@ -24,10 +24,12 @@ RULES = {
     ("webr", "community.review"): ("testgo", "statground/web-r_contents", "18:30"),
     ("webr", "community.publish"): ("testgo", "statground/web-r_contents", "18:30"),
     ("webr", "community.digest"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
+    ("webr", "community.digest.apply"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
 }
 SOURCE_JOB = {"notebook.publish": "notebook.preview", "community.publish": "community.review",
+              "community.digest.apply": "community.digest",
               "editorial.publish": "editorial.prepare"}
 REQUEST_FIELDS = {"schema", "app", "job_type", "target_environment", "run_key", "repository",
                   "commit_sha", "content_ids", "idempotency_key"}
@@ -105,9 +107,9 @@ def normalize(body):
         raise RequestError("invalid_content_ids")
     if not re.fullmatch(r"[a-f0-9]{40}", body["commit_sha"]) or not matches(KEY, body["idempotency_key"]):
         raise RequestError("invalid_commit_or_idempotency_key")
-    if kind == "community.digest" and (
+    if kind in {"community.digest", "community.digest.apply"} and (
             ids != ["r-community-daily-digest"]
-            or body["idempotency_key"] != f"community-digest:{run_at.date().isoformat()}"):
+            or body["idempotency_key"] != f"{kind.replace('.', '-')}:{run_at.date().isoformat()}"):
         raise RequestError("invalid_digest_slot_identity")
     if kind in SOURCE_JOB and not all(matches(HEX, body[name]) for name in PUBLICATION_FIELDS):
         raise RequestError("invalid_publication_hashes")

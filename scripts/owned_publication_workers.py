@@ -1,6 +1,7 @@
 """Execute and reconcile approved owner publication jobs in the test shadow lane."""
 
 import argparse
+from base64 import b64encode
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import importlib.util
@@ -10,11 +11,12 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 from uuid import UUID
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 from zoneinfo import ZoneInfo
@@ -291,16 +293,18 @@ def build_community(request, approval, output):
     return files, {"controller_commit": approval["tools_commit"]}
 
 
-def build_community_digest(request, approval, output):
-    """Run the existing digest collector against the local rehearsal endpoint."""
-    runtime = approval["digest_runtime"]
-    if runtime["collector_commit"] != request["commit_sha"]:
-        raise Blocked("community_digest_collector_commit")
+def digest_endpoint(runtime):
     endpoint = urlsplit(runtime["clickhouse_url"])
     if (endpoint.scheme != "http" or endpoint.netloc != f"127.0.0.1:{endpoint.port}"
             or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment
             or not endpoint.port):
         raise Blocked("community_digest_test_endpoint")
+    return endpoint.geturl()
+
+
+def digest_collector(request, runtime, output):
+    if runtime["collector_commit"] != request["commit_sha"]:
+        raise Blocked("community_digest_collector_commit")
     binary = private_path(Path(runtime["collector"]))
     if not 0 < binary.stat().st_size <= MAX_TREE:
         raise Blocked("community_digest_collector_size")
@@ -310,23 +314,42 @@ def build_community_digest(request, approval, output):
     executable = output / "rproject-collector"
     executable.write_bytes(content)
     executable.chmod(0o700)
-    plan_path = output / "plan.json"
-    stdout_path = output / "collector.out"
+    return executable
+
+
+DIGEST_DATABASE = "Data_R_Community_Service"
+DIGEST_TABLE = DIGEST_DATABASE + ".r_community_daily_digest"
+DIGEST_LATEST = DIGEST_DATABASE + ".v_r_community_daily_digest_latest"
+
+
+def digest_client_env(runtime, *, write=False):
+    endpoint = digest_endpoint(runtime)
+    user = "owned_digest_trial_writer" if write else "owned_digest_trial"
+    secret = runtime["clickhouse_write_password"] if write else runtime["clickhouse_password"]
+    return {**NO_ACTIONS, "CH_HOST": endpoint, "CH_USER": user, "CH_PASSWORD": secret,
+            "CH_DATABASE": DIGEST_DATABASE, "CH_TIMEOUT": "20", "RPROJECT_CLICKHOUSE_QUERY_ATTEMPTS": "1"}
+
+
+def build_community_digest(request, approval, output):
+    """Run the existing digest collector against the local rehearsal endpoint."""
+    runtime = approval["digest_runtime"]
     environment = {
-        **NO_ACTIONS, "CH_HOST": endpoint.geturl(),
-        "CH_USER": "owned_digest_trial", "CH_PASSWORD": runtime["clickhouse_password"],
-        "CH_DATABASE": "Data_R_Community_Service", "CH_TIMEOUT": "20",
-        "RPROJECT_CLICKHOUSE_QUERY_ATTEMPTS": "1",
+        **digest_client_env(runtime),
         "R_COMMUNITY_DIGEST_SOURCE_TYPES": "community_forum,qna_feed,social_tag,fediverse_group,organization_social",
         "R_COMMUNITY_DIGEST_EXCLUDED_SOURCE_IDS": "mastodon:group:rstats",
     }
+    executable = digest_collector(request, runtime, output)
+    plan_path = output / "plan.json"
+    rows_path = output / "rows.json"
+    stdout_path = output / "collector.out"
     try:
         with stdout_path.open("xb") as stream:
             subprocess.run(
                 ["/usr/bin/prlimit", "--fsize=16777216", "--", str(executable), "community-digest",
                  "--since-days", "7", "--items-per-digest", "80", "--missing-only=true",
                  "--latest-per-source=false", "--allow-fallback=true", "--dry-run=true",
-                 "--insert-clickhouse=false", "--publish-kafka=true", "--plan-output", str(plan_path)],
+                 "--insert-clickhouse=false", "--publish-kafka=true", "--plan-output", str(plan_path),
+                 "--direct-rows-output", str(rows_path)],
                 cwd=output, env=environment, stdin=subprocess.DEVNULL, stdout=stream,
                 stderr=subprocess.DEVNULL, timeout=180, check=True,
             )
@@ -334,7 +357,10 @@ def build_community_digest(request, approval, output):
         raise Blocked("community_digest_collector_failed") from None
     plan = json.loads(plan_path.read_bytes())
     events = [json.loads(line) for line in stdout_path.read_bytes().splitlines() if line.startswith(b"{")]
-    return {"community-digest-plan.json": canonical(plan), "community-digest-events.json": canonical(events)}, {
+    rows = json.loads(rows_path.read_bytes())
+    files = {"community-digest-plan.json": canonical(plan), "community-digest-events.json": canonical(events),
+             "community-digest-direct-rows.json": canonical(rows)}
+    return files, {
         "collector_commit": request["commit_sha"], "collector_sha256": runtime["collector_sha256"],
         "mode": "deterministic-local-rehearsal",
     }
@@ -593,7 +619,10 @@ def verify_community_digest(request, _approval, artifact):
     if (plan["record_count"] != len(ids) or plan["digest_ids"] != ids or len(ids) != len(set(ids))
             or len(events) != len(ids)):
         raise Blocked("community_digest_plan_mismatch")
-    for record, event in zip(records, events, strict=True):
+    rows = json.loads(files["community-digest-direct-rows.json"])
+    if not isinstance(rows, list) or len(rows) != len(ids):
+        raise Blocked("community_digest_direct_rows_mismatch")
+    for record, event, row in zip(records, events, rows, strict=True):
         payload = json.loads(event["payload"])
         group = ("digest_date", "source_type", "source_id", "source_name", "platform")
         identity = "sha256:" + digest("\n".join(record[field] for field in group).encode())
@@ -608,8 +637,71 @@ def verify_community_digest(request, _approval, artifact):
                 or not 1 <= payload["deduped_item_count"] == len(payload["source_items"]) <= min(80, record["item_count"])
                 or not payload["title"].strip() or not payload["summary"].strip()):
             raise Blocked("community_digest_event_mismatch")
-    return {"run_key": request["run_key"], "checks": ["native_plan", "digest_identity", "event_payload"],
-            "digest_ids": ids, "generated_count": len(ids), "database_write": False}
+        fields = (*group, "digest_id", "digest_uuid", "source_url", "title", "summary", "item_count",
+                  "deduped_item_count", "model", "prompt_hash", "payload_hash")
+        if (any(row[field] != payload[field] for field in fields)
+                or row["generation_status"] != payload["collection_status"]
+                or json.loads(row["source_items_json"]) != payload["source_items"]
+                or row["active"] != 1 or type(row["version"]) is not int or row["version"] <= 0
+                or row["created_at"] != datetime.fromisoformat(payload["generated_at"]).strftime("%Y-%m-%d %H:%M:%S")
+                or row["updated_at"] < row["created_at"]):
+            raise Blocked("community_digest_direct_rows_mismatch")
+    return {"run_key": request["run_key"], "checks": ["native_plan", "digest_identity", "event_payload", "direct_rows"],
+            "digest_ids": ids, "generated_count": len(ids), "database_write": False,
+            "apply_parent": digest(canonical({"expected_absent_digest_ids": sorted(ids)}))}
+
+
+class NoDigestRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+def read_digest_rows(runtime, rows, *, visible=False):
+    fields = ("digest_id", "digest_uuid", "title", "summary", "payload_hash")
+    if not visible:
+        fields += ("active",)
+    expected = {r["digest_id"]: {key: r[key] for key in fields} for r in rows}
+    ids = ",".join("'" + value + "'" for value in expected)
+    if not all(re.fullmatch(r"sha256:[a-f0-9]{64}", value) for value in expected):
+        raise Blocked("community_digest_invalid_digest_id")
+    columns = ", ".join("toString(digest_uuid) AS digest_uuid" if key == "digest_uuid" else key for key in fields)
+    table = DIGEST_LATEST if visible else DIGEST_TABLE
+    statement = f"SELECT {columns} FROM {table} WHERE digest_id IN ({ids}) LIMIT {len(rows) + 1} FORMAT JSONEachRow"
+    endpoint = digest_endpoint(runtime)
+    request = Request(endpoint, data=statement.encode(), headers={"Content-Type": "text/plain; charset=utf-8"})
+    password = b64encode(("owned_digest_trial:" + runtime["clickhouse_password"]).encode()).decode()
+    request.add_unredirected_header("Authorization", "Basic " + password)
+    try:
+        opener = build_opener(ProxyHandler({}), NoDigestRedirect())
+        with opener.open(request, timeout=20) as response:
+            raw = response.read(16 * 1024 * 1024 + 1)
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("row readback exceeded limit")
+        actual = [json.loads(line) for line in raw.splitlines()]
+    except (OSError, ValueError):
+        raise Blocked("community_digest_storage_readback_failed") from None
+    confirmed = set()
+    for row in actual:
+        uid = row["digest_id"]
+        if uid in confirmed or row != expected.get(uid):
+            raise Blocked("community_digest_storage_identity_conflict")
+        confirmed.add(uid)
+    return confirmed
+
+
+def insert_digest_rows(request, runtime, rows):
+    if not rows:
+        return
+    with TemporaryDirectory() as temp:
+        executable = digest_collector(request, runtime, Path(temp))
+        environment = digest_client_env(runtime, write=True)
+        for row in rows:
+            try:
+                subprocess.run([str(executable), "community-digest-test-apply"],
+                               env=environment, input=canonical(row), stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=25, check=True)
+            except (OSError, subprocess.SubprocessError):
+                raise Blocked("community_digest_write_unconfirmed") from None
 
 
 VERIFY = {"notebook.preview": verify_notebook, "community.review": verify_community,
@@ -656,14 +748,17 @@ class Worker:
     def readback(self, request, approval, artifact):
         kind = SOURCE_JOB.get(request["job_type"], request["job_type"])
         proof = self.verifier[kind](request, approval, artifact)
-        scope = "isolated-test" if kind == "community.digest" else self.proof_scope
-        return {**proof, "scope": scope}
+        return {**proof, "scope": self.scope_for(kind)}
+
+    def scope_for(self, kind):
+        return "isolated-test" if kind == "community.digest" else self.proof_scope
 
     def artifact_for(self, request, key):
         previous = verify_receipt(key, self.jobs.evidence(request))
         evidence = previous["evidence"]
+        kind = SOURCE_JOB[request["job_type"]]
         if (previous["stage"] != "test_verified" or
-                evidence.get("test_readback", {}).get("scope") != self.proof_scope or
+                evidence.get("test_readback", {}).get("scope") != self.scope_for(kind) or
                 any(evidence.get(name) != request[name] for name in ("artifact_sha256", "manifest_sha256"))):
             raise Blocked("test_proof_digest_mismatch")
         artifact = Artifact.open(self.jobs.root / "artifacts" / previous["job_id"])
@@ -722,6 +817,8 @@ class Worker:
         return self.jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence))
 
     def publish(self, job, key, approval):
+        if job["request"]["job_type"] == "community.digest.apply":
+            return self.apply_community_digest(job, key, approval)
         if not approval.get("shadow_handoff_approved"):
             raise Blocked("shadow_handoff_not_approved")
         request = job["request"]
@@ -745,6 +842,45 @@ class Worker:
         effective = verify_receipt(key, job["receipt"])["evidence"]
         effective = {**effective, "test_readback": self.readback(request, approval, artifact)}
         return self.jobs.advance(job, "live_verified", signed_receipt(key, job, "live_verified", effective))
+
+    def apply_community_digest(self, job, key, approval):
+        runtime = approval["digest_runtime"]
+        if runtime.get("apply_test_approved") is not True or [name for _, name in socket.if_nameindex()] != ["lo"]:
+            raise Blocked("community_digest_isolated_write_not_approved")
+        request = job["request"]
+        artifact, evidence = self.artifact_for(request, key)
+        if artifact.manifest["runtime"]["collector_sha256"] != runtime["collector_sha256"]:
+            raise Blocked("community_digest_collector_digest")
+        if request["expected_parent_generation"] != evidence["test_readback"]["apply_parent"]:
+            raise Blocked("expected_parent_generation_conflict")
+        rows = json.loads(artifact.files()["community-digest-direct-rows.json"])
+        if not rows:
+            raise Blocked("community_digest_apply_empty")
+
+        writer = self.jobs.lock("community-digest-test-writer")
+        if writer is None:
+            return job
+        with writer:
+            if job["checkpoint"] == "running":
+                job = self.jobs.advance(job, "validated", signed_receipt(key, job, "validated", evidence))
+            if job["checkpoint"] == "validated":
+                if read_digest_rows(runtime, rows):
+                    raise Blocked("expected_parent_generation_conflict")
+                job = self.jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence))
+            ids = {row["digest_id"] for row in rows}
+            if job["checkpoint"] == "test_verified":
+                confirmed = read_digest_rows(runtime, rows)
+                insert_digest_rows(request, runtime, [row for row in rows if row["digest_id"] not in confirmed])
+                if read_digest_rows(runtime, rows) != ids:
+                    raise Blocked("community_digest_storage_incomplete")
+                evidence["database_readback"] = {"scope": "isolated-test", "digest_ids": sorted(ids),
+                                                 "table": DIGEST_TABLE, "verified_count": len(ids)}
+                job = self.jobs.advance(job, "applied", signed_receipt(key, job, "applied", evidence))
+            if read_digest_rows(runtime, rows, visible=True) != ids:
+                raise Blocked("community_digest_visibility_incomplete")
+            effective = verify_receipt(key, job["receipt"])["evidence"]
+            effective["database_readback"]["visibility_view"] = DIGEST_LATEST
+            return self.jobs.advance(job, "live_verified", signed_receipt(key, job, "live_verified", effective))
 
 
 def scheduled_requests(path, now=None):

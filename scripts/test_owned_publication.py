@@ -136,6 +136,28 @@ class OwnedPublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(Blocked, "community_digest_selection_ambiguous"):
                 discover_community_digest([approval, {**approval, "commit_sha": "b" * 40}], slot)
 
+    def test_digest_apply_requires_isolated_writer_and_signed_parent(self):
+        worker = Worker(self.jobs, self.credentials.keys, [])
+        runtime = {"apply_test_approved": True, "collector_sha256": "b" * 64}
+        request_data = request(job_type="community.digest.apply",
+                               repository="statground/Statground_Data_R-project",
+                               run_key="2026-12-14T16:51:00+09:00", content_ids=["r-community-daily-digest"],
+                               idempotency_key="community-digest-apply:2026-12-14",
+                               expected_parent_generation="c" * 64, artifact_sha256="b" * 64,
+                               manifest_sha256="c" * 64)
+        job, _ = self.jobs.submit(request_data)
+        artifact = Mock(manifest={"runtime": {"collector_sha256": runtime["collector_sha256"]}})
+        proof = {"test_readback": {"apply_parent": "d" * 64}}
+        with patch("owned_publication_workers.socket.if_nameindex", return_value=[(1, "lo"), (2, "eth0")]):
+            with self.assertRaisesRegex(Blocked, "community_digest_isolated_write_not_approved"):
+                worker.apply_community_digest(job, self.credentials.keys["webr"], {"digest_runtime": runtime})
+        with (patch("owned_publication_workers.socket.if_nameindex", return_value=[(1, "lo")]),
+              patch.object(worker, "artifact_for", return_value=(artifact, proof)),
+              patch("owned_publication_workers.read_digest_rows") as readback):
+            with self.assertRaisesRegex(Blocked, "expected_parent_generation_conflict"):
+                worker.apply_community_digest(job, self.credentials.keys["webr"], {"digest_runtime": runtime})
+            readback.assert_not_called()
+
     def test_owner_discovery_queues_same_approved_notebook_once(self):
         approved = {**self.approval, "pull_request": 5}
         repository = {"full_name": approved["repository"]}
