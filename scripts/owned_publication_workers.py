@@ -4,6 +4,7 @@ import argparse
 from base64 import b64encode
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import fcntl
 import importlib.util
 from io import BytesIO
 import json
@@ -31,6 +32,7 @@ RUNNER_HASH = "211d27146ff3f74b53f3d17cc0450d97c70de3ba52a002cab28da5ba7e615ad4"
 NODE_VERSION = "v22.24.0"
 WEBR_VERSION = "0.6.1"
 MAX_TREE = 160 * 1024 * 1024
+MIRTYPE_TEST_CONFIG = Path("/etc/mirtype-publication-test/job.json")
 NO_ACTIONS = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
               "GIT_TERMINAL_PROMPT": "0"}
@@ -257,6 +259,90 @@ def build_mirtype(request, approval, _output):
     module.validate(approval["repository_path"], approval["base_commit"], request["commit_sha"])
     payload = {"request": descriptor, "checks": checks, "notice": notice}
     return {"mirtype-test-selection.json": canonical(payload)}, {"controller_commit": approval["tools_commit"]}
+
+
+def mirtype_artifact_selection(request, approval, artifact):
+    module, checks, notice, descriptor = mirtype_selection(request, approval)
+    payload = {"request": descriptor, "checks": checks, "notice": notice}
+    if (artifact.files()["mirtype-test-selection.json"] != canonical(payload)
+            or artifact.manifest["runtime"]["controller_commit"] != approval["tools_commit"]):
+        raise Blocked("mirtype_candidate_changed")
+    return module, payload
+
+
+def stage_mirtype_test(request, approval, artifact):
+    module, selected = mirtype_artifact_selection(request, approval, artifact)
+    if (module.HOST != "https://test.mirtype.com" or module.SITEMAP_ORIGINS
+            or module.CONFIG != MIRTYPE_TEST_CONFIG
+            or module.STATE != Path.home() / ".local/state/mirtype-test-publication"
+            or module.WRITER != "/usr/local/sbin/mirtype-publish-test"):
+        raise Blocked("mirtype_native_test_boundary")
+
+    source = request["commit_sha"]
+    parent = approval["native_test_parent_generation"]
+    transform = approval["transform"]
+    if not matches(HEX, parent):
+        raise Blocked("mirtype_native_parent_invalid")
+    generation = module.release_id(source, transform)
+    receipt_path = module.STATE / "verified.json"
+
+    def select_request(current):
+        if canonical(current) != canonical(selected["request"]):
+            raise Blocked("mirtype_native_selection_changed")
+        return True
+
+    def check_contents(checks, notice):
+        if canonical([checks, notice]) != canonical([selected["checks"], selected["notice"]]):
+            raise Blocked("mirtype_native_candidate_changed")
+
+    def before_publish(target, serving, checks, notice):
+        if target != source or serving != parent:
+            raise Blocked("mirtype_native_parent_changed")
+        check_contents(checks, notice)
+
+    def readback(checks, notice, desired):
+        if desired != generation:
+            raise Blocked("mirtype_native_generation_changed")
+        check_contents(checks, notice)
+        module.verify_release(checks, notice, desired)
+
+    def same_pending(pending):
+        return (pending.get("source") == source and pending.get("base") == approval["base_commit"]
+                and pending.get("transform") == transform and not pending.get("restore_required"))
+
+    with os.fdopen(os.open(module.STATE / "lock", os.O_RDWR | os.O_NOFOLLOW), "rb") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None  # Leave the signed job validated for the next worker pass.
+        config = json.loads(module.CONFIG.read_bytes())
+        if (Path(config["source_repository"]).resolve() != Path(approval["repository_path"]).resolve()
+                or config["transform"] != transform):
+            raise Blocked("mirtype_native_configuration_changed")
+        pending_path = module.STATE / "pending.json"
+        if pending_path.exists() and not same_pending(json.loads(pending_path.read_bytes())):
+            raise Blocked("mirtype_native_pending_requires_reconciliation")
+        try:
+            module.reconcile(before_publish=before_publish, readback=readback, select_request=select_request)
+        except (subprocess.SubprocessError, OSError, RuntimeError) as error:
+            # The native pending record resolves a missing acknowledgement at the next pass.
+            # A semantic mismatch still uses the native controller's retry and rollback limit.
+            if (isinstance(error, (subprocess.SubprocessError, OSError, module.ReadbackMismatch))
+                    and pending_path.exists() and same_pending(json.loads(pending_path.read_bytes()))):
+                return None
+            raise Blocked("mirtype_native_test_reconciliation_failed") from None
+        except ValueError:
+            raise Blocked("mirtype_native_test_reconciliation_failed") from None
+        if pending_path.exists() or not receipt_path.is_file():
+            raise Blocked("mirtype_native_receipt_missing")
+        receipt_bytes = receipt_path.read_bytes()
+        receipt = json.loads(receipt_bytes)
+        ids = sorted(row["id"] for row, _ in selected["checks"])
+        notice_id = selected["notice"]["id"] if selected["notice"] else None
+        if (receipt.get("source") != source or receipt.get("generation") != generation
+                or sorted(receipt.get("verified_ids", [])) != ids or receipt.get("verified_notice") != notice_id):
+            raise Blocked("mirtype_native_receipt_mismatch")
+    return {"source_commit": source, "generation": generation, "receipt_sha256": digest(receipt_bytes)}
 
 
 def build_community(request, approval, output):
@@ -586,10 +672,8 @@ def verify_community(request, approval, artifact):
 
 
 def verify_mirtype(request, approval, artifact):
-    module, checks, notice, descriptor = mirtype_selection(request, approval)
-    recorded = artifact.files()["mirtype-test-selection.json"]
-    if recorded != canonical({"request": descriptor, "checks": checks, "notice": notice}):
-        raise Blocked("mirtype_candidate_changed")
+    module, selected = mirtype_artifact_selection(request, approval, artifact)
+    checks, notice = selected["checks"], selected["notice"]
     generation = module.release_id(request["commit_sha"], approval["transform"])
     try:
         module.verify_release(checks, notice, generation)
@@ -812,6 +896,11 @@ class Worker:
                 raise Blocked("artifact_proof_mismatch")
         if review_only:
             return job
+        if job["request"]["job_type"] == "editorial.prepare" and approval.get("native_test_stage_approved") is True:
+            native = stage_mirtype_test(job["request"], approval, artifact)
+            if native is None:
+                return job
+            evidence["native_test_stage"] = native
         readback = self.readback(job["request"], approval, artifact)
         evidence["test_readback"] = readback
         return self.jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence))

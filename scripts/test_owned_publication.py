@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
+import fcntl
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
+from subprocess import CalledProcessError
 import tempfile
 import threading
 import unittest
@@ -13,10 +15,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Conflict, Credentials, Jobs, RequestError,
-                               canonical, handler, signed_receipt, verify_receipt)
+                               canonical, digest, handler, signed_receipt, verify_receipt)
 from owned_publication_workers import (Worker, build_community_digest, discover_community_digest,
                                        discover_community_digest_application,
-                                       discover_notebook, scheduled_requests, verify_community_digest,
+                                       discover_notebook, scheduled_requests, stage_mirtype_test, verify_community_digest,
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
 
@@ -81,6 +83,80 @@ class OwnedPublicationTests(unittest.TestCase):
     def effect_count(self):
         with closing(self.jobs.connect()) as db:
             return db.execute("SELECT count(*) FROM shadow_handoffs").fetchone()[0]
+
+    def test_mirtype_stage_waits_for_native_lock_and_resumes_same_signed_request(self):
+        body = request(app="mirtype", job_type="editorial.prepare", target_environment="test",
+                       repository="statground/mirtype_contents", run_key="2026-12-14T09:00:00+09:00",
+                       content_ids=["existing-mirtype-source"])
+        descriptor = {"source": body["commit_sha"], "schema": "mirtype.test-publication.v1"}
+        checks = [({"id": body["content_ids"][0]}, {"supplement": True})]
+        payload = {"request": descriptor, "checks": checks, "notice": None}
+        approval = {**body, "repository_path": str(self.root), "tools_commit": "b" * 40,
+                    "native_test_stage_approved": True, "native_test_parent_generation": PARENT,
+                    "base_commit": "c" * 40, "transform": "d" * 40}
+        config = self.root / "mirtype-job.json"
+        config.write_bytes(canonical({"source_repository": str(self.root), "transform": approval["transform"]}))
+        state = self.root / ".local/state/mirtype-test-publication"
+        state.mkdir(parents=True)
+        lock = state / "lock"
+        lock.touch()
+        module = Mock(HOST="https://test.mirtype.com", CONFIG=config, STATE=state, ReadbackMismatch=RuntimeError,
+                      SITEMAP_ORIGINS=(), WRITER="/usr/local/sbin/mirtype-publish-test")
+        generation = "e" * 64
+        module.release_id.return_value = generation
+        native_receipt = {"source": body["commit_sha"], "generation": generation,
+                          "verified_ids": body["content_ids"], "verified_notice": None}
+        native_write = Mock()
+        pending = state / "pending.json"
+
+        def reconcile(*, before_publish, readback, select_request):
+            select_request(descriptor)
+            receipt = state / "verified.json"
+            if not pending.exists():
+                before_publish(body["commit_sha"], PARENT, checks, None)
+                pending.write_bytes(canonical({"source": body["commit_sha"], "base": approval["base_commit"],
+                                               "transform": approval["transform"]}))
+                native_write()
+                raise CalledProcessError(1, ["test-writer"])
+            readback(checks, None, generation)
+            receipt.write_bytes(canonical(native_receipt))
+            pending.unlink()
+
+        module.reconcile.side_effect = reconcile
+        build = Mock(return_value=({"mirtype-test-selection.json": canonical(payload)},
+                                   {"controller_commit": approval["tools_commit"]}))
+        verify = Mock(return_value={"generation": generation})
+        job, _ = self.jobs.submit(body)
+        worker = Worker(self.jobs, self.credentials.keys, [approval], {"editorial.prepare": verify})
+        with (patch("owned_publication_workers.Path.home", return_value=self.root),
+              patch("owned_publication_workers.MIRTYPE_TEST_CONFIG", config),
+              patch("owned_publication_workers.exact_repo"),
+              patch("owned_publication_workers.mirtype_selection", return_value=(module, checks, None, descriptor)),
+              patch.dict("owned_publication_workers.BUILD", {"editorial.prepare": build})):
+            with lock.open("rb") as locked:
+                fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(worker.run(job["job_id"])["state"], "validated")
+                module.reconcile.assert_not_called()
+                verify.assert_not_called()
+            pending.write_bytes(canonical({"source": "f" * 40, "restore_required": True}))
+            rejected = worker.run(job["job_id"])
+            self.assertEqual(rejected["reason"], "mirtype_native_pending_requires_reconciliation")
+            module.reconcile.assert_not_called()
+            pending.unlink()
+            self.assertEqual(worker.run(job["job_id"], retry=True)["state"], "validated")
+            verify.assert_not_called()
+            verified = worker.run(job["job_id"])
+            replayed, created = self.jobs.submit(body)
+            self.assertFalse(created)
+            self.assertEqual(verified, worker.run(replayed["job_id"]))
+        evidence = verify_receipt(self.credentials.keys["mirtype"], verified["receipt"])["evidence"]
+        self.assertEqual(verified["state"], "test_verified")
+        self.assertEqual(evidence["native_test_stage"]["receipt_sha256"], digest(canonical(native_receipt)))
+        self.assertEqual(evidence["test_readback"]["generation"], generation)
+        self.assertEqual(module.reconcile.call_count, 2)
+        native_write.assert_called_once()
+        verify.assert_called_once()
+        build.assert_called_once()
 
     def test_digest_rehearsal_uses_existing_slot_and_rejects_competing_revision(self):
         body = request(job_type="community.digest", repository="statground/Statground_Data_R-project",
