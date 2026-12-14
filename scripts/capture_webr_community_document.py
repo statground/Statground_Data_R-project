@@ -20,7 +20,7 @@ from collect_r_sources import write_capture_file
 SCHEMA = "webr.community.document_capture.v1"
 MAX_BYTES = 8 * 1024 * 1024
 MEDIA = {"text/html": ".html", "application/xhtml+xml": ".html", "application/json": ".json",
-         "application/xml": ".xml", "text/xml": ".xml"}
+         "application/xml": ".xml", "text/xml": ".xml", "application/pdf": ".pdf"}
 
 
 def approved_url(url):
@@ -49,11 +49,13 @@ def verify(root, capture_id):
     return {key: receipt[key] for key in ("capture_id", "payload_sha256", "source_item_id", "observed_at", "capture_class", "url")}
 
 
-def capture(root, url, source_item_id, capture_class):
+def capture(root, url, source_item_id, capture_class, expected_sha256=None):
     check_hdd(root)
     approved_url(url)
     if not source_item_id.strip():
         raise ValueError("the owner must supply the stable source item identity")
+    if expected_sha256 is not None and not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+        raise ValueError("expected a SHA-256 digest of the approved source bytes")
     with requests.Session() as session:
         session.trust_env = False
         with session.get(url, stream=True, allow_redirects=False, timeout=(8, 15)) as response:
@@ -67,6 +69,11 @@ def capture(root, url, source_item_id, capture_class):
                     raise ValueError("document exceeds the capture limit")
     if not body:
         raise ValueError("empty source document")
+    sha = digest(body)
+    if media == "application/pdf" and not body.startswith(b"%PDF-"):
+        raise ValueError("document bytes do not have a PDF header")
+    if expected_sha256 is not None and sha != expected_sha256:
+        raise ValueError("source bytes differ from the approved SHA-256")
     for name in ("inbound", "l0"):
         directory = root / name
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -76,7 +83,7 @@ def capture(root, url, source_item_id, capture_class):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-    capture_id, sha = str(uuid4()), digest(body)
+    capture_id = str(uuid4())
     object_path = f"l0/{sha}{MEDIA[media]}"
     receipt = {"schema": SCHEMA, "capture_id": capture_id, "payload_sha256": sha,
                "source_item_id": source_item_id, "url": url, "capture_class": capture_class,
@@ -95,6 +102,7 @@ def main():
     action.add_argument("--verify")
     parser.add_argument("--source-item-id")
     parser.add_argument("--capture-class", choices=("original", "recovered"))
+    parser.add_argument("--expected-sha256")
     args = parser.parse_args()
     try:
         if args.verify:
@@ -102,7 +110,7 @@ def main():
         else:
             if not args.source_item_id or not args.capture_class:
                 raise ValueError("capture requires source item ID and capture class")
-            result = capture(args.root, args.url, args.source_item_id, args.capture_class)
+            result = capture(args.root, args.url, args.source_item_id, args.capture_class, args.expected_sha256)
     except (KeyError, OSError, ValueError, requests.RequestException) as exc:
         parser.exit(1, f"document capture failed: {exc}\n")
     json.dump(result, sys.stdout, sort_keys=True)
