@@ -12,9 +12,11 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Credentials, Jobs,
+from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Conflict, Credentials, Jobs, RequestError,
                                canonical, handler, signed_receipt, verify_receipt)
-from owned_publication_workers import Worker, discover_notebook, scheduled_requests, verify_l0, verify_notebook
+from owned_publication_workers import (Worker, build_community_digest, discover_community_digest,
+                                       discover_notebook, scheduled_requests, verify_community_digest,
+                                       verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
 
 
@@ -78,6 +80,61 @@ class OwnedPublicationTests(unittest.TestCase):
     def effect_count(self):
         with closing(self.jobs.connect()) as db:
             return db.execute("SELECT count(*) FROM shadow_handoffs").fetchone()[0]
+
+    def test_digest_rehearsal_uses_existing_slot_and_rejects_competing_revision(self):
+        body = request(job_type="community.digest", repository="statground/Statground_Data_R-project",
+                       run_key="2026-12-14T16:51:00+09:00", content_ids=["r-community-daily-digest"],
+                       idempotency_key="community-digest:2026-12-14")
+        slot = datetime.fromisoformat(body["run_key"])
+        approval_file = self.root / "digest-requests.json"
+        approval_file.write_bytes(canonical([body]))
+        approval_file.chmod(0o600)
+        self.assertEqual([], list(scheduled_requests(approval_file, slot - timedelta(seconds=1))))
+        due, = scheduled_requests(approval_file, slot)
+        first, created = self.jobs.submit(due)
+        self.assertTrue(created)
+        repeated, created = self.jobs.submit(due)
+        self.assertFalse(created)
+        self.assertEqual(first["job_id"], repeated["job_id"])
+        with self.assertRaises(Conflict):
+            self.jobs.submit({**due, "commit_sha": "b" * 40})
+        with self.assertRaises(RequestError):
+            self.jobs.submit({**due, "target_environment": "prod"})
+        with self.assertRaises(RequestError):
+            self.jobs.submit({**due, "idempotency_key": "duplicate-digest-slot"})
+        self.assertEqual(0, self.effect_count())
+
+    def test_digest_rehearsal_rejects_nonlocal_configuration_and_unplanned_events(self):
+        body = {"commit_sha": "a" * 40, "run_key": "2026-12-14T16:51:00+09:00"}
+        runtime = {"collector_commit": body["commit_sha"], "clickhouse_url": "http://192.0.2.4:8123"}
+        with self.assertRaisesRegex(Blocked, "community_digest_test_endpoint"):
+            build_community_digest(body, {"digest_runtime": runtime}, self.root)
+        artifact = Mock()
+        artifact.files.return_value = {
+            "community-digest-plan.json": canonical({"record_count": 0, "digest_ids": [], "records": []}),
+            "community-digest-events.json": canonical([{"event_id": "unplanned"}]),
+        }
+        with self.assertRaisesRegex(Blocked, "community_digest_plan_mismatch"):
+            verify_community_digest(body, {}, artifact)
+
+    def test_owner_discovers_digest_at_1651_without_new_daily_input(self):
+        approval = {"app": "webr", "job_type": "community.digest", "run_key": "daily",
+                    "repository": "statground/Statground_Data_R-project", "commit_sha": "a" * 40,
+                    "repository_path": "/reviewed", "content_ids": ["r-community-daily-digest"]}
+        slot = datetime.fromisoformat("2026-12-14T16:51:00+09:00")
+        with patch("owned_publication_workers.exact_repo") as validate:
+            self.assertIsNone(discover_community_digest([approval], slot - timedelta(seconds=1)))
+            validate.assert_not_called()
+            eligible = discover_community_digest([approval], slot)
+            repeated = discover_community_digest([approval], slot + timedelta(minutes=1))
+            next_day = discover_community_digest([approval], slot + timedelta(days=1))
+            self.assertEqual(eligible, repeated)
+            self.assertEqual(eligible["idempotency_key"], "community-digest:2026-12-14")
+            self.assertEqual(next_day["run_key"], "2026-12-15T16:51:00+09:00")
+            self.assertEqual(next_day["idempotency_key"], "community-digest:2026-12-15")
+            validate.assert_called_with("/reviewed", approval["repository"], approval["commit_sha"])
+            with self.assertRaisesRegex(Blocked, "community_digest_selection_ambiguous"):
+                discover_community_digest([approval, {**approval, "commit_sha": "b" * 40}], slot)
 
     def test_owner_discovery_queues_same_approved_notebook_once(self):
         approved = {**self.approval, "pull_request": 5}

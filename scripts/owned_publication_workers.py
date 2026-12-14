@@ -13,7 +13,9 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from uuid import UUID
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 from zoneinfo import ZoneInfo
 
@@ -289,7 +291,57 @@ def build_community(request, approval, output):
     return files, {"controller_commit": approval["tools_commit"]}
 
 
+def build_community_digest(request, approval, output):
+    """Run the existing digest collector against the local rehearsal endpoint."""
+    runtime = approval["digest_runtime"]
+    if runtime["collector_commit"] != request["commit_sha"]:
+        raise Blocked("community_digest_collector_commit")
+    endpoint = urlsplit(runtime["clickhouse_url"])
+    if (endpoint.scheme != "http" or endpoint.netloc != f"127.0.0.1:{endpoint.port}"
+            or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment
+            or not endpoint.port):
+        raise Blocked("community_digest_test_endpoint")
+    binary = private_path(Path(runtime["collector"]))
+    if not 0 < binary.stat().st_size <= MAX_TREE:
+        raise Blocked("community_digest_collector_size")
+    content = binary.read_bytes()
+    if digest(content) != runtime["collector_sha256"]:
+        raise Blocked("community_digest_collector_digest")
+    executable = output / "rproject-collector"
+    executable.write_bytes(content)
+    executable.chmod(0o700)
+    plan_path = output / "plan.json"
+    stdout_path = output / "collector.out"
+    environment = {
+        **NO_ACTIONS, "CH_HOST": endpoint.geturl(),
+        "CH_USER": "owned_digest_trial", "CH_PASSWORD": runtime["clickhouse_password"],
+        "CH_DATABASE": "Data_R_Community_Service", "CH_TIMEOUT": "20",
+        "RPROJECT_CLICKHOUSE_QUERY_ATTEMPTS": "1",
+        "R_COMMUNITY_DIGEST_SOURCE_TYPES": "community_forum,qna_feed,social_tag,fediverse_group,organization_social",
+        "R_COMMUNITY_DIGEST_EXCLUDED_SOURCE_IDS": "mastodon:group:rstats",
+    }
+    try:
+        with stdout_path.open("xb") as stream:
+            subprocess.run(
+                ["/usr/bin/prlimit", "--fsize=16777216", "--", str(executable), "community-digest",
+                 "--since-days", "7", "--items-per-digest", "80", "--missing-only=true",
+                 "--latest-per-source=false", "--allow-fallback=true", "--dry-run=true",
+                 "--insert-clickhouse=false", "--publish-kafka=true", "--plan-output", str(plan_path)],
+                cwd=output, env=environment, stdin=subprocess.DEVNULL, stdout=stream,
+                stderr=subprocess.DEVNULL, timeout=180, check=True,
+            )
+    except (OSError, subprocess.SubprocessError):
+        raise Blocked("community_digest_collector_failed") from None
+    plan = json.loads(plan_path.read_bytes())
+    events = [json.loads(line) for line in stdout_path.read_bytes().splitlines() if line.startswith(b"{")]
+    return {"community-digest-plan.json": canonical(plan), "community-digest-events.json": canonical(events)}, {
+        "collector_commit": request["commit_sha"], "collector_sha256": runtime["collector_sha256"],
+        "mode": "deterministic-local-rehearsal",
+    }
+
+
 BUILD = {"notebook.preview": build_notebook, "community.review": build_community,
+         "community.digest": build_community_digest,
          "editorial.prepare": build_mirtype}
 
 
@@ -532,15 +584,46 @@ def verify_mirtype(request, approval, artifact):
             "selected_languages": sorted({row["language"] for row, _ in checks}), "generation": generation}
 
 
+def verify_community_digest(request, _approval, artifact):
+    files = artifact.files()
+    plan = json.loads(files["community-digest-plan.json"])
+    events = json.loads(files["community-digest-events.json"])
+    records = plan["records"]
+    ids = [record["digest_id"] for record in records]
+    if (plan["record_count"] != len(ids) or plan["digest_ids"] != ids or len(ids) != len(set(ids))
+            or len(events) != len(ids)):
+        raise Blocked("community_digest_plan_mismatch")
+    for record, event in zip(records, events, strict=True):
+        payload = json.loads(event["payload"])
+        group = ("digest_date", "source_type", "source_id", "source_name", "platform")
+        identity = "sha256:" + digest("\n".join(record[field] for field in group).encode())
+        digest_uuid = str(UUID(hex=digest(identity.encode())[:32]))
+        if (event["event_type"] != "r.community.daily_digest.v1" or event["source"] != record["source_id"]
+                or payload["payload_schema"] != "r_community_daily_digest_v1"
+                or record["digest_id"] != identity or record["digest_uuid"] != digest_uuid
+                or digest(event["payload"].encode()) != event["payload_hash"]
+                or any(payload[field] != record[field] for field in
+                       (*group, "digest_id", "digest_uuid", "item_count"))
+                or payload["collection_status"] != record["generation_status"]
+                or not 1 <= payload["deduped_item_count"] == len(payload["source_items"]) <= min(80, record["item_count"])
+                or not payload["title"].strip() or not payload["summary"].strip()):
+            raise Blocked("community_digest_event_mismatch")
+    return {"run_key": request["run_key"], "checks": ["native_plan", "digest_identity", "event_payload"],
+            "digest_ids": ids, "generated_count": len(ids), "database_write": False}
+
+
 VERIFY = {"notebook.preview": verify_notebook, "community.review": verify_community,
+          "community.digest": verify_community_digest,
           "editorial.prepare": verify_mirtype}
 
 
 def approval_for(approvals, request):
     kind = SOURCE_JOB.get(request["job_type"], request["job_type"])
-    fields = ("app", "repository", "run_key", "commit_sha", "content_ids")
+    fields = ("app", "repository", "commit_sha", "content_ids")
     selected = [a for a in approvals if a.get("job_type") == kind
-                and all(a.get(k) == request[k] for k in fields)]
+                and all(a.get(k) == request[k] for k in fields)
+                and (a.get("run_key") == request["run_key"]
+                     or kind == "community.digest" and a.get("run_key") == "daily")]
     if len(selected) != 1:
         raise Blocked("owner_selection_missing")
     approval = selected[0]
@@ -573,7 +656,8 @@ class Worker:
     def readback(self, request, approval, artifact):
         kind = SOURCE_JOB.get(request["job_type"], request["job_type"])
         proof = self.verifier[kind](request, approval, artifact)
-        return {**proof, "scope": self.proof_scope}
+        scope = "isolated-test" if kind == "community.digest" else self.proof_scope
+        return {**proof, "scope": scope}
 
     def artifact_for(self, request, key):
         previous = verify_receipt(key, self.jobs.evidence(request))
@@ -672,6 +756,28 @@ def scheduled_requests(path, now=None):
             yield req
 
 
+def discover_community_digest(approvals, now):
+    if not isinstance(approvals, list) or not all(isinstance(a, dict) for a in approvals):
+        raise Blocked("community_digest_owner_approval_invalid")
+    slot = now.astimezone(ZoneInfo("Asia/Seoul")).replace(hour=16, minute=51, second=0, microsecond=0)
+    if now < slot:
+        return None
+    eligible = [a for a in approvals if a.get("job_type") == "community.digest" and a.get("run_key") == "daily"]
+    if not eligible:
+        return None
+    if len(eligible) != 1:
+        raise Blocked("community_digest_selection_ambiguous")
+    approved, = eligible
+    request = normalize({
+        "schema": REQUEST_SCHEMA, "app": approved.get("app"), "job_type": "community.digest",
+        "target_environment": "testgo", "run_key": slot.isoformat(),
+        "repository": approved.get("repository"), "commit_sha": approved.get("commit_sha"),
+        "content_ids": approved.get("content_ids"), "idempotency_key": f"community-digest:{slot.date().isoformat()}",
+    })
+    approval_for(approvals, request)
+    return request
+
+
 def read_notebook_pull(number, token=None):
     url = f"https://api.github.com/repos/statground/web-r_contents/pulls/{number}"
     limit = 256 * 1024
@@ -755,6 +861,7 @@ def main():
     mode.add_argument("--submit-due", type=Path)
     mode.add_argument("--stage-notebook", metavar="JOB")
     mode.add_argument("--discover-notebook", action="store_true")
+    mode.add_argument("--discover-community-digest", action="store_true")
     parser.add_argument("--github-token-file", type=Path)
     args = parser.parse_args()
     if args.github_token_file and not args.discover_notebook:
@@ -772,6 +879,20 @@ def main():
         for request in scheduled_requests(args.submit_due):
             job, _created = jobs.submit(request)
             print(canonical({"job_id": job["job_id"], "state": job["state"]}).decode())
+        return
+    if args.discover_community_digest:
+        approvals = json.loads(private_path(args.approvals).read_bytes())
+        try:
+            request = discover_community_digest(approvals, datetime.now(timezone.utc))
+            if request is None:
+                print(canonical({"state": "nothing_due"}).decode())
+                return
+            job, created = jobs.submit(request)
+        except (Blocked, ValueError, KeyError) as error:
+            reason = str(error) if isinstance(error, Blocked) else "community_digest_owner_request_invalid"
+            print(canonical({"state": "blocked", "reason": reason}).decode())
+            raise SystemExit(1) from None
+        print(canonical({"job_id": job["job_id"], "state": job["state"], "created": created}).decode())
         return
     if args.discover_notebook:
         token = private_path(args.github_token_file).read_text().strip() if args.github_token_file else None
