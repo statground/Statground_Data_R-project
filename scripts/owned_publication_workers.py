@@ -914,6 +914,31 @@ def discover_community_digest(approvals, now):
     return request
 
 
+def discover_community_digest_application(approvals, prepared, keys):
+    if prepared["state"] != "test_verified":
+        return None
+    request = prepared["request"]
+    approved = approval_for(approvals, request)
+    if approved["digest_runtime"].get("apply_test_approved") is not True:
+        return None
+    if [name for _, name in socket.if_nameindex()] != ["lo"]:
+        raise Blocked("community_digest_isolated_write_not_approved")
+    verified = verify_receipt(keys[request["app"]], prepared["receipt"])
+    evidence = verified["evidence"]
+    readback = evidence["test_readback"]
+    if (verified["stage"] != "test_verified" or verified["job_id"] != prepared["job_id"]
+            or readback["scope"] != "isolated-test"):
+        raise Blocked("test_verification_missing")
+    if not readback["digest_ids"]:
+        return None
+    return normalize({
+        **request, "job_type": "community.digest.apply",
+        "idempotency_key": f"community-digest-apply:{request['run_key'][:10]}",
+        "artifact_sha256": evidence["artifact_sha256"], "manifest_sha256": evidence["manifest_sha256"],
+        "expected_parent_generation": readback["apply_parent"],
+    })
+
+
 def read_notebook_pull(number, token=None):
     url = f"https://api.github.com/repos/statground/web-r_contents/pulls/{number}"
     limit = 256 * 1024
@@ -1024,11 +1049,15 @@ def main():
                 print(canonical({"state": "nothing_due"}).decode())
                 return
             job, created = jobs.submit(request)
+            application = discover_community_digest_application(approvals, job, creds.keys)
+            if application is not None:
+                job, created = jobs.submit(application)
         except (Blocked, ValueError, KeyError) as error:
             reason = str(error) if isinstance(error, Blocked) else "community_digest_owner_request_invalid"
             print(canonical({"state": "blocked", "reason": reason}).decode())
             raise SystemExit(1) from None
-        print(canonical({"job_id": job["job_id"], "state": job["state"], "created": created}).decode())
+        print(canonical({"job_id": job["job_id"], "job_type": job["request"]["job_type"],
+                         "state": job["state"], "created": created}).decode())
         return
     if args.discover_notebook:
         token = private_path(args.github_token_file).read_text().strip() if args.github_token_file else None

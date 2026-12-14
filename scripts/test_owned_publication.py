@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Conflict, Credentials, Jobs, RequestError,
                                canonical, handler, signed_receipt, verify_receipt)
 from owned_publication_workers import (Worker, build_community_digest, discover_community_digest,
+                                       discover_community_digest_application,
                                        discover_notebook, scheduled_requests, verify_community_digest,
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
@@ -157,6 +158,32 @@ class OwnedPublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(Blocked, "expected_parent_generation_conflict"):
                 worker.apply_community_digest(job, self.credentials.keys["webr"], {"digest_runtime": runtime})
             readback.assert_not_called()
+
+    def test_digest_discovery_derives_one_apply_request_from_verified_receipt(self):
+        body = request(job_type="community.digest", repository="statground/Statground_Data_R-project",
+                       run_key="2026-12-14T16:51:00+09:00", content_ids=["r-community-daily-digest"],
+                       idempotency_key="community-digest:2026-12-14")
+        job, _ = self.jobs.submit(body)
+        approval = {**body, "run_key": "daily", "repository_path": "/reviewed",
+                    "digest_runtime": {"apply_test_approved": True}}
+        proof = {"artifact_sha256": "b" * 64, "manifest_sha256": "c" * 64,
+                 "test_readback": {"scope": "isolated-test", "digest_ids": ["sha256:" + "d" * 64],
+                                   "apply_parent": "e" * 64}}
+        keys = self.credentials.keys
+        self.assertIsNone(discover_community_digest_application([approval], job, keys))
+        job.update(state="test_verified", receipt=signed_receipt(keys["webr"], job, "test_verified", proof))
+        with (patch("owned_publication_workers.socket.if_nameindex", return_value=[(1, "lo")]),
+              patch("owned_publication_workers.exact_repo")):
+            first = discover_community_digest_application([approval], job, keys)
+            second = discover_community_digest_application([approval], job, keys)
+        self.assertEqual(first, second)
+        self.assertEqual(first["expected_parent_generation"], proof["test_readback"]["apply_parent"])
+        self.assertEqual(first["commit_sha"], body["commit_sha"])
+        queued, first_created = self.jobs.submit(first)
+        repeated, second_created = self.jobs.submit(second)
+        self.assertTrue(first_created)
+        self.assertFalse(second_created)
+        self.assertEqual(queued["job_id"], repeated["job_id"])
 
     def test_owner_discovery_queues_same_approved_notebook_once(self):
         approved = {**self.approval, "pull_request": 5}
