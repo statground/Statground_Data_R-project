@@ -4,10 +4,40 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 import publish_webr_editorial_notebook as publisher
 
 
 class EditorialPublicationTest(unittest.TestCase):
+    def test_signed_owned_proof_is_bound_to_the_exact_approved_request(self):
+        key = Ed25519PrivateKey.generate()
+        public_key = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        request = publisher.OWNED_REQUEST
+        slug = request["id"]
+        proof = {
+            "schema": "webr.owned-notebook-testgo-proof.v1",
+            "request": request,
+            "scope": "live-test",
+            "url": f"{publisher.TESTGO}/webr/notebook/view/{publisher.OWNED_UUID}/",
+            "checks": publisher.OWNED_CHECKS,
+            "test_receipt_sha256": "a" * 64,
+            "verified_at": "2026-12-14T22:00:00+09:00",
+        }
+
+        def signed(payload):
+            return {**payload, "signature": key.sign(publisher.encode(payload).encode("utf-8")).hex()}
+
+        with patch.object(publisher, "OWNED_PUBLIC_KEY", public_key):
+            publisher.check_owned_proof(request, slug, signed(proof))
+            with self.assertRaisesRegex(ValueError, "outside the approved"):
+                publisher.check_owned_proof({**request, "commit": "f" * 40}, slug, signed(proof))
+            with self.assertRaisesRegex(ValueError, "invalid signed"):
+                publisher.check_owned_proof(request, slug, {**signed(proof), "scope": "fixture"})
+            with self.assertRaisesRegex(ValueError, "differs from approved"):
+                publisher.check_owned_proof(request, slug, signed({**proof, "checks": ["detail"]}))
+
     def test_first_insert_requires_matching_testgo(self):
         row = {"uuid": "same-id"}
         with (patch.object(publisher, "readback", return_value=False),

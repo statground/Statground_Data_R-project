@@ -25,6 +25,7 @@ SOURCE = "statground/web-r_contents"
 BRANCH = "verified-notebook-publication"
 READY = "publication/verified/notebooks/"
 REQUESTS = "publication/testgo/notebooks/"
+OWNED_REQUESTS = "publication/owned-verified/notebooks/"
 TABLE = "webr_webr.notebook"
 MAX_BYTES = 8 << 20
 ID = re.compile(r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -35,6 +36,19 @@ PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
 PUBLIC_CANONICAL = PUBLIC_ORIGINS[0]
 TESTGO = "https://testgo.web-r.org"
 SITEMAP_NAMESPACE = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+OWNED_REQUEST = {
+    "schema": "webr.owned-notebook-one-use.v1",
+    "id": "2026-12-14-us-cpi-grocery-gap",
+    "commit": "1ebb6a2d0f4c2dba272946869d3ccb1cce3258a3",
+    "pr": 5,
+    "archive_sha256": "d507ad31f6272d95b8d78af2292e6792c2ba0b9eb689c41d7be6837fc32eb484",
+    "document_sha256": "61a7b4efe89e62d3b2c3e142b1ef541076b5f22905d2be7c70603ed24f30238b",
+    "manifest_sha256": "213a16caa96a9f554886886366f018a685e7aed78533b691a6f08b7f4b05bb94",
+    "published_at": "2026-12-14T09:30:00+09:00",
+}
+OWNED_PUBLIC_KEY = "2b59cd6a019edd77aafb3eb19d9b016e7173f398e6e62416499452c358edb4d0"
+OWNED_UUID = "3962ec12-cf13-5f15-9d0b-90cefe137020"
+OWNED_CHECKS = ["list", "title_search", "detail", "r_output", "sitemap"]
 
 
 def encode(value):
@@ -48,6 +62,29 @@ def bounded_entry(archive, name):
     return archive.read(entry)
 
 
+def check_owned_proof(request, slug, proof):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    if request != OWNED_REQUEST or slug != OWNED_REQUEST["id"]:
+        raise ValueError("request falls outside the approved one-use Notebook publication")
+    signature = bytes.fromhex(proof["signature"])
+    evidence = {key: value for key, value in proof.items() if key != "signature"}
+    try:
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(OWNED_PUBLIC_KEY)).verify(
+            signature, encode(evidence).encode("utf-8"),
+        )
+    except InvalidSignature:
+        raise ValueError("invalid signed Notebook testgo proof") from None
+    if (proof["schema"] != "webr.owned-notebook-testgo-proof.v1"
+            or proof["request"] != request or proof["scope"] != "live-test"
+            or proof["url"] != f"{TESTGO}/webr/notebook/view/{OWNED_UUID}/"
+            or proof["checks"] != OWNED_CHECKS
+            or not re.fullmatch("[a-f0-9]{64}", proof["test_receipt_sha256"])
+            or datetime.fromisoformat(proof["verified_at"]) < datetime.fromisoformat(request["published_at"])):
+        raise ValueError("signed Notebook testgo proof differs from approved publication")
+
+
 def load_bundle(data, slug):
     if not ID.fullmatch(slug) or len(data) > MAX_BYTES:
         raise ValueError("invalid Notebook identity or oversized bundle")
@@ -58,7 +95,10 @@ def load_bundle(data, slug):
         compiled = json.loads(bounded_entry(bundle, prefix + "compiled.json"))
         prepared = json.loads(bounded_entry(bundle, prefix + "notebook-document.json"))
         preview_bytes = bounded_entry(bundle, prefix + "preview.zip")
-    if (request["schema"] != "webr.testgo-notebook-request.v1" or request["id"] != slug
+        owned = request["schema"] == OWNED_REQUEST["schema"]
+        if owned:
+            check_owned_proof(request, slug, json.loads(bounded_entry(bundle, prefix + "owned-testgo-proof.json")))
+    if not owned and (request["schema"] != "webr.testgo-notebook-request.v1" or request["id"] != slug
             or not SHA.fullmatch(request["commit"]) or any(
                 type(request[k]) is not int or request[k] < 1 for k in ("pr", "run", "artifact"))):
         raise ValueError("missing immutable Notebook source provenance")
@@ -99,7 +139,12 @@ def native_row(request, document, published):
     timestamp = published.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     provenance = {"action": "publish_webr_editorial_notebook", "source_repo": SOURCE,
                   "editorial_id": slug, "source_commit": request["commit"],
-                  "artifact_id": request["artifact"], "document_sha256": request["document_sha256"]}
+                  "document_sha256": request["document_sha256"]}
+    if request["schema"] == OWNED_REQUEST["schema"]:
+        provenance.update(owned_archive_sha256=request["archive_sha256"],
+                          owned_manifest_sha256=request["manifest_sha256"])
+    else:
+        provenance["artifact_id"] = request["artifact"]
     return {"uuid": identity, "uuid_share": identity, "uuid_user": NOTEBOOK_BOT_UUID,
             "active": 1, "share": 1, "title": document["title"], "description": document["description"],
             "created_at": timestamp, "updated_at": timestamp, "created_log": encode(provenance),
@@ -152,8 +197,12 @@ def public_response(url, fields=None):
 
 
 def public_search_contains(origin, row, path):
+    return public_list_contains(origin, row, path, txt_search=row["title"], search_scope="title")
+
+
+def public_list_contains(origin, row, path, **fields):
     result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", {
-        "tag": "notebook", "page": 1, "txt_search": row["title"], "search_scope": "title",
+        "tag": "notebook", "page": 1, **fields,
     }))
     if (result.get("pending") or result.get("partial") or result.get("partial_sections")
             or result.get("ok") is False):
@@ -256,12 +305,22 @@ def reconcile(repo, state, env, apply):
             if int(git(repo, "cat-file", "-s", blob)) > MAX_BYTES:
                 raise ValueError("oversized Notebook queue item")
             request, document, published = load_bundle(git(repo, "cat-file", "blob", blob), slug)
-            active = git(repo, "ls-tree", "--name-only", head, "--", REQUESTS + slug + ".json")
+            owned = request.get("schema") == OWNED_REQUEST["schema"]
+            request_path = (OWNED_REQUESTS if owned else REQUESTS) + slug + ".json"
+            active = git(repo, "ls-tree", "--name-only", head, "--", request_path)
             if not active:
                 continue
-            if request != json.loads(git(repo, "show", f"{head}:{REQUESTS}{slug}.json")):
+            if request != json.loads(git(repo, "show", f"{head}:{request_path}")):
                 raise ValueError("verified input differs from the current publication request")
             row = native_row(request, document, published)
+            if owned:
+                pr_head = git(repo, "ls-remote", "origin", "refs/pull/5/head").decode().split()
+                if pr_head != [request["commit"], "refs/pull/5/head"] or row["uuid"] != OWNED_UUID:
+                    raise ValueError("one-use Notebook source identity changed")
+                path = f"/webr/notebook/view/{OWNED_UUID}/"
+                if (not public_response(TESTGO + "/community/notebook/")
+                        or not public_list_contains(TESTGO, row, path, page_size=20)):
+                    raise ValueError("testgo Notebook list verification failed before registration")
             native_status = register(env, row, apply)
             result = {"status": native_status, "id": slug, "uuid": row["uuid"], "blob": blob}
             if native_status != "ready_to_register":
