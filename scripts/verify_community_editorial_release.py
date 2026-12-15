@@ -7,12 +7,12 @@ import os
 from pathlib import Path
 import re
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 from uuid import UUID
 from zipfile import BadZipFile
 
-from community_editorial_handoff import read_handoff, read_settings
+from community_editorial_handoff import editorial_path, read_handoff, read_settings
 from materialize_community_publication_runtime import RuntimeInputError, private_owner_bytes, write_owner_only
 from owned_publication import Blocked, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import command, exact_repo, materialize, source_file
@@ -32,6 +32,15 @@ MAX_RECORD_BYTES = 16 * 1024 * 1024
 def read_record(path):
     body = private_owner_bytes(path, MAX_RECORD_BYTES)
     return strict_json(body), digest(body)
+
+
+def journal_identity(path, *, create=False):
+    path = editorial_path(path)
+    private_path(path.parent, directory=True)
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    current = private_path(path, directory=True).stat()
+    return {"path": str(path), "device": current.st_dev, "inode": current.st_ino}
 
 
 def prepare_batch(kind, settings, export):
@@ -73,9 +82,18 @@ def prepare(runtime, handoff):
         raise Blocked("community_postflight_handoff_changed")
     if "locales" in inputs and cdn.get("locale_complete") is not True:
         raise Blocked("community_postflight_cdn_locales")
+    batches = {kind: prepare_batch(kind, settings, export) for kind, settings in inputs.items()}
+    journal = handoff.parent / "editorial-readbacks"
+    identity = journal_identity(journal, create=True)
+    # The reader receipt must survive the publisher's temporary runtime cleanup.
+    # Probe the private journal before allowing the publisher to act.
+    with TemporaryFile(dir=journal) as probe:
+        probe.write(b"Community release readback")
+        probe.flush()
+        os.fsync(probe.fileno())
     plan = {"schema": SCHEMA, "generation": export["generation"], "cdn_commit": cdn["commit_sha"],
             "verifier_commit": VERIFIER_COMMIT, "handoff_sha256": provenance["editorial_handoff_sha256"],
-            "batches": {kind: prepare_batch(kind, settings, export) for kind, settings in inputs.items()}}
+            "journal": identity, "batches": batches}
     write_owner_only(runtime / PLAN, canonical(plan))
     return {"status": "prepared", "batches": sorted(inputs)}
 
@@ -153,14 +171,17 @@ def save_atomic(path, payload):
 
 
 def verify_checkpoint(checkpoint, incoming=None):
-    root = private_path(checkpoint, directory=True)
+    root = private_path(editorial_path(checkpoint), directory=True)
+    nonzero_uuid(root.name)
+    request_path = root / "request.json"
+    if incoming is None:
+        private_path(request_path)
     lock = os.open(root / "verify.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Blocked("community_postflight_busy") from None
-        request_path = root / "request.json"
         if incoming is not None and not request_path.exists():
             save_atomic(request_path, incoming)
         checkpoint_data, checksum = read_record(request_path)
@@ -205,9 +226,8 @@ def released(runtime, journal):
         raise Blocked("community_postflight_cdn_receipt_changed")
     receipt, checksum = read_settings(runtime / "community-publish-receipt.json")
     identity = release_identity(receipt, plan)
-    private_path(journal.parent, directory=True)
-    journal.mkdir(mode=0o700, exist_ok=True)
-    private_path(journal, directory=True)
+    if journal_identity(journal) != plan["journal"]:
+        raise Blocked("community_postflight_journal_changed")
     root = journal / identity["transition_id"]
     root.mkdir(mode=0o700, exist_ok=True)
     return verify_checkpoint(root, {"plan": plan, "release": identity, "native_receipt_sha256": checksum})

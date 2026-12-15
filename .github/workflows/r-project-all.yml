@@ -1296,6 +1296,7 @@ jobs:
     environment: web-r-community-publication
     timeout-minutes: 45
     env:
+      COMMUNITY_EDITORIAL_STATE_DIR: /var/lib/webr-community-editorial-state
       STATGROUND_SQL_COMMIT_SHA: 6ef76aa0586dbcd212722040a958d6a091b00160
       CLICKHOUSE_CLIENT_VERSION: 26.1.2.11
       CLICKHOUSE_CLIENT_SHA512: 10a8e6bf05ddbbfeeedbf6fae7050b84e0104962a0ab8bf324b8bd83bf779fb87c00602e3660dc462d01b91b9f53c530498be32ba652e13a01cf86fd3edc33cc
@@ -1549,7 +1550,7 @@ jobs:
           fi
           locale_parent=()
           editorial_handoff=()
-          owner_handoff="/var/lib/webr-community-publication-inputs/editorial-handoff.json"
+          owner_handoff="$COMMUNITY_EDITORIAL_STATE_DIR/editorial-handoff.json"
           if [[ -e "$owner_handoff" || -L "$owner_handoff" ]]; then
             editorial_handoff+=(--editorial-handoff "$owner_handoff")
           fi
@@ -1677,7 +1678,7 @@ jobs:
         run: |
           python scripts/verify_community_editorial_release.py prepare \
             --runtime-dir "$COMMUNITY_RUNTIME_DIR" \
-            --handoff /var/lib/webr-community-publication-inputs/editorial-handoff.json
+            --handoff "$COMMUNITY_EDITORIAL_STATE_DIR/editorial-handoff.json"
 
       - name: Preflight exact application reader transition
         if: steps.publication_admission.outputs.publish == 'true'
@@ -1775,7 +1776,7 @@ jobs:
         run: |
           python scripts/verify_community_editorial_release.py released \
             --runtime-dir "$COMMUNITY_RUNTIME_DIR" \
-            --journal /var/lib/webr-community-publication-inputs/editorial-readbacks
+            --journal "$COMMUNITY_EDITORIAL_STATE_DIR/editorial-readbacks"
 
       - name: Always remove community publication secrets
         if: always()

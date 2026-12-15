@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import yaml
 
+import community_editorial_handoff as handoffs
 from materialize_community_publication_runtime import write_owner_only
 from owned_publication import Blocked, canonical
 import verify_community_editorial_release as postflight
@@ -26,7 +27,10 @@ class EditorialReleaseTests(unittest.TestCase):
         root = Path(temp.name)
         self.runtime = root / "runtime"
         self.runtime.mkdir(mode=0o700)
-        self.journal = root / "journal"
+        self.editorial = root / "editorial-state"
+        self.editorial.mkdir(mode=0o700)
+        self.handoff = self.editorial / "editorial-handoff.json"
+        self.journal = self.editorial / "editorial-readbacks"
         self.plan = {"schema": postflight.SCHEMA, "generation": GENERATION, "cdn_commit": "d" * 40,
                      "verifier_commit": postflight.VERIFIER_COMMIT, "batches": {"covers": BATCH}}
         self.receipt = {"status": "released", "generation": GENERATION, "transition_id": TRANSITION,
@@ -37,6 +41,7 @@ class EditorialReleaseTests(unittest.TestCase):
         write_owner_only(self.runtime / name, canonical(data))
 
     def selected(self):
+        self.plan["journal"] = postflight.journal_identity(self.journal, create=True)
         self.record("community-export.json", {"editorial_handoff_status": "selected"})
         self.record("community-cdn-verified.json", {"status": "verified", "generation": GENERATION,
                                                       "commit_sha": self.plan["cdn_commit"]})
@@ -46,7 +51,7 @@ class EditorialReleaseTests(unittest.TestCase):
     def test_unselected_generations_do_not_access_owner_inputs_or_journal(self):
         self.record("community-export.json", {"editorial_handoff_status": "parent_changed"})
         with patch.object(postflight, "read_handoff") as handoff:
-            self.assertEqual(postflight.prepare(self.runtime, self.journal), {"status": "not_selected"})
+            self.assertEqual(postflight.prepare(self.runtime, self.handoff), {"status": "not_selected"})
         handoff.assert_not_called()
         self.assertEqual(postflight.released(self.runtime, self.journal), {"status": "not_selected"})
         self.assertFalse(self.journal.exists())
@@ -62,7 +67,7 @@ class EditorialReleaseTests(unittest.TestCase):
         with (patch.object(postflight, "read_handoff", return_value=({"locales": {}}, provenance)),
               patch.object(postflight, "prepare_batch") as batch):
             with self.assertRaisesRegex(Blocked, "cdn_locales"):
-                postflight.prepare(self.runtime, self.journal)
+                postflight.prepare(self.runtime, self.handoff)
             batch.assert_not_called()
         self.assertFalse((self.runtime / postflight.PLAN).exists())
 
@@ -87,7 +92,48 @@ class EditorialReleaseTests(unittest.TestCase):
         self.selected()
         with self.assertRaisesRegex(Blocked, "unreleased"):
             postflight.released(self.runtime, self.journal)
-        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.journal / TRANSITION).exists())
+
+    def test_prepare_checks_journal_storage_before_publisher_use(self):
+        export = {"generation": GENERATION, "editorial_handoff_status": "selected",
+                  "editorial_handoff_sha256": "b" * 64, "locale_parent_authority": "c" * 64}
+        self.record("community-export.json", export)
+        self.record("community-cdn-verified.json",
+                    {"status": "verified", "generation": GENERATION, "commit_sha": self.plan["cdn_commit"],
+                     "workshop_complete": True})
+        provenance = {key: value for key, value in export.items() if key.startswith("editorial_handoff_")}
+        with (patch.object(postflight, "read_handoff", return_value=({"covers": {}}, provenance)),
+              patch.object(postflight, "prepare_batch", return_value=BATCH)):
+            with patch.object(postflight, "TemporaryFile", side_effect=OSError("fixture journal cannot write")):
+                with self.assertRaises(OSError):
+                    postflight.prepare(self.runtime, self.handoff)
+                self.assertFalse((self.runtime / postflight.PLAN).exists())
+            self.assertEqual(postflight.prepare(self.runtime, self.handoff),
+                             {"status": "prepared", "batches": ["covers"]})
+        plan, _ = postflight.read_record(self.runtime / postflight.PLAN)
+        self.assertEqual(plan["journal"], postflight.journal_identity(self.journal))
+        self.assertEqual(list(self.journal.iterdir()), [])
+
+    def test_replaced_journal_cannot_record_an_already_committed_release(self):
+        self.selected()
+        self.journal.rename(self.journal.with_name("former-readback-journal"))
+        self.journal.mkdir(mode=0o700)
+        with patch.object(postflight, "readback") as check:
+            with self.assertRaisesRegex(Blocked, "journal_changed"):
+                postflight.released(self.runtime, self.journal)
+            check.assert_not_called()
+
+    def test_sealed_owner_directory_rejects_editorial_paths_before_access(self):
+        sealed = self.runtime.parent / "sealed-publication-inputs"
+        sealed.mkdir(mode=0o700)
+        with patch.object(handoffs, "OWNER_INPUT_DIR", sealed):
+            with self.assertRaisesRegex(Blocked, "editorial_handoff_path"):
+                handoffs.read_handoff(sealed / "editorial-handoff.json", "a" * 64)
+            with self.assertRaisesRegex(Blocked, "editorial_handoff_path"):
+                postflight.journal_identity(sealed / "editorial-readbacks", create=True)
+            with self.assertRaisesRegex(Blocked, "editorial_handoff_path"):
+                postflight.verify_checkpoint(sealed)
+        self.assertEqual(list(sealed.iterdir()), [])
 
     def test_same_transition_refuses_a_different_plan(self):
         self.selected()
@@ -105,7 +151,12 @@ class EditorialReleaseTests(unittest.TestCase):
     def test_workflow_prepares_before_the_publisher_and_seals_afterward(self):
         root = Path(__file__).resolve().parents[1]
         workflow = yaml.safe_load((root / ".github/workflows/r-project-all.yml").read_text())
-        steps = workflow["jobs"]["community-publication"]["steps"]
+        job = workflow["jobs"]["community-publication"]
+        credentials = Path("/var/lib/webr-community-publication-inputs")
+        editorial = Path(job["env"]["COMMUNITY_EDITORIAL_STATE_DIR"])
+        self.assertEqual(credentials.parent, editorial.parent)
+        self.assertNotEqual(credentials, editorial)
+        steps = job["steps"]
         names = [step["name"] for step in steps]
         immutable = names.index("Verify immutable jsDelivr generation and complete Workshop")
         prepared = names.index("Prepare public readback of the selected editorial release")
@@ -114,6 +165,8 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertLess(immutable, prepared)
         self.assertLess(prepared, published)
         self.assertLess(published, verified)
+        self.assertIn('$COMMUNITY_EDITORIAL_STATE_DIR/editorial-handoff.json', steps[prepared]["run"])
+        self.assertIn('$COMMUNITY_EDITORIAL_STATE_DIR/editorial-readbacks', steps[verified]["run"])
         self.assertIn("verify_community_editorial_release.py released", steps[verified]["run"])
         self.assertNotIn("invoke_source_selected_publisher", steps[verified]["run"])
 

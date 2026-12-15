@@ -5,12 +5,20 @@ from pathlib import Path
 import re
 import stat
 
+from materialize_community_publication_runtime import OWNER_INPUT_DIR
 from owned_publication import Blocked, HEX, digest, matches, private_path, strict_json
 
 
 SCHEMA = "webr.r-community.editorial-export-handoff.v1"
 INPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,120}[.]json")
 MAX_SETTINGS_BYTES = 64 * 1024
+
+
+def editorial_path(path):
+    path = Path(path).absolute()
+    if path.resolve() != path or path.is_relative_to(OWNER_INPUT_DIR):
+        raise Blocked("community_editorial_handoff_path")
+    return path
 
 
 def read_settings(path):
@@ -30,10 +38,8 @@ def read_settings(path):
 
 def read_handoff(path, authority):
     """An older parent can be retained as evidence without replaying its inputs."""
-    path = Path(path).absolute()
+    path = editorial_path(path)
     root = private_path(path.parent, directory=True)
-    if root.resolve() != root:
-        raise Blocked("community_editorial_handoff_path")
     handoff, checksum = read_settings(path)
     if (set(handoff) != {"schema", "expected_community_authority", "inputs"}
             or handoff["schema"] != SCHEMA
