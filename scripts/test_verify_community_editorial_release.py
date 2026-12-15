@@ -1,0 +1,122 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+from materialize_community_publication_runtime import write_owner_only
+from owned_publication import Blocked, canonical
+import verify_community_editorial_release as postflight
+
+
+TRANSITION = "9085370d-490a-2b4e-da0e-81d7dd2fc836"
+ACK = "b494a6e0-2428-241f-060a-d1bb814646d3"
+GENERATION = "2026-12-16 00:00:00.000001"
+BATCH = {"source_commit": "a" * 40, "locale_hashes": {}}
+READER = {"community_authority": "c" * 64, "verified_cover_ids": ["rconf-user-2004"]}
+PROOF = {"readers": dict.fromkeys(postflight.PUBLIC_ORIGINS, READER)}
+
+
+class EditorialReleaseTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.runtime = root / "runtime"
+        self.runtime.mkdir(mode=0o700)
+        self.journal = root / "journal"
+        self.plan = {"schema": postflight.SCHEMA, "generation": GENERATION, "cdn_commit": "d" * 40,
+                     "verifier_commit": postflight.VERIFIER_COMMIT, "batches": {"covers": BATCH}}
+        self.receipt = {"status": "released", "generation": GENERATION, "transition_id": TRANSITION,
+                        "ack_uuid": ACK, "marker_id": TRANSITION, "pointer_id": ACK, "withdrawal_ack": True,
+                        "reader_count": 3, "fence_token": 9}
+
+    def record(self, name, data):
+        write_owner_only(self.runtime / name, canonical(data))
+
+    def selected(self):
+        self.record("community-export.json", {"editorial_handoff_status": "selected"})
+        self.record("community-cdn-verified.json", {"status": "verified", "generation": GENERATION,
+                                                      "commit_sha": self.plan["cdn_commit"]})
+        self.record(postflight.PLAN, self.plan)
+        self.record("community-publish-receipt.json", self.receipt)
+
+    def test_unselected_generations_do_not_access_owner_inputs_or_journal(self):
+        self.record("community-export.json", {"editorial_handoff_status": "parent_changed"})
+        with patch.object(postflight, "read_handoff") as handoff:
+            self.assertEqual(postflight.prepare(self.runtime, self.journal), {"status": "not_selected"})
+        handoff.assert_not_called()
+        self.assertEqual(postflight.released(self.runtime, self.journal), {"status": "not_selected"})
+        self.assertFalse(self.journal.exists())
+
+    def test_selected_release_requires_immutable_cdn_verification_before_a_plan(self):
+        export = {"generation": GENERATION, "editorial_handoff_status": "selected",
+                  "editorial_handoff_sha256": "b" * 64, "locale_parent_authority": "c" * 64}
+        self.record("community-export.json", export)
+        cdn = {"status": "verified", "generation": GENERATION, "commit_sha": self.plan["cdn_commit"],
+               "workshop_complete": True}
+        self.record("community-cdn-verified.json", cdn)
+        provenance = {key: value for key, value in export.items() if key.startswith("editorial_handoff_")}
+        with (patch.object(postflight, "read_handoff", return_value=({"locales": {}}, provenance)),
+              patch.object(postflight, "prepare_batch") as batch):
+            with self.assertRaisesRegex(Blocked, "cdn_locales"):
+                postflight.prepare(self.runtime, self.journal)
+            batch.assert_not_called()
+        self.assertFalse((self.runtime / postflight.PLAN).exists())
+
+    def test_pending_public_readback_can_resume_without_publishing_and_is_idempotent(self):
+        self.selected()
+        with patch.object(postflight, "readback", side_effect=Blocked("public_unavailable")):
+            with self.assertRaisesRegex(Blocked, "released_readback_pending"):
+                postflight.released(self.runtime, self.journal)
+        checkpoint = self.journal / TRANSITION
+        self.assertTrue((checkpoint / "request.json").is_file())
+        self.assertFalse((checkpoint / postflight.RESULT).exists())
+        with patch.object(postflight, "readback", return_value=PROOF) as readback:
+            report = postflight.verify_checkpoint(checkpoint)
+            self.assertEqual(report["status"], "verified")
+            self.assertEqual(report["transition_id"], TRANSITION)
+            self.assertEqual(report["cdn_commit"], self.plan["cdn_commit"])
+            self.assertEqual(postflight.released(self.runtime, self.journal), report)
+            readback.assert_called_once()
+
+    def test_wrong_generation_does_not_create_checkpoint(self):
+        self.receipt["generation"] = "different"
+        self.selected()
+        with self.assertRaisesRegex(Blocked, "unreleased"):
+            postflight.released(self.runtime, self.journal)
+        self.assertFalse(self.journal.exists())
+
+    def test_same_transition_refuses_a_different_plan(self):
+        self.selected()
+        with patch.object(postflight, "readback", return_value=PROOF):
+            postflight.released(self.runtime, self.journal)
+        plan_path = self.runtime / postflight.PLAN
+        plan_path.write_bytes(canonical({**self.plan, "cdn_commit": "e" * 40}))
+        (self.runtime / "community-cdn-verified.json").write_bytes(canonical(
+            {"status": "verified", "generation": GENERATION, "commit_sha": "e" * 40}))
+        with patch.object(postflight, "readback") as readback:
+            with self.assertRaisesRegex(Blocked, "transition_conflict"):
+                postflight.released(self.runtime, self.journal)
+            readback.assert_not_called()
+
+    def test_workflow_prepares_before_the_publisher_and_seals_afterward(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = yaml.safe_load((root / ".github/workflows/r-project-all.yml").read_text())
+        steps = workflow["jobs"]["community-publication"]["steps"]
+        names = [step["name"] for step in steps]
+        immutable = names.index("Verify immutable jsDelivr generation and complete Workshop")
+        prepared = names.index("Prepare public readback of the selected editorial release")
+        published = names.index("Publish and reopen exact application readers")
+        verified = names.index("Verify released editorial content on both public hosts")
+        self.assertLess(immutable, prepared)
+        self.assertLess(prepared, published)
+        self.assertLess(published, verified)
+        self.assertIn("verify_community_editorial_release.py released", steps[verified]["run"])
+        self.assertNotIn("invoke_source_selected_publisher", steps[verified]["run"])
+
+
+if __name__ == "__main__":
+    unittest.main()

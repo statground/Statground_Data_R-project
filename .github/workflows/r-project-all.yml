@@ -1532,6 +1532,7 @@ jobs:
           WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN: "false"
           GENERATION: ${{ steps.community_loader.outputs.generation }}
         run: |
+          umask 077
           python scripts/test_export_community_cdn.py
           python scripts/test_verify_community_generation_cdn.py
           python scripts/test_dump_community_generation_rows.py
@@ -1660,6 +1661,7 @@ jobs:
         env:
           R_ECOSYSTEM_CONTENT_KEY: ${{ secrets.R_ECOSYSTEM_CONTENT_KEY }}
         run: |
+          umask 077
           python scripts/verify_community_generation_cdn.py \
             --base-url "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@${{ steps.web_r_cdn2_community.outputs.commit_sha }}" \
             --proof web-r_CDN2_community/community/ko/generation-proof.json \
@@ -1667,7 +1669,15 @@ jobs:
             --asset community/ko/workshop/index.json web-r_CDN2_community/community/ko/workshop/index.json \
             --workshop-root web-r_CDN2_community \
             --attempts 8 \
-            --backoff-seconds 5
+            --backoff-seconds 5 > "$COMMUNITY_RUNTIME_DIR/community-cdn-verified.json"
+          cat "$COMMUNITY_RUNTIME_DIR/community-cdn-verified.json"
+
+      - name: Prepare public readback of the selected editorial release
+        if: steps.publication_admission.outputs.publish == 'true'
+        run: |
+          python scripts/verify_community_editorial_release.py prepare \
+            --runtime-dir "$COMMUNITY_RUNTIME_DIR" \
+            --handoff /var/lib/webr-community-publication-inputs/editorial-handoff.json
 
       - name: Preflight exact application reader transition
         if: steps.publication_admission.outputs.publish == 'true'
@@ -1706,6 +1716,7 @@ jobs:
       - name: Publish and reopen exact application readers
         if: steps.publication_admission.outputs.publish == 'true'
         run: |
+          umask 077
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
           publisher="statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py"
           if [[ -f "$COMMUNITY_RUNTIME_DIR/locale-parent.json" ]]; then
@@ -1757,6 +1768,14 @@ jobs:
                       raise SystemExit(f"community publication receipt has invalid {key}")
           print(json.dumps(receipt, sort_keys=True))
           PY
+
+      - name: Verify released editorial content on both public hosts
+        if: steps.publication_admission.outputs.publish == 'true'
+        timeout-minutes: 7
+        run: |
+          python scripts/verify_community_editorial_release.py released \
+            --runtime-dir "$COMMUNITY_RUNTIME_DIR" \
+            --journal /var/lib/webr-community-publication-inputs/editorial-readbacks
 
       - name: Always remove community publication secrets
         if: always()

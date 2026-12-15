@@ -1,0 +1,246 @@
+"""Verify an already released editorial selection without access to the publisher."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+import time
+from uuid import UUID
+from zipfile import BadZipFile
+
+from community_editorial_handoff import read_handoff, read_settings
+from materialize_community_publication_runtime import RuntimeInputError, private_owner_bytes, write_owner_only
+from owned_publication import Blocked, canonical, digest, matches, private_path, strict_json
+from owned_publication_workers import command, exact_repo, materialize, source_file
+from qualify_webr_community_locales import COMMIT, LOCALES, PUBLIC_ORIGINS, REPOSITORY, SELECTION, receipt_artifact
+
+
+VERIFIER_COMMIT = "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"
+TOOLS = ("verify_testgo.py", "inventory.py", "prepare.py")
+PLAN = "editorial-readback-plan.json"
+SCHEMA = "webr.r-community.editorial-postflight.v1"
+RESULT = "verified.json"
+SLUG = re.compile(r"[a-z0-9-]+")
+READBACK_LIMIT_SECONDS = 300
+MAX_RECORD_BYTES = 16 * 1024 * 1024
+
+
+def read_record(path):
+    body = private_owner_bytes(path, MAX_RECORD_BYTES)
+    return strict_json(body), digest(body)
+
+
+def prepare_batch(kind, settings, export):
+    prefix = "locale" if kind == "locales" else "workshop_cover"
+    job = settings["test_job_id"]
+    if export[f"{prefix}_test_job_id"] != job or not matches(SELECTION, settings["selection"]):
+        raise Blocked("community_postflight_export_job")
+    state = private_path(Path(settings["state"]).absolute(), directory=True)
+    key = private_path(state / "receipt.key").read_bytes()
+    signed, artifact = receipt_artifact(state, key, job, {"test_verified"})
+    tested = signed["evidence"]["test_readback"]
+    if tested["origin"] != "https://testgo.web-r.org" or tested["scope"] != "live-test":
+        raise Blocked("community_postflight_test_scope")
+    repo = private_path(state / "git", directory=True)
+    commit = signed["request"]["commit_sha"]
+    exact_repo(repo, REPOSITORY, commit)
+    exact_repo(repo, REPOSITORY, VERIFIER_COMMIT)
+    selection = strict_json(source_file(repo, commit, settings["selection"]))
+    if selection != strict_json(artifact.files()["community-test-selection.json"]):
+        raise Blocked("community_postflight_selection")
+    articles, covers = selection["community_uuids"], selection["existing_workshop_cover_ids"]
+    hashes = tested["article_locale_sha256"]
+    if (set(articles + covers) != set(tested["ids"]) or (bool(articles), bool(covers)) != (kind == "locales", kind == "covers")
+            or set(hashes) != set(articles) or any(set(fields) != LOCALES for fields in hashes.values())):
+        raise Blocked("community_postflight_content_binding")
+    return {"repo": str(repo), "source_commit": commit, "selection": selection, "locale_hashes": hashes}
+
+
+def prepare(runtime, handoff):
+    export, _ = read_settings(runtime / "community-export.json")
+    if export.get("editorial_handoff_status") != "selected":
+        return {"status": "not_selected"}
+    cdn, _ = read_settings(runtime / "community-cdn-verified.json")
+    if (cdn["status"] != "verified" or cdn["generation"] != export["generation"]
+            or not matches(COMMIT, cdn["commit_sha"]) or cdn.get("workshop_complete") is not True):
+        raise Blocked("community_postflight_cdn_receipt")
+    inputs, provenance = read_handoff(handoff, export["locale_parent_authority"])
+    if not inputs or provenance != {k: export[k] for k in provenance}:
+        raise Blocked("community_postflight_handoff_changed")
+    if "locales" in inputs and cdn.get("locale_complete") is not True:
+        raise Blocked("community_postflight_cdn_locales")
+    plan = {"schema": SCHEMA, "generation": export["generation"], "cdn_commit": cdn["commit_sha"],
+            "verifier_commit": VERIFIER_COMMIT, "handoff_sha256": provenance["editorial_handoff_sha256"],
+            "batches": {kind: prepare_batch(kind, settings, export) for kind, settings in inputs.items()}}
+    write_owner_only(runtime / PLAN, canonical(plan))
+    return {"status": "prepared", "batches": sorted(inputs)}
+
+
+def nonzero_uuid(value):
+    parsed = UUID(str(value))
+    if str(parsed) != value or not parsed.int:
+        raise Blocked("community_postflight_release_identity")
+    return value
+
+
+def release_identity(receipt, plan):
+    if (receipt.get("status") not in {"released", "already_released"} or receipt["generation"] != plan["generation"]
+            or receipt.get("withdrawal_ack") is not True
+            or any(type(receipt.get(key)) is not int or receipt[key] <= 0 for key in ("reader_count", "fence_token"))):
+        raise Blocked("community_postflight_unreleased")
+    if receipt["status"] == "released":
+        for key in ("marker_id", "pointer_id"):
+            nonzero_uuid(receipt[key])
+    return {key: nonzero_uuid(receipt[key]) for key in ("transition_id", "ack_uuid")}
+
+
+def readback(plan, batch, transition, deadline):
+    repo = private_path(Path(batch["repo"]), directory=True)
+    selection = batch["selection"]
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        exact_repo(repo, REPOSITORY, plan["verifier_commit"])
+        exact_repo(repo, REPOSITORY, batch["source_commit"])
+        for uid in selection["community_uuids"]:
+            nonzero_uuid(uid)
+            materialize(repo, batch["source_commit"], f"r-community/posts/{uid}", root)
+        for slug in selection["existing_workshop_cover_ids"]:
+            if not matches(SLUG, slug):
+                raise Blocked("community_postflight_cover_id")
+            materialize(repo, batch["source_commit"], f"r-community/workshop-artwork/{slug}", root)
+        tools = root / "r-community/tools"
+        tools.mkdir(parents=True)
+        for name in TOOLS:
+            (tools / name).write_bytes(source_file(repo, plan["verifier_commit"], f"r-community/tools/{name}"))
+        target = root / "selection.json"
+        target.write_bytes(canonical(selection))
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise Blocked("community_postflight_deadline")
+        report = strict_json(command([sys.executable, "-EsB", str(tools / "verify_testgo.py"), str(target),
+                                      "--production-transition", transition,
+                                      "--production-cdn-commit", plan["cdn_commit"]], cwd=root, timeout=timeout))
+    if (report["schema"] != "webr.r-community.production-readback.v1" or report["transition_id"] != transition
+            or report["cdn_commit"] != plan["cdn_commit"] or set(report["readers"]) != set(PUBLIC_ORIGINS)):
+        raise Blocked("community_postflight_reader_binding")
+    expected = {"verified_community_uuids": selection["community_uuids"],
+                "held_uuids": selection["excluded_unverified_community_uuids"],
+                "verified_cover_ids": selection["existing_workshop_cover_ids"],
+                "verified_article_locales": batch["locale_hashes"]}
+    for reader in report["readers"].values():
+        if any(reader[key] != value for key, value in expected.items()):
+            raise Blocked("community_postflight_public_selection")
+    return report
+
+
+def save_atomic(path, payload):
+    body = canonical(payload)
+    if len(body) > MAX_RECORD_BYTES:
+        raise Blocked("community_postflight_record_size")
+    with TemporaryDirectory(dir=path.parent) as temp:
+        candidate = Path(temp) / path.name
+        write_owner_only(candidate, body)
+        candidate.replace(path)
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
+def verify_checkpoint(checkpoint, incoming=None):
+    root = private_path(checkpoint, directory=True)
+    lock = os.open(root / "verify.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Blocked("community_postflight_busy") from None
+        request_path = root / "request.json"
+        if incoming is not None and not request_path.exists():
+            save_atomic(request_path, incoming)
+        checkpoint_data, checksum = read_record(request_path)
+        plan, release = checkpoint_data["plan"], checkpoint_data["release"]
+        transition = nonzero_uuid(release["transition_id"])
+        if root.name != transition or plan["schema"] != SCHEMA or plan["verifier_commit"] != VERIFIER_COMMIT:
+            raise Blocked("community_postflight_checkpoint")
+        if incoming is not None and (plan, release) != (incoming["plan"], incoming["release"]):
+            raise Blocked("community_postflight_transition_conflict")
+        saved = root / RESULT
+        if saved.exists():
+            report, _ = read_record(saved)
+            if report["status"] != "verified" or report["request_sha256"] != checksum:
+                raise Blocked("community_postflight_result_binding")
+            return report
+        deadline = time.monotonic() + READBACK_LIMIT_SECONDS
+        batches = {}
+        for kind, batch in plan["batches"].items():
+            try:
+                batches[kind] = readback(plan, batch, transition, deadline)
+            except Blocked as exc:
+                raise Blocked(f"community_postflight_{kind}_released_readback_pending for {transition}: {exc}") from None
+        authorities = {reader["community_authority"] for proof in batches.values() for reader in proof["readers"].values()}
+        if len(authorities) != 1:
+            raise Blocked("community_postflight_authority_changed")
+        report = {"schema": SCHEMA, "status": "verified", "transition_id": transition, "cdn_commit": plan["cdn_commit"],
+                  "request_sha256": checksum, "native_receipt_sha256": checkpoint_data["native_receipt_sha256"],
+                  "batches": batches}
+        save_atomic(saved, report)
+        return report
+    finally:
+        os.close(lock)
+
+
+def released(runtime, journal):
+    export, _ = read_settings(runtime / "community-export.json")
+    if export.get("editorial_handoff_status") != "selected":
+        return {"status": "not_selected"}
+    plan, _ = read_record(runtime / PLAN)
+    cdn, _ = read_settings(runtime / "community-cdn-verified.json")
+    if (cdn["status"], cdn["generation"], cdn["commit_sha"]) != ("verified", plan["generation"], plan["cdn_commit"]):
+        raise Blocked("community_postflight_cdn_receipt_changed")
+    receipt, checksum = read_settings(runtime / "community-publish-receipt.json")
+    identity = release_identity(receipt, plan)
+    private_path(journal.parent, directory=True)
+    journal.mkdir(mode=0o700, exist_ok=True)
+    private_path(journal, directory=True)
+    root = journal / identity["transition_id"]
+    root.mkdir(mode=0o700, exist_ok=True)
+    return verify_checkpoint(root, {"plan": plan, "release": identity, "native_receipt_sha256": checksum})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="mode", required=True)
+    before = sub.add_parser("prepare")
+    before.add_argument("--runtime-dir", type=Path, required=True)
+    before.add_argument("--handoff", type=Path, required=True)
+    after = sub.add_parser("released")
+    after.add_argument("--runtime-dir", type=Path, required=True)
+    after.add_argument("--journal", type=Path, required=True)
+    retry = sub.add_parser("retry")
+    retry.add_argument("checkpoint", type=Path)
+    args = parser.parse_args()
+    try:
+        if args.mode == "prepare":
+            result = prepare(private_path(args.runtime_dir, directory=True), args.handoff)
+        elif args.mode == "released":
+            result = released(private_path(args.runtime_dir, directory=True), args.journal)
+        else:
+            result = verify_checkpoint(args.checkpoint)
+    except Blocked as exc:
+        parser.exit(1, f"{exc}\n")
+    except (OSError, KeyError, ValueError, RuntimeInputError, TypeError, BadZipFile):
+        parser.exit(1, "community_postflight_evidence_invalid\n")
+    if result["status"] == "verified":
+        result = {**{key: value for key, value in result.items() if key != "batches"},
+                  "batches": sorted(result["batches"]), "readers": list(PUBLIC_ORIGINS)}
+    print(json.dumps(result, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
