@@ -10,4 +10,4 @@ CPUQuota=30%
 MemoryMax=256M
 TimeoutStartSec=4min
 EnvironmentFile=%h/.local/state/webr-community-owned-review/review.env
-ExecStart=/usr/bin/python3 -EsB %h/.local/share/webr-community-owned-review/controller/scripts/webr_owned_community_review.py --repo %h/.local/state/webr-community-owned-review/git --state %h/.local/state/webr-community-owned-review --receipt-key %h/.local/state/webr-community-owned-review/receipt.key --tools-commit ${WEBR_COMMUNITY_TOOLS_COMMIT} --testgo-readback
+ExecStart=/usr/bin/python3 -EsB %h/.local/share/webr-community-owned-review/controller/scripts/webr_owned_community_review.py --repo %h/.local/state/webr-community-owned-review/git --state %h/.local/state/webr-community-owned-review --receipt-key %h/.local/state/webr-community-owned-review/receipt.key --tools-commit ${WEBR_COMMUNITY_TOOLS_COMMIT} --testgo-readback --archive-root %h/.local/state/webr-community-source-archive/documents

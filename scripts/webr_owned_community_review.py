@@ -11,9 +11,10 @@ import sys
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
-from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, private_path, verify_receipt
+from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, private_path, strict_json, verify_receipt
 from owned_publication_workers import (Worker, command, community_review_inputs, exact_repo,
-                                       exact_repo_origin, git, source_file)
+                                       exact_repo_origin, git, source_file, verify_community)
+from qualify_webr_community_locales import receipt_artifact
 
 
 REPOSITORY = "statground/web-r_contents"
@@ -89,12 +90,15 @@ def review_ids(repo, base, revision):
     return sorted(articles | covers), sorted(covers)
 
 
-def check_testgo(repo, base, tools_commit):
+def latest_testgo_selection(repo, base):
     paths = git(repo, "ls-tree", "-r", "--name-only", "-z", base, "--", "r-community/queue/")
     selections = sorted(path for path in paths.decode("utf-8").split("\0") if SELECTION.fullmatch(path))
     if not selections:
         raise Blocked("community_testgo_selection_missing")
-    selected = source_file(repo, base, selections[-1])
+    return selections[-1], source_file(repo, base, selections[-1])
+
+
+def check_testgo(repo, base, tools_commit, selection, selected):
     covers = json.loads(selected)["existing_workshop_cover_ids"]
     with TemporaryDirectory() as temp:
         scratch = Path(temp)
@@ -107,9 +111,65 @@ def check_testgo(repo, base, tools_commit):
                                        timeout=150))
         except Blocked:
             raise Blocked("community_testgo_readback") from None
-    print(json.dumps({"state": "test_verified", "source_commit": base, "selection": selections[-1],
+    print(json.dumps({"state": "test_verified", "source_commit": base, "selection": selection,
                       "articles": len(proof["verified_community_uuids"]), "covers": len(proof["verified_cover_ids"]),
                       "held": len(proof["held_uuids"]), "community_authority": proof["community_authority"]}))
+    return 0
+
+
+def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root):
+    proof = selection["owner_review"]
+    review, artifact = receipt_artifact(state, key, proof["job_id"], {"validated", "test_verified"})
+    reviewed = review["request"]
+    if (proof["commit_sha"] != reviewed["commit_sha"] or proof["commit_sha"] != selection["review_commit"]
+            or artifact.zip_sha256 != proof["artifact_sha256"]
+            or selection["review_artifact_id"] != "owner:" + proof["job_id"]):
+        raise Blocked("community_testgo_review_receipt_mismatch")
+
+    articles = selection["community_uuids"]
+    covers = selection["existing_workshop_cover_ids"]
+    ids = sorted(articles + covers)
+    if (not ids or len(ids) != len(set(ids)) or not set(ids).issubset(reviewed["content_ids"])
+            or any(not MANUSCRIPT.fullmatch(f"r-community/posts/{uid}/entry.json") for uid in articles)
+            or any(not COVER.fullmatch(f"r-community/workshop-artwork/{slug}/cover.json") for slug in covers)):
+        raise Blocked("community_testgo_review_selection_mismatch")
+    paths = [f"r-community/posts/{uid}/" for uid in articles]
+    paths += [f"r-community/workshop-artwork/{slug}/" for slug in covers]
+
+    # A later unrelated main commit must not create a new job for the same selection.
+    revision = git(repo, "log", "-1", "--first-parent", "--format=%H", base, "--", selection_path).decode().strip()
+    if not SHA.fullmatch(revision):
+        raise Blocked("community_testgo_selection_revision")
+    git(repo, "merge-base", "--is-ancestor", reviewed["commit_sha"], revision)
+    if (strict_json(source_file(repo, revision, selection_path)) != selection
+            or git(repo, "diff", "--name-only", reviewed["commit_sha"], revision, "--", *paths)
+            or git(repo, "diff", "--name-only", revision, base, "--", *paths)):
+        raise Blocked("community_testgo_selection_changed")
+
+    request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
+               "target_environment": "testgo", "run_key": reviewed["run_key"], "repository": REPOSITORY,
+               "commit_sha": revision, "content_ids": ids, "idempotency_key": "community:testgo:" + revision}
+    approval = {**request, "repository_path": str(repo), "tools_commit": tools_commit,
+                "selection_path": selection_path, "selection_commit": revision, "archive_root": str(archive_root)}
+    jobs = Jobs(state)
+    job, created = jobs.submit(request)
+    if job["state"] == "test_verified":
+        receipt, verified_artifact = receipt_artifact(state, key, job["job_id"], {"test_verified"})
+        signed_approval = {**approval, "tools_commit": verified_artifact.manifest["runtime"]["controller_commit"]}
+        readback = verify_community(request, signed_approval, verified_artifact)
+        if {**readback, "scope": "live-test"} != receipt["evidence"]["test_readback"]:
+            raise Blocked("community_testgo_previous_readback_changed")
+    else:
+        job = Worker(jobs, {"webr": key}, [approval]).run(job["job_id"], retry=True)
+        if job is None:
+            return 0  # The identical owner job is already running.
+        if job["state"] != "test_verified":
+            raise Blocked(job["reason"] or "community_testgo_receipt_missing")
+        receipt = verify_receipt(key, job["receipt"])
+        readback = receipt["evidence"]["test_readback"]
+    print(json.dumps({"state": "test_verified", "source_commit": revision, "selection": selection_path,
+                      "job_id": job["job_id"], "created": created, "articles": len(articles), "covers": len(covers),
+                      "community_authority": readback["generation"]}))
     return 0
 
 
@@ -120,7 +180,17 @@ def run(options):
         base = remote_revisions(options.repo)[MAIN]
         fetch(options.repo, MAIN, base)
         exact_repo(options.repo, REPOSITORY, options.tools_commit)
-        return check_testgo(options.repo, base, options.tools_commit)
+        path, body = latest_testgo_selection(options.repo, base)
+        selection = strict_json(body)
+        if "owner_review" not in selection:
+            return check_testgo(options.repo, base, options.tools_commit, path, body)
+        if options.archive_root is None:
+            raise Blocked("community_testgo_archive_root_missing")
+        key = private_path(options.receipt_key).read_bytes()
+        if len(key) != 32:
+            raise Blocked("community_review_config")
+        return record_testgo(options.repo, base, options.tools_commit, path, selection,
+                             options.state, key, options.archive_root)
 
     key = private_path(options.receipt_key).read_bytes()
     if len(key) != 32:
@@ -179,6 +249,7 @@ def main():
     parser.add_argument("--receipt-key", required=True, type=Path)
     parser.add_argument("--tools-commit", required=True)
     parser.add_argument("--testgo-readback", action="store_true")
+    parser.add_argument("--archive-root", type=Path)
     options = parser.parse_args()
     try:
         return run(options)

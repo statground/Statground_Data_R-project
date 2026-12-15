@@ -684,6 +684,8 @@ def verify_community(request, approval, artifact):
     if (result["verified_community_uuids"] != selection["community_uuids"]
             or result["verified_cover_ids"] != selection["existing_workshop_cover_ids"]):
         raise Blocked("community_testgo_identity")
+    if "owner_review" in selection and not matches(HEX, result.get("community_authority")):
+        raise Blocked("community_testgo_authority_missing")
     selected_ids = set(selection["community_uuids"])
     reviewed = json.loads(artifact.files()["r-community-review.json"])["drafts"]
     expected_locales = {

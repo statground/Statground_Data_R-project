@@ -1,8 +1,12 @@
 from datetime import date
+from contextlib import redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from webr_owned_community_review import discover, remote_revisions, review_ids
+from owned_publication import Blocked, canonical
+from webr_owned_community_review import discover, record_testgo, remote_revisions, review_ids
 
 
 class CommunityReviewTest(unittest.TestCase):
@@ -43,3 +47,42 @@ class CommunityReviewTest(unittest.TestCase):
         path = f"r-community/posts/{uid}/locales.json\0".encode()
         with patch("webr_owned_community_review.git", return_value=path):
             self.assertEqual(review_ids("repo", "base", "head"), ([uid], []))
+
+    def test_owner_selection_uses_one_stable_test_job_and_rechecks_readback(self):
+        review, selection_commit, later_main, tools = (c * 40 for c in "abcd")
+        slug, job_id, artifact_sha = "rconf-user-2004", "e" * 64, "f" * 64
+        source_path = "r-community/queue/2026-12-16-test-publication-selection.json"
+        selection = {"owner_review": {"job_id": job_id, "artifact_sha256": artifact_sha, "commit_sha": review},
+                     "review_commit": review, "review_artifact_id": "owner:" + job_id,
+                     "community_uuids": [], "existing_workshop_cover_ids": [slug]}
+        reviewed = {"request": {"commit_sha": review, "content_ids": [slug], "run_key": "2026-12-15T18:30:00+09:00"}}
+        original = SimpleNamespace(zip_sha256=artifact_sha)
+        readback = {"generation": "1" * 64, "scope": "live-test"}
+        tested = {"evidence": {"test_readback": readback}}
+        artifact = SimpleNamespace(manifest={"runtime": {"controller_commit": tools}})
+        with (patch("webr_owned_community_review.git") as git,
+              patch("webr_owned_community_review.source_file", return_value=canonical(selection)),
+              patch("webr_owned_community_review.receipt_artifact", side_effect=[(reviewed, original), (tested, artifact)]),
+              patch("webr_owned_community_review.Jobs") as jobs_class,
+              patch("webr_owned_community_review.Worker") as worker,
+              patch("webr_owned_community_review.verify_community", return_value={"generation": "1" * 64}) as verify,
+              redirect_stdout(StringIO()) as output):
+            git.side_effect = [selection_commit.encode(), b"", b"", b""]
+            jobs_class.return_value.submit.return_value = ({"state": "test_verified", "job_id": "2" * 64}, False)
+            self.assertEqual(record_testgo("repo", later_main, tools, source_path, selection, "state", b"x", "archive"), 0)
+            request = jobs_class.return_value.submit.call_args.args[0]
+            self.assertEqual(request["target_environment"], "testgo")
+            self.assertEqual(request["content_ids"], [slug])
+            self.assertEqual(request["commit_sha"], selection_commit)
+            self.assertEqual(request["idempotency_key"], "community:testgo:" + selection_commit)
+            self.assertIn('"created": false', output.getvalue())
+            verify.assert_called_once()
+            worker.assert_not_called()
+
+        with (patch("webr_owned_community_review.git", side_effect=[selection_commit.encode(), b"", b"", b"changed"]),
+              patch("webr_owned_community_review.source_file", return_value=canonical(selection)),
+              patch("webr_owned_community_review.receipt_artifact", return_value=(reviewed, original)),
+              patch("webr_owned_community_review.Jobs") as jobs):
+            with self.assertRaisesRegex(Blocked, "selection_changed"):
+                record_testgo("repo", later_main, tools, source_path, selection, "state", b"x", "archive")
+            jobs.assert_not_called()
