@@ -109,6 +109,23 @@ class OwnedPublicationTests(unittest.TestCase):
             self.assertEqual(verify_community(selected, approved, artifact)["article_locale_sha256"],
                              result["verified_article_locales"])
 
+    def test_community_selection_cannot_replace_a_review_only_receipt(self):
+        body = request(job_type="community.review", run_key="2026-12-15T18:30:00+09:00",
+                       content_ids=["b494a6e0-2428-241f-060a-d1bb814646d3"])
+        key = b"c" * 32
+        job, _ = self.jobs.submit(body)
+        running = self.jobs.advance(job, "running")
+        receipt = signed_receipt(key, running, "validated", {"review_only": True})
+        reviewed = self.jobs.advance(running, "validated", receipt)
+        selection_approval = {**reviewed["request"], "repository_path": str(self.root),
+                              "selection_path": "r-community/queue/selection.json"}
+        with (patch("owned_publication_workers.exact_repo"),
+              patch("owned_publication_workers.materialize_artifact") as materialize):
+            result = Worker(self.jobs, {"webr": key}, [selection_approval]).run(reviewed["job_id"])
+        materialize.assert_not_called()
+        self.assertEqual(result, {**reviewed, "reason": "community_selection_requires_new_commit"})
+        self.assertEqual(self.jobs.get(reviewed["job_id"]), reviewed)
+
     def test_mirtype_stage_waits_for_native_lock_and_resumes_same_signed_request(self):
         body = request(app="mirtype", job_type="editorial.prepare", target_environment="test",
                        repository="statground/mirtype_contents", run_key="2026-12-14T09:00:00+09:00",

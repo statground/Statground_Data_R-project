@@ -895,6 +895,10 @@ class Worker:
             try:
                 approval = approval_for(self.approvals, request)
                 key = self.keys[request["app"]]
+                if (kind == "community.review" and approval.get("selection_path") and job["checkpoint"] == "validated"
+                        and verify_receipt(key, job["receipt"])["evidence"].get("review_only") is True):
+                    # The signed review-only bytes cannot carry a later approved selection.
+                    return {**job, "reason": "community_selection_requires_new_commit"}
                 if job["checkpoint"] == "queued":
                     job = self.jobs.advance(job, "running")
                 elif job["state"] in {"blocked", "failed"}:
