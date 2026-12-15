@@ -295,10 +295,15 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
     public_path = runtime / PRELEASE_BUNDLE_FILE
     if public_owner_bytes(public_path) != owned[3] or prelease_source_selection() != selected:
         raise RuntimeInputError("source-qualified publisher bundle changed")
-    return invoke_checked_sql_publisher(
-        [*argv, "--prelease-runtime-proof-bundle", str(public_path)],
-        recheck=lambda: prelease_source_selection() == selected, prelease_selection=selected,
-    )
+    from verify_community_editorial_release import run_signed_publication
+
+    def publish():
+        return invoke_checked_sql_publisher(
+            [*argv, "--prelease-runtime-proof-bundle", str(public_path)],
+            recheck=lambda: prelease_source_selection() == selected, prelease_selection=selected,
+        )
+
+    return run_signed_publication(runtime, argv, publish)
 
 
 def invoke_checked_sql_publisher(

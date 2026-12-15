@@ -1,8 +1,10 @@
+import contextlib
+import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -136,6 +138,85 @@ class EditorialReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(Blocked, "prelease_stage_changed"):
                 self.native_prelease()
         self.assertFalse((self.runtime / postflight.PRELEASE).exists())
+
+    def publish_args(self, generation=GENERATION):
+        return ["publish", "--generation", generation,
+                "--cdn-base-url", "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + "d" * 40,
+                "--cdn-proof", str(self.runtime / "generation-proof.json"),
+                "--reader-inventory", str(self.runtime / "reader-inventory.json"),
+                "--reader-timeout-seconds", "90", "--clickhouse-client", str(self.runtime / "clickhouse-client")]
+
+    def test_protected_release_receipt_survives_runtime_loss_and_readback_resumes_without_publishing(self):
+        self.signed_prepared()
+
+        def publisher_receipt():
+            print(json.dumps(self.receipt))
+            return 0
+
+        publish = Mock(side_effect=publisher_receipt)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(postflight.run_signed_publication(self.runtime, self.publish_args(), publish), 0)
+            self.assertEqual(postflight.run_signed_publication(self.runtime, self.publish_args(), publish), 0)
+        self.assertEqual(list(map(json.loads, output.getvalue().splitlines())), [self.receipt] * 2)
+        publish.assert_called_once_with()
+        intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
+        self.runtime.rename(self.runtime.with_name("lost-runtime"))
+        with patch.object(postflight, "readback", return_value=PROOF) as readback:
+            result = postflight.resume_publication_readback(intent)
+            self.assertEqual(postflight.resume_publication_readback(intent), result)
+        readback.assert_called_once()
+        self.assertEqual(result["transition_id"], TRANSITION)
+        self.assertEqual(result["status"], "verified")
+        self.assertEqual(result["native_receipt_sha256"], digest(canonical(self.receipt)))
+
+    def test_unknown_native_outcome_blocks_a_second_publisher_invocation(self):
+        self.signed_prepared()
+        publish = Mock(side_effect=RuntimeError("fixture process interrupted"))
+        with self.assertRaisesRegex(RuntimeError, "process interrupted"):
+            postflight.run_signed_publication(self.runtime, self.publish_args(), publish)
+        with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
+            postflight.run_signed_publication(self.runtime, self.publish_args(), publish)
+        intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
+        with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
+            postflight.resume_publication_readback(intent)
+        publish.assert_called_once_with()
+
+    def test_signed_publication_rejects_duplicate_generation_operands_before_opening_intent(self):
+        self.signed_prepared()
+        publish = Mock()
+        with self.assertRaisesRegex(Blocked, "publication_operands"):
+            postflight.run_signed_publication(self.runtime, self.publish_args() + ["--generation", "different"], publish)
+        self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
+        publish.assert_not_called()
+
+    def test_rebuilding_generation_for_same_signed_inputs_cannot_publish_twice(self):
+        self.signed_prepared()
+
+        def publisher_receipt():
+            print(json.dumps(self.receipt))
+            return 0
+
+        publish = Mock(side_effect=publisher_receipt)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(postflight.run_signed_publication(self.runtime, self.publish_args(), publish), 0)
+        next_generation = "2026-12-16 00:00:00.000002"
+        proof_path = self.runtime / "generation-proof.json"
+        export_path = self.runtime / "community-export.json"
+        cdn_path = self.runtime / "community-cdn-verified.json"
+        plan_path = self.runtime / postflight.PLAN
+        proof, _ = postflight.read_record(proof_path)
+        export, _ = postflight.read_record(export_path)
+        cdn, _ = postflight.read_record(cdn_path)
+        plan, _ = postflight.read_record(plan_path)
+        for record in (proof, export, cdn, plan):
+            record["generation"] = next_generation
+        cdn["proof_sha256"] = digest(canonical(proof))
+        plan["staging"] = postflight.signed_stage_binding(export, digest(canonical(export)), cdn, digest(canonical(cdn)))
+        for path, record in ((proof_path, proof), (export_path, export), (cdn_path, cdn), (plan_path, plan)):
+            path.write_bytes(canonical(record))
+        with self.assertRaisesRegex(Blocked, "publication_intent_changed"):
+            postflight.run_signed_publication(self.runtime, self.publish_args(next_generation), publish)
+        publish.assert_called_once_with()
 
     def test_selected_release_requires_immutable_cdn_verification_before_a_plan(self):
         export = {"generation": GENERATION, "editorial_handoff_status": "selected",

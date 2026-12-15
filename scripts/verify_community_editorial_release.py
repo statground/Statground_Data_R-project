@@ -1,7 +1,9 @@
 """Verify an already released editorial selection without access to the publisher."""
 
 import argparse
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -28,6 +30,9 @@ PLAN = "editorial-readback-plan.json"
 SCHEMA = "webr.r-community.editorial-postflight.v1"
 PRELEASE_SCHEMA = "webr.r-community.editorial-prelease.v1"
 PRELEASE = "publisher-preflight.json"
+PUBLICATION_INTENT_SCHEMA = "webr.r-community.editorial-publication-intent.v1"
+PUBLICATION_INTENTS = "publication-intents"
+NATIVE_RECEIPT = "native-receipt.json"
 RESULT = "verified.json"
 SLUG = re.compile(r"[a-z0-9-]+")
 READBACK_LIMIT_SECONDS = 300
@@ -193,6 +198,100 @@ def release_identity(receipt, plan):
     return {key: nonzero_uuid(receipt[key]) for key in ("transition_id", "ack_uuid")}
 
 
+def signed_publication_operands(argv, plan):
+    allowed = {"--generation", "--cdn-proof", "--cdn-base-url", "--reader-inventory",
+               "--reader-timeout-seconds", "--clickhouse-client"}
+    if not argv or argv[0] != "publish" or len(argv) % 2 != 1:
+        raise Blocked("community_publication_operands")
+    options = {}
+    for option, value in zip(argv[1::2], argv[2::2]):
+        if option == "--endpoint":
+            continue
+        if option in options or option not in allowed:
+            raise Blocked("community_publication_operands")
+        options[option] = value
+    cdn = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{plan['cdn_commit']}"
+    if set(options) != allowed or options["--generation"] != plan["generation"] or options["--cdn-base-url"] != cdn:
+        raise Blocked("community_publication_operands")
+    _, checksum = read_settings(Path(options["--cdn-proof"]))
+    if checksum != plan["staging"]["proof_sha256"]:
+        raise Blocked("community_prelease_proof_changed")
+
+
+def run_signed_publication(runtime, argv, publish):
+    """Retain one native release receipt across transient publisher runtimes."""
+    export_path = runtime / "community-export.json"
+    if not export_path.exists():
+        return publish()
+    export, export_sha = read_settings(export_path)
+    if export.get("editorial_handoff_status") != "selected" or "editorial_transfer_receipt_sha256" not in export:
+        return publish()
+    plan, _ = read_record(runtime / PLAN)
+    cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
+    binding = check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
+    signed_publication_operands(argv, plan)
+    journal = Path(plan["journal"]["path"])
+    if journal_identity(journal) != plan["journal"]:
+        raise Blocked("community_postflight_journal_changed")
+    candidates = export["editorial_packet_candidate_sha256"]
+    if (set(candidates) != set(plan["batches"]) or not candidates
+            or not all(matches(HEX, value) for value in candidates.values())):
+        raise Blocked("community_publication_intent_candidates")
+    identity = {"parent_authority": binding["parent_authority"], "candidates": candidates}
+    requests = journal / PUBLICATION_INTENTS
+    requests.mkdir(mode=0o700, exist_ok=True)
+    root = private_path(requests, directory=True) / digest(canonical(identity))
+    root.mkdir(mode=0o700, exist_ok=True)
+    private_path(root, directory=True)
+    intent = {"schema": PUBLICATION_INTENT_SCHEMA, "identity": identity, "plan": plan}
+    lock = os.open(root / "publish.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Blocked("community_publication_intent_busy") from None
+        intent_path, receipt_path = root / "intent.json", root / NATIVE_RECEIPT
+        if intent_path.exists():
+            if read_record(intent_path)[0] != intent:
+                raise Blocked("community_publication_intent_changed")
+            if not receipt_path.exists():
+                raise Blocked("community_publication_outcome_unknown")
+            receipt, _ = read_record(receipt_path)
+        else:
+            if receipt_path.exists():
+                raise Blocked("community_publication_intent_changed")
+            save_atomic(intent_path, intent)
+            for directory in (requests, journal, journal.parent):
+                sync_directory(directory)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                status = publish()
+            if status != 0:
+                return status
+            receipt = strict_json(output.getvalue().encode("utf-8"))
+            release_identity(receipt, plan)
+            save_atomic(receipt_path, receipt)
+        release_identity(receipt, plan)
+        print(canonical(receipt).decode("utf-8"))
+        return 0
+    finally:
+        os.close(lock)
+
+
+def resume_publication_readback(intent_path):
+    root = private_path(editorial_path(intent_path), directory=True)
+    intent, _ = read_record(root / "intent.json")
+    if intent.get("schema") != PUBLICATION_INTENT_SCHEMA or digest(canonical(intent["identity"])) != root.name:
+        raise Blocked("community_publication_intent_changed")
+    plan = intent["plan"]
+    journal = Path(plan["journal"]["path"])
+    if root.parent != journal / PUBLICATION_INTENTS:
+        raise Blocked("community_postflight_journal_changed")
+    if not (root / NATIVE_RECEIPT).exists():
+        raise Blocked("community_publication_outcome_unknown")
+    receipt, receipt_sha = read_record(root / NATIVE_RECEIPT)
+    return confirm_release_readback(journal, plan, receipt, receipt_sha)
+
+
 def readback(plan, batch, transition, deadline):
     repo = private_path(Path(batch["repo"]), directory=True)
     selection = batch["selection"]
@@ -232,6 +331,14 @@ def readback(plan, batch, transition, deadline):
     return report
 
 
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def save_atomic(path, payload):
     body = canonical(payload)
     if len(body) > MAX_RECORD_BYTES:
@@ -240,11 +347,7 @@ def save_atomic(path, payload):
         candidate = Path(temp) / path.name
         write_owner_only(candidate, body)
         candidate.replace(path)
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        sync_directory(path.parent)
 
 
 def verify_checkpoint(checkpoint, incoming=None):
@@ -304,6 +407,10 @@ def released(runtime, journal):
     if "staging" in plan:
         check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     receipt, checksum = read_settings(runtime / "community-publish-receipt.json")
+    return confirm_release_readback(journal, plan, receipt, checksum)
+
+
+def confirm_release_readback(journal, plan, receipt, checksum):
     identity = release_identity(receipt, plan)
     if journal_identity(journal) != plan["journal"]:
         raise Blocked("community_postflight_journal_changed")
@@ -329,6 +436,8 @@ def main():
     after.add_argument("--journal", type=Path, required=True)
     retry = sub.add_parser("retry")
     retry.add_argument("checkpoint", type=Path)
+    retry_publication = sub.add_parser("retry-publication")
+    retry_publication.add_argument("intent", type=Path)
     args = parser.parse_args()
     try:
         if args.mode == "prepare":
@@ -338,6 +447,8 @@ def main():
                               args.cdn_proof, args.client_archive)
         elif args.mode == "released":
             result = released(private_path(args.runtime_dir, directory=True), args.journal)
+        elif args.mode == "retry-publication":
+            result = resume_publication_readback(args.intent)
         else:
             result = verify_checkpoint(args.checkpoint)
     except (Blocked, FallbackError) as exc:
