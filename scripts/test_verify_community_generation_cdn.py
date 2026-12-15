@@ -260,6 +260,79 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'translations do not match their index hash'):
             self.run_verify()
 
+    def test_locale_export_rebinds_all_verified_variants_from_the_active_commit(self) -> None:
+        import subprocess
+
+        from community_locale_cdn import LOCALES, bodies_path, build_documents, index_path, retained_locale_documents
+        from owned_publication import Blocked, canonical, digest
+
+        kept, changed, withdrawn, fresh = [f"b4000000-0000-0000-0000-{n:012d}" for n in range(1, 5)]
+        before_items = {uid: {"uuid": uid, "source": "rcommunity", "category_url": "rcommunity",
+                              "source_id": "community:test", "title": f"Original {uid}", "content": "Original body"}
+                        for uid in (kept, changed, withdrawn, fresh)}
+        variants = {code: {"title": f"Title {code}", "summary": f"Summary {code}", "body_markdown": "Body"}
+                    for code in LOCALES}
+        hashes = {code: digest(canonical(fields)) for code, fields in variants.items()}
+
+        def documents_for(manifest, ids):
+            articles = [{"uuid": uid, "source_id": "community:test", "base_sha256": digest(uid.encode()),
+                         "locales": {"variants": variants}} for uid in ids]
+            html = {uid: {code: f"<p>{uid} {code}</p>" for code in LOCALES} for uid in ids}
+            return build_documents(manifest, articles, html, {uid: hashes for uid in ids})
+
+        def manifest_for(generation, items):
+            return {"schema": GENERATION_MANIFEST_SCHEMA, "complete": True, "generation": generation,
+                    "item_count": len(items), "identity_hash": digest("\n".join(sorted(items)).encode()),
+                    "content_hash": digest(go_canonical_json_bytes(items)), "items": items,
+                    "withdrawal_revision": 1, "account_authority_revision": 2, "category_authority_revision": 3}
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", self.root, *args], stderr=subprocess.PIPE).decode().strip()
+
+        before = manifest_for("2026-12-15 00:00:00.123456", before_items)
+        indexes, locale_documents = documents_for(before, [kept, changed, withdrawn])
+        self.write_document("community/ko/index.json", {**before, "locale_indexes": indexes})
+        for path, (language, document) in locale_documents.items():
+            dest = self.root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(encrypt_document(document, self.key, path, language, "")))
+        git("init", "-q")
+        git("remote", "add", "origin", "https://github.com/statground/web-r_CDN2_community.git")
+        git("add", "community")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Known serving parent")
+        parent_commit = git("rev-parse", "HEAD")
+        parent = {"complete": True, "cdn_base_url": f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{parent_commit}",
+                  "cdn_content_hash": before["content_hash"], "cdn_identity_hash": before["identity_hash"],
+                  "cdn_item_count": before["item_count"], "generation": before["generation"],
+                  **{key: before[key] for key in ("withdrawal_revision", "account_authority_revision", "category_authority_revision")}}
+        # A staged or uncommitted file at the same checkout is not the serving parent.
+        (self.root / index_path("uk")).write_text("uncommitted replacement")
+        after_items = {kept: before_items[kept], changed: {**before_items[changed], "content": "Updated body"},
+                       fresh: before_items[fresh]}
+        after = manifest_for("2026-12-16 00:00:00.123456", after_items)
+        _, fresh_documents = documents_for(after, [fresh])
+        after_indexes, after_documents, counts = retained_locale_documents(self.root, self.key, parent, after, fresh_documents)
+        self.assertEqual(set(after_indexes), LOCALES)
+        self.assertEqual(counts, {"locale_retained_article_count": 1, "locale_changed_article_count": 1,
+                                  "locale_removed_article_count": 1})
+        for language in LOCALES:
+            index = after_documents[index_path(language)][1]
+            self.assertEqual(index["generation"], after["generation"])
+            self.assertEqual(index["base_content_hash"], after["content_hash"])
+            self.assertEqual(set(index["items"]), {kept, fresh})
+            self.assertEqual(index["items"][kept], locale_documents[index_path(language)][1]["items"][kept])
+            self.assertEqual(set(after_documents[bodies_path(language, kept[:2])][1]["items"]), {kept, fresh})
+        with self.assertRaisesRegex(Blocked, "parent_manifest"):
+            retained_locale_documents(self.root, self.key, {**parent, "cdn_content_hash": "0" * 64}, after, fresh_documents)
+        self.proof.write_text(json.dumps({**{field: after[field] for field in verifier.PROOF_KEYS},
+                                         "schema": GENERATION_PROOF_SCHEMA}))
+        self.write_document("community/ko/index.json", {**after, "locale_indexes": after_indexes})
+        for path, (language, document) in after_documents.items():
+            target = self.root / path
+            target.write_text(json.dumps(encrypt_document(document, self.key, path, language, "")))
+        self.refresh_remote()
+        self.assertEqual(self.run_verify()["locale_verified_objects"], 46)
+
     def test_index_success_cannot_hide_missing_unchanged_detail(self) -> None:
         import urllib.error
         missing = self.base + '/' + self.items['rconf-source-7']['path']

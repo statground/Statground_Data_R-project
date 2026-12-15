@@ -119,9 +119,21 @@ def locale_inventory(root: Path, key: bytes, proof: dict[str, Any], budget: Veri
         encrypted = f.read(MAX_WORKSHOP_BYTES + 1)
     data = decrypt_document(encrypted, key, path, "ko", MAX_WORKSHOP_BYTES)
     manifest = json.loads(data.decode(), object_pairs_hook=strict_object)
-    if "locale_indexes" not in manifest:
-        return []
+    inventory = []
 
+    def load(path, limit):
+        with (root / path).open("rb") as stream:
+            return stream.read(limit + 1)
+
+    for path, _language, _document, encrypted in verified_locale_assets(manifest, proof, key, load, budget):
+        inventory.append((path, encrypted))
+    return inventory
+
+
+def verified_locale_assets(manifest, proof, key, load, budget):
+    """Read the complete, generation-bound locale set from a committed tree."""
+    if "locale_indexes" not in manifest:
+        return
     from community_locale_cdn import (BODIES_SCHEMA, BUCKET, INDEX_SCHEMA, LOCALES, MAX_ASSET, UUID,
                                       active_article, bodies_path, context, index_path)
     from export_community_cdn import GENERATION_MANIFEST_SCHEMA
@@ -133,22 +145,19 @@ def locale_inventory(root: Path, key: bytes, proof: dict[str, Any], budget: Veri
             or manifest["content_hash"] != proof["content_hash"]):
         raise ValueError("Community translations do not identify the complete serving generation")
 
-    inventory = []
-
     def read(path, lang, sha):
         budget.remaining()
-        with (root / path).open("rb") as f:
-            encrypted = f.read(MAX_ASSET + 1)
+        encrypted = load(path, MAX_ASSET)
         plain = decrypt_document(encrypted, key, path, lang, MAX_ASSET)
         if not matches(HEX, sha) or digest(plain) != sha:
             raise ValueError("Community translations do not match their index hash")
-        inventory.append((path, encrypted))
-        return json.loads(plain.decode(), object_pairs_hook=strict_object)
+        return json.loads(plain.decode(), object_pairs_hook=strict_object), encrypted
 
     base_hashes = None
     for language, sha in sorted(indexes.items()):
         generation = context(manifest, language)
-        index = read(index_path(language), language, sha)
+        path = index_path(language)
+        index, encrypted = read(path, language, sha)
         if index.get("schema") != INDEX_SCHEMA or any(index.get(k) != v for k, v in generation.items()):
             raise ValueError("Community translation index does not identify its language and generation")
         items, shards = index["items"], index["body_shards"]
@@ -165,17 +174,19 @@ def locale_inventory(root: Path, key: bytes, proof: dict[str, Any], budget: Veri
             bucketed.setdefault(uid[:2], set()).add(uid)
         if set(shards) != set(bucketed):
             raise ValueError("Community translation index has incomplete body shards")
+        yield path, language, index, encrypted
         for bucket, sha in sorted(shards.items()):
             if not matches(BUCKET, bucket):
                 raise ValueError("Community translation index has an invalid shard identity")
-            body = read(bodies_path(language, bucket), language, sha)
+            path = bodies_path(language, bucket)
+            body, encrypted = read(path, language, sha)
             if (body.get("schema") != BODIES_SCHEMA or body.get("bucket") != bucket
                     or any(body.get(k) != v for k, v in generation.items()) or set(body["items"]) != bucketed[bucket]):
                 raise ValueError("Community translation body shard does not identify the indexed articles")
             for uid, html in body["items"].items():
                 if not isinstance(html, str) or not html.strip() or digest(html.encode()) != items[uid]["body_sha256"]:
                     raise ValueError("Community translated body differs from the indexed hash")
-    return inventory
+            yield path, language, body, encrypted
 
 
 def validate_typed_fields(value: Any, *, post: bool = False) -> None:

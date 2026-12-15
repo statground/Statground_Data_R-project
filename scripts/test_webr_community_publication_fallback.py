@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from contextlib import nullcontext
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -134,6 +135,29 @@ class DailySupplementTest(unittest.TestCase):
                     check = fallback.check_release_age(Path("/example/runtime"), Path("/example/sql"), tag)
                 self.assertEqual(check["status"], status)
                 self.assertEqual(check["publish"], status == "overdue")
+
+    def test_cdn_locale_parent_requires_both_steady_public_authorities(self):
+        token = "a" * 64
+        authority = {"generation": "2026-12-15 00:00:00.123456"}
+        native = SimpleNamespace(canonical_json_hash=lambda value: token)
+        publisher = SimpleNamespace(latest_state=lambda: SimpleNamespace(authority=lambda: authority))
+        public = ("https://www.web-r.org", "https://web-r.org")
+
+        def response_for(request, *, changed=False):
+            url = request.full_url
+            self.assertIn(url, {host + "/community/ajax_list/?page=1&lang=ko" for host in public})
+            headers = {"X-WebR-Publication-Phase-Community": "steady",
+                       "X-WebR-Publication-Authority-Community": "b" * 64 if changed else token}
+            return nullcontext(SimpleNamespace(status=200, geturl=lambda: url, headers=headers))
+
+        with patch.object(fallback, "native_publisher", return_value=(native, publisher)):
+            with patch.object(fallback.urllib.request, "urlopen", side_effect=lambda req, timeout: response_for(req)) as get:
+                self.assertEqual(fallback.capture_locale_parent(REPO, REPO), authority)
+                self.assertEqual(get.call_count, 2)
+            with patch.object(fallback.urllib.request, "urlopen", side_effect=lambda req, timeout: response_for(
+                    req, changed=req.full_url.startswith(public[1] + "/"))):
+                with self.assertRaisesRegex(fallback.FallbackError, "differs across public hosts"):
+                    fallback.capture_locale_parent(REPO, REPO)
 
 
 if __name__ == "__main__":

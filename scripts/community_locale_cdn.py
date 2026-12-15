@@ -7,7 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
-from owned_publication_workers import command, source_file
+from owned_publication_workers import command, exact_repo, source_file
 from qualify_webr_community_locales import LOCALES, MAX_CANDIDATE, qualify, receipt_artifact
 
 
@@ -17,6 +17,9 @@ UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 BUCKET = re.compile(r"[0-9a-f]{2}")
 MAX_PLAINTEXT = 6 * 1024 * 1024
 MAX_ASSET = 9 * 1024 * 1024
+PARENT_BASE = re.compile(r"https://cdn[.]jsdelivr[.]net/gh/statground/web-r_CDN2_community@([a-f0-9]{40})")
+ARTICLE_REVISION_FIELDS = ("uuid", "source", "category_url", "source_id", "source_type", "published_at", "updated_at",
+                           "title", "summary", "content", "source_items_json", "deduped_item_count")
 
 
 def index_path(language):
@@ -66,6 +69,18 @@ def document_hash(doc):
     return digest(body)
 
 
+def assemble_locale(manifest, language, items, bodies, documents):
+    generation = context(manifest, language)
+    shards = {}
+    for bucket, rows in sorted(bodies.items()):
+        doc = {"schema": BODIES_SCHEMA, **generation, "bucket": bucket, "items": dict(sorted(rows.items()))}
+        documents[bodies_path(language, bucket)] = (language, doc)
+        shards[bucket] = document_hash(doc)
+    index = {"schema": INDEX_SCHEMA, **generation, "body_shards": shards, "items": dict(sorted(items.items()))}
+    documents[index_path(language)] = (language, index)
+    return document_hash(index)
+
+
 def build_documents(manifest, articles, html, variant_hashes):
     ids = {row["uuid"] for row in articles}
     if len(ids) != len(articles) or set(html) != ids or set(variant_hashes) != ids or not ids:
@@ -81,7 +96,6 @@ def build_documents(manifest, articles, html, variant_hashes):
 
     documents, indexes = {}, {}
     for language in sorted(LOCALES):
-        generation = context(manifest, language)
         bodies, items = {}, {}
         for row in sorted(articles, key=lambda item: item["uuid"]):
             uid = row["uuid"]
@@ -93,15 +107,82 @@ def build_documents(manifest, articles, html, variant_hashes):
             bodies.setdefault(uid[:2], {})[uid] = body
             items[uid] = {"base_sha256": row["base_sha256"], "title": fields["title"], "summary": fields["summary"],
                           "body_sha256": digest(body.encode()), "variant_sha256": proof}
-        shards = {}
-        for bucket, rows in sorted(bodies.items()):
-            doc = {"schema": BODIES_SCHEMA, **generation, "bucket": bucket, "items": rows}
-            documents[bodies_path(language, bucket)] = (language, doc)
-            shards[bucket] = document_hash(doc)
-        index = {"schema": INDEX_SCHEMA, **generation, "body_shards": shards, "items": items}
-        documents[index_path(language)] = (language, index)
-        indexes[language] = document_hash(index)
+        indexes[language] = assemble_locale(manifest, language, items, bodies, documents)
     return indexes, documents
+
+
+def merge_retained_locales(previous, current, verified_assets, new_documents):
+    fresh_ids = set(new_documents.get(index_path("ko"), (None, {"items": {}}))[1]["items"])
+    retained_ids, changed_ids, removed_ids = set(), set(), set()
+    titles = {language: {} for language in LOCALES}
+    bodies = {language: {} for language in LOCALES}
+    for _path, language, doc, _raw in verified_assets:
+        if doc["schema"] == INDEX_SCHEMA:
+            for uid, row in doc["items"].items():
+                if uid in fresh_ids:
+                    continue
+                if not active_article(current, uid):
+                    removed_ids.add(uid)
+                    continue
+                before, after = previous["items"][uid], current["items"][uid]
+                if any(before.get(field) != after.get(field) for field in ARTICLE_REVISION_FIELDS):
+                    changed_ids.add(uid)
+                    continue
+                retained_ids.add(uid)
+                titles[language][uid] = row
+        else:
+            visible = {uid: body for uid, body in doc["items"].items() if uid in titles[language]}
+            if visible:
+                bodies[language][doc["bucket"]] = visible
+    for language, doc in new_documents.values():
+        if doc["schema"] == INDEX_SCHEMA:
+            titles[language].update(doc["items"])
+        else:
+            bodies[language].setdefault(doc["bucket"], {}).update(doc["items"])
+
+    indexes, documents = {}, {}
+    if fresh_ids or retained_ids:
+        for language in sorted(LOCALES):
+            if set(titles[language]) != fresh_ids | retained_ids:
+                raise Blocked("community_locale_republish_incomplete")
+            indexes[language] = assemble_locale(current, language, titles[language], bodies[language], documents)
+    return indexes, documents, {"locale_retained_article_count": len(retained_ids),
+                                "locale_changed_article_count": len(changed_ids),
+                                "locale_removed_article_count": len(removed_ids)}
+
+
+def retained_locale_documents(root, key, parent, current, new_documents):
+    from export_community_cdn import GENERATION_MANIFEST_SCHEMA, go_canonical_json_bytes
+    from verify_community_generation_cdn import MAX_WORKSHOP_BYTES, VerificationBudget, decrypt_document, verified_locale_assets
+
+    base = PARENT_BASE.fullmatch(parent.get("cdn_base_url", ""))
+    if base is None or parent.get("complete") is not True:
+        raise Blocked("community_locale_parent_authority")
+    revision = base[1]
+    exact_repo(root, "statground/web-r_CDN2_community", revision)
+    budget = VerificationBudget(3, 0)
+
+    def load(path, limit):
+        budget.remaining()
+        payload = source_file(root, revision, path)
+        budget.remaining()
+        if len(payload) > limit:
+            raise Blocked("community_locale_parent_file_size")
+        return payload
+
+    path = "community/ko/index.json"
+    previous = strict_json(decrypt_document(load(path, MAX_WORKSHOP_BYTES), key, path, "ko", MAX_WORKSHOP_BYTES))
+    items = previous["items"]
+    if (previous.get("schema") != GENERATION_MANIFEST_SCHEMA or previous.get("complete") is not True
+            or previous.get("item_count") != len(items) or previous["item_count"] != parent["cdn_item_count"]
+            or previous["identity_hash"] != parent["cdn_identity_hash"]
+            or digest("\n".join(sorted(items)).encode()) != parent["cdn_identity_hash"]
+            or digest(go_canonical_json_bytes(items)) != parent["cdn_content_hash"]
+            or any(previous[field] != parent[field] for field in ("generation", "withdrawal_revision",
+                                                                  "account_authority_revision", "category_authority_revision"))):
+        raise Blocked("community_locale_parent_manifest")
+    proof = {"generation": parent["generation"], "content_hash": parent["cdn_content_hash"]}
+    return merge_retained_locales(previous, current, verified_locale_assets(previous, proof, key, load, budget), new_documents)
 
 
 def qualified_documents(settings, manifest):

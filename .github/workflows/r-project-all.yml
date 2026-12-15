@@ -1546,6 +1546,30 @@ jobs:
               --verify-candidate "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl"
             editorial_gate+=(--require-editorial-workshop)
           fi
+          locale_parent=()
+          if [[ -d web-r_CDN2_community/community/locales ]]; then
+            parent="$COMMUNITY_RUNTIME_DIR/locale-parent.json"
+            (umask 077; python scripts/webr_community_publication_fallback.py locale-parent \
+              --runtime-dir "$COMMUNITY_RUNTIME_DIR" --sql-source statground-sql > "$parent")
+            parent_commit="$(python - "$parent" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          authority = json.loads(Path(sys.argv[1]).read_bytes())
+          base = re.fullmatch(r"https://cdn[.]jsdelivr[.]net/gh/statground/web-r_CDN2_community@([a-f0-9]{40})",
+                              authority["cdn_base_url"])
+          if not base:
+              raise SystemExit("invalid active Community CDN commit")
+          print(base[1])
+          PY
+            )"
+            if ! git -C web-r_CDN2_community cat-file -e "$parent_commit^{commit}"; then
+              GIT_TERMINAL_PROMPT=0 git -C web-r_CDN2_community fetch --depth=1 --no-tags origin "$parent_commit"
+            fi
+            locale_parent+=(--locale-parent "$parent")
+          fi
           python scripts/export_community_cdn.py \
             --cdn-root web-r_CDN2_community \
             --language ko \
@@ -1553,7 +1577,7 @@ jobs:
             --candidate-receipt "$COMMUNITY_RUNTIME_DIR/loader-receipt.json" \
             --candidate-projection "$COMMUNITY_RUNTIME_DIR/candidate-cdn-projection.json" \
             --generation-rows-file "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl" \
-            "${editorial_gate[@]}" \
+            "${editorial_gate[@]}" "${locale_parent[@]}" \
             > "$COMMUNITY_RUNTIME_DIR/community-export.json"
           python - <<'PY'
           import json
@@ -1664,6 +1688,9 @@ jobs:
               raise SystemExit("community publisher preflight receipt is incomplete")
           if receipt.get("current_generation") is None:
               raise SystemExit("bootstrap_required: dispatch R Project Community Bootstrap")
+          parent = Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "locale-parent.json"
+          if parent.exists() and receipt["current_generation"] != json.loads(parent.read_bytes())["generation"]:
+              raise SystemExit("the active Community locale parent changed during staging")
           PY
 
       - name: Publish and reopen exact application readers
@@ -1671,6 +1698,14 @@ jobs:
         run: |
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
           publisher="statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py"
+          if [[ -f "$COMMUNITY_RUNTIME_DIR/locale-parent.json" ]]; then
+            (umask 077; python scripts/webr_community_publication_fallback.py locale-parent \
+              --runtime-dir "$COMMUNITY_RUNTIME_DIR" --sql-source statground-sql > "$COMMUNITY_RUNTIME_DIR/locale-parent-prelease.json")
+            cmp -s "$COMMUNITY_RUNTIME_DIR/locale-parent.json" "$COMMUNITY_RUNTIME_DIR/locale-parent-prelease.json" || {
+              echo "the active Community locale parent changed before publication" >&2
+              exit 1
+            }
+          fi
           endpoints=(
             --endpoint "s1r1=$COMMUNITY_RUNTIME_DIR/endpoints/s1r1.xml"
             --endpoint "s1r2=$COMMUNITY_RUNTIME_DIR/endpoints/s1r2.xml"

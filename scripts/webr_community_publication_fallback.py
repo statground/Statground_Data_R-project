@@ -198,7 +198,7 @@ def qualify_notebook_recovery(publisher, native, current, now: dt.datetime) -> d
     return {"status": "approved_notebook_recovery", "publish": True}
 
 
-def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
+def native_publisher(runtime: Path, sql: Path):
     # The workflow has already verified the immutable Statground SQL checkout and
     # materialized the existing owner-only credentials for these four endpoints.
     sys.path.insert(0, str(sql / "docker-compose" / "50005_Clickhouse_Statground"))
@@ -206,7 +206,31 @@ def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
 
     endpoints = [native.Endpoint(name, runtime / "endpoints" / f"{name}.xml") for name in native.ENDPOINT_NAMES]
     client = native.Client(runtime / "clickhouse-client" / "bin" / "clickhouse-client", endpoints)
-    publisher = native.Publisher(client, endpoints)
+    return native, native.Publisher(client, endpoints)
+
+
+def capture_locale_parent(runtime: Path, sql: Path) -> dict:
+    from qualify_webr_community_locales import PUBLIC_ORIGINS
+
+    native, publisher = native_publisher(runtime, sql)
+    try:
+        authority = publisher.latest_state().authority()
+    except native.PublishError:
+        raise FallbackError("the publisher could not verify the active Community locale parent") from None
+    token = native.canonical_json_hash(authority)
+    for origin in PUBLIC_ORIGINS:
+        url = origin + "/community/ajax_list/?page=1&lang=ko"
+        request = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=8) as response:
+            if (response.status != 200 or response.geturl() != url
+                    or response.headers.get("X-WebR-Publication-Phase-Community") != "steady"
+                    or response.headers.get("X-WebR-Publication-Authority-Community") != token):
+                raise FallbackError("the active Community locale parent differs across public hosts")
+    return authority
+
+
+def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
+    native, publisher = native_publisher(runtime, sql)
     try:
         current = publisher.latest_state()
         now = publisher.database_now()
@@ -238,10 +262,15 @@ def main() -> int:
     qualify = modes.add_parser("qualify")
     qualify.add_argument("--runtime-dir", type=Path, required=True)
     qualify.add_argument("--sql-source", type=Path, required=True)
+    parent = modes.add_parser("locale-parent")
+    parent.add_argument("--runtime-dir", type=Path, required=True)
+    parent.add_argument("--sql-source", type=Path, required=True)
     args = cli.parse_args()
     try:
         if args.mode == "request":
             result = request_fallback(args.repo, dt.datetime.now(tz=dt.timezone.utc), apply=args.apply)
+        elif args.mode == "locale-parent":
+            result = capture_locale_parent(args.runtime_dir, args.sql_source)
         else:
             source = verify_workflow_identity(Path.cwd(), dict(os.environ))
             result = {"status": source}
