@@ -98,6 +98,7 @@ concurrency:
 
 jobs:
   collect:
+    if: inputs.scope != 'publication'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     # All entrypoints that can update YouTube share one write owner, even
@@ -1287,8 +1288,8 @@ jobs:
       (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') ||
       github.ref == 'refs/tags/webr-community-publish-bnlearn-user2027-20261213-once' ||
       github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) &&
-      needs.collect.result == 'success' &&
-      (inputs.scope == 'publication' || ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))
+      ((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') ||
+      ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))
     concurrency:
       group: r-project-publication
       cancel-in-progress: false

@@ -18,9 +18,8 @@ PUBLICATION_ADMISSION_CONDITION = (
     " (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') || "
     f"github.ref == '{EDITORIAL_PUBLICATION_TAG}' || "
     "github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) && "
-    "needs.collect.result == 'success' && "
-    "(inputs.scope == 'publication' || ((inputs.scope == 'all' || "
-    "inputs.scope == 'cdn') && needs.cdn-export.result == 'success'))"
+    "((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') || "
+    "((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))"
 )
 def evaluate(expression: str, scope: str, run_id: int, **values):
     """Evaluate the small expression subset used by actual queue/needs rules."""
@@ -167,8 +166,10 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         admission = publisher["if"]
         self.assertEqual(admission, PUBLICATION_ADMISSION_CONDITION)
         cases = (
-            ("publication", "success", "skipped", True),
+            ("publication", "skipped", "skipped", True),
+            ("publication", "success", "skipped", False),
             ("publication", "failure", "skipped", False),
+            ("publication", "skipped", "success", False),
             ("cdn", "success", "success", True),
             ("all", "success", "success", True),
             ("cdn", "success", "failure", False),
@@ -186,7 +187,8 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         for scope, export in (("publication", "skipped"), ("all", "success"), ("cdn", "success")):
             with self.subTest(scope=scope, cancelled=True):
                 self.assertFalse(evaluate(admission, scope, 100, **{
-                    "needs.collect.result": "success", "needs.cdn-export.result": export,
+                    "needs.collect.result": "skipped" if scope == "publication" else "success",
+                    "needs.cdn-export.result": export,
                     "cancelled": True,
                 }))
 
@@ -202,7 +204,8 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
             for overrides in contexts:
                 with self.subTest(scope=scope, overrides=overrides):
                     self.assertFalse(evaluate(condition, scope, 100, **{
-                        "needs.collect.result": "success", "needs.cdn-export.result": "success", **overrides,
+                        "needs.collect.result": "skipped" if scope == "publication" else "success",
+                        "needs.cdn-export.result": "skipped" if scope == "publication" else "success", **overrides,
                     }))
 
     def test_supplemental_publication_admission_and_write_guards(self):
@@ -211,7 +214,7 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         context = {
             "github.event_name": "push", "github.actor": "statground",
             "github.ref": "refs/tags/webr-community-publish-fallback-2026-12-13",
-            "needs.collect.result": "success", "needs.cdn-export.result": "skipped",
+            "needs.collect.result": "skipped", "needs.cdn-export.result": "skipped",
         }
         self.assertTrue(evaluate(admission, "publication", 100, **context))
         self.assertFalse(evaluate(admission, "cdn", 100, **context))

@@ -64,10 +64,11 @@ class PublicationFailClosedContractTest(unittest.TestCase):
         wrapper = yaml.load(RECONCILE_WORKFLOW, Loader=yaml.BaseLoader)
         scope = wrapper["jobs"]["publication"]["with"]["scope"]
         worker = yaml.safe_load(MAIN_WORKFLOW)
+        self.assertFalse(evaluate(worker["jobs"]["collect"]["if"], scope, 1))
         self.assertFalse(evaluate(worker["jobs"]["cdn-export"]["if"], scope, 1))
         condition = worker["jobs"]["community-publication"]["if"]
         self.assertEqual(condition, PUBLICATION_ADMISSION_CONDITION)
-        for intake, cancelled, allowed in (("success", False, True), ("failure", False, False), ("success", True, False)):
+        for intake, cancelled, allowed in (("skipped", False, True), ("failure", False, False), ("skipped", True, False)):
             with self.subTest(intake=intake, cancelled=cancelled):
                 context = {
                     "needs.collect.result": intake,
@@ -151,7 +152,7 @@ class PublicationFailClosedContractTest(unittest.TestCase):
         self.assertIn("if: steps.opts.outputs.scope != 'publication'", collect)
         self.assertIn("if: steps.opts.outputs.scope != 'publication' && steps.opts.outputs.scope != 'cdn'", collect)
         job = MAIN_WORKFLOW.split("  community-publication:", 1)[1]
-        self.assertIn("inputs.scope == 'publication' || ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.cdn-export.result == 'success')", job)
+        self.assertIn("inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped'", job)
         self.assertIn("Gate exact community publication write targets", job)
         for workflow in (MAIN_WORKFLOW, BOOTSTRAP_WORKFLOW):
             self.assertNotIn("group: statground-internal", workflow)
