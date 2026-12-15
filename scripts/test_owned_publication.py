@@ -21,6 +21,7 @@ from owned_publication_workers import (Worker, build_community_digest, discover_
                                        discover_notebook, scheduled_requests, stage_mirtype_test, verify_community, verify_community_digest,
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
+import qualify_webr_community_locales as locale_preflight
 
 
 SLUG = "2026-12-14-us-cpi-grocery-gap"
@@ -83,6 +84,107 @@ class OwnedPublicationTests(unittest.TestCase):
     def effect_count(self):
         with closing(self.jobs.connect()) as db:
             return db.execute("SELECT count(*) FROM shadow_handoffs").fetchone()[0]
+
+    def test_locale_production_input_reuses_exact_owner_jobs_without_effects(self):
+        uid = "b494a6e0-2428-241f-060a-d1bb814646d3"
+        repository = self.root / "git"
+        repository.mkdir(mode=0o700)
+        key = bytes.fromhex(self.tokens["webr"]["receipt_key"])
+        key_path = self.root / "receipt.key"
+        key_path.write_bytes(key)
+        key_path.chmod(0o600)
+        variants = {lang: {"title": f"Title {lang}", "summary": "Metadata", "body_markdown": "Article"}
+                    for lang in locale_preflight.LOCALES}
+        original = b"<p>Original evidence</p>"
+        capture = "581832a0-5bc7-475d-8ad3-b65e59803cab"
+        url = "https://example.org/article"
+        l0 = {"payload_sha256": digest(original), "capture_id": capture, "source_item_id": url,
+              "observed_at": "2026-12-14T00:00:00+00:00", "capture_class": "official-html", "coverage": "full_original"}
+        object_path = f"l0/{l0['payload_sha256']}.html"
+        for path, body in ((object_path, original), (f"inbound/{capture}.json", canonical({
+                **l0, "object_path": object_path, "status": 200, "url": url, "payload_bytes": len(original)}))):
+            target = self.root / path
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            target.write_bytes(body)
+            target.chmod(0o600)
+        draft = {"uuid": uid, "locales": {"variants": variants}, "publication_gate": "owner_readback_required",
+                 "sources": [{"url": url, "l0": l0}]}
+        hashes = {uid: {lang: digest(canonical(text)) for lang, text in variants.items()}}
+        live = {"origin": "https://testgo.web-r.org", "checks": sorted(locale_preflight.CHECKS),
+                "ids": [uid], "generation": PARENT, "article_locale_sha256": hashes}
+        run_key = "2026-12-14T18:30:00+09:00"
+        older = request(job_type="community.review", content_ids=[uid], run_key=run_key)
+        newer = {**older, "commit_sha": "c" * 40, "idempotency_key": "community-test-selection"}
+        review_file = canonical({"drafts": [draft]})
+        selection = {"community_uuids": [uid], "existing_workshop_cover_ids": [],
+                     "excluded_unverified_community_uuids": [], "review_commit": older["commit_sha"],
+                     "scope": "TEST only; validated content selection for the owner publisher, not a native deployment trigger or acknowledgment"}
+
+        def build(body, _approval, _output):
+            files = {"r-community-review.json": review_file}
+            if body["commit_sha"] == newer["commit_sha"]:
+                files.update({"community-test-selection.json": canonical(selection), "community-cover-digests.json": b"{}"})
+            return files, {"controller_commit": "d" * 40}
+
+        approvals = [{**older, "repository_path": str(repository)},
+                     {**newer, "repository_path": str(repository), "selection_path": "selected.json"}]
+        with (patch.dict("owned_publication_workers.BUILD", {"community.review": build}),
+              patch("owned_publication_workers.exact_repo")):
+            worker = Worker(self.jobs, {"webr": key}, approvals, {"community.review": lambda *_: live})
+            worker.proof_scope = "live-test"
+            old_job, _ = self.jobs.submit(older)
+            review = worker.run(old_job["job_id"])
+            selection["review_artifact_id"] = "owner:" + old_job["job_id"]
+            proof = {"job_id": old_job["job_id"], "commit_sha": older["commit_sha"],
+                     "artifact_sha256": review["receipt"]["evidence"]["artifact_sha256"]}
+            selection["owner_review"] = proof
+            new_job, _ = self.jobs.submit(newer)
+            tested = worker.run(new_job["job_id"])
+
+        candidate = {"schema": locale_preflight.CANDIDATE_SCHEMA, "articles": [{**draft, "events": []}], "covers": [],
+                     "editorial_source_revision": newer["commit_sha"], "selection_sha256": digest(canonical(selection)),
+                     "owner_review": proof, "review_commit": older["commit_sha"],
+                     "review_artifact_id": selection["review_artifact_id"], "test_community_authority": PARENT,
+                     "expected_community_authority": PARENT, "test_article_locale_sha256": hashes}
+        selection_path = "r-community/queue/selection.json"
+
+        def qualify(data):
+            return locale_preflight.qualify(self.root, canonical(data), new_job["job_id"], selection_path, self.root)
+
+        with (patch.object(locale_preflight, "exact_repo"), patch.object(locale_preflight, "git"),
+              patch.object(locale_preflight, "source_file", side_effect=lambda _repo, _ref, path:
+                           canonical(selection) if path == selection_path else b'{"events":[]}'),
+              patch.object(locale_preflight, "verify_community", return_value=live) as fresh,
+              patch.object(locale_preflight, "verify_public_parents") as parents):
+            verified = qualify(candidate)
+            self.assertEqual(verified, qualify(candidate))
+            self.assertEqual(verified["article_locale_sha256"], hashes)
+            self.assertEqual(self.jobs.get(new_job["job_id"]), tested)
+            self.assertEqual(self.effect_count(), 0)
+            self.assertEqual(parents.call_count, 2)
+            modified = json.loads(canonical(candidate))
+            modified["articles"][0]["locales"]["variants"].pop("uk")
+            with self.assertRaisesRegex(Blocked, "community_locale_candidate_content"):
+                qualify(modified)
+            with self.assertRaisesRegex(Blocked, "community_locale_test_readback"):
+                qualify({**candidate, "test_article_locale_sha256": {}})
+            fresh.return_value = {**live, "generation": "e" * 64}
+            with self.assertRaisesRegex(Blocked, "community_locale_test_changed"):
+                qualify(candidate)
+            self.assertEqual(parents.call_count, 2)
+            (self.root / object_path).write_bytes(b"changed")
+            with self.assertRaisesRegex(Blocked, "community_l0_bytes"):
+                qualify(candidate)
+
+    def test_locale_production_parent_must_match_both_public_hosts(self):
+        row = {"uuid": "b494a6e0-2428-241f-060a-d1bb814646d3", "base_sha256": "a" * 64,
+               "source_id": "source:example", "original_created_at": "2026-12-14T00:00:00+09:00"}
+        expected = [PARENT, row["base_sha256"], row["source_id"], row["original_created_at"]]
+        with (patch.object(locale_preflight, "source_file", return_value=b""),
+              patch.object(locale_preflight, "command", side_effect=[canonical(expected), canonical(["c" * 64, *expected[1:]])]) as read):
+            with self.assertRaisesRegex(Blocked, "community_locale_public_parent_changed"):
+                locale_preflight.verify_public_parents(self.root, "c" * 40, [row], PARENT)
+            self.assertEqual([args.args[0][-2] for args in read.call_args_list], list(locale_preflight.PUBLIC_ORIGINS))
 
     def test_community_handoff_requires_source_bound_locale_proof(self):
         uid = "b494a6e0-2428-241f-060a-d1bb814646d3"
