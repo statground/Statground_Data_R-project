@@ -17,6 +17,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from community_workshop_cover_assets import WORKSHOP_COVER_PATH, read_cover
+
 
 BASE_RE = re.compile(
     r"^https://cdn[.]jsdelivr[.]net/gh/statground/web-r_CDN2_community@([0-9a-f]{40})$"
@@ -210,6 +212,7 @@ def workshop_inventory(root: Path, key: bytes, base_url: str, budget: Verificati
         raise ValueError("Workshop manifest is incomplete")
     inventory = [(index_path, index)]
     seen = set()
+    seen_covers = set()
     posts_by_board: dict[str, list[dict[str, Any]]] = {}
     for identity in sorted(items):
         if budget is not None:
@@ -245,6 +248,13 @@ def workshop_inventory(root: Path, key: bytes, base_url: str, budget: Verificati
             raise ValueError("Workshop repeated board contents differ")
         posts_by_board[board] = posts
         inventory.append((path, body))
+        cover = item.get("cover_image_path", "")
+        if cover:
+            if not item.get("cover_image_alt", "").strip():
+                raise ValueError("Workshop cover is missing its reviewed alternative text")
+            if cover not in seen_covers:
+                inventory.append((cover, read_cover(root, cover)))
+                seen_covers.add(cover)
     proof = workshop_export_proof(items, posts_by_board)
     if proof["catalog_token"] != manifest["catalog_token"] or proof["item_count"] != len(items):
         raise ValueError("Workshop full catalog content/count proof differs")
@@ -258,15 +268,17 @@ def verify_workshop_inventory(
 ) -> None:
     def one(asset: tuple[str, bytes]) -> None:
         path, expected = asset
+        image = WORKSHOP_COVER_PATH.fullmatch(path) is not None
         for attempt in range(1, attempts + 1):
             budget.remaining()
             url = base_url + "/" + path
-            request = urllib.request.Request(url, method="GET", headers={"Accept": "application/json"})
+            request = urllib.request.Request(url, method="GET", headers={"Accept": "image/webp" if image else "application/json"})
             try:
                 with opener.open(request, timeout=budget.timeout()) as response:
                     actual = read_bounded(response, len(expected) + 1, budget)
                     if (
                         response.status != 200 or response.geturl() != url or actual != expected
+                        or image and response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "image/webp"
                         or response.headers.get("x-jsd-version", "").strip().lower() != commit
                         or response.headers.get("x-jsd-version-type", "").strip().lower() != "commit"
                     ):

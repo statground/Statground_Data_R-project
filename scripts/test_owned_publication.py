@@ -22,6 +22,7 @@ from owned_publication_workers import (Worker, build_community_digest, discover_
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
 import qualify_webr_community_locales as locale_preflight
+import qualify_webr_workshop_covers as cover_preflight
 
 
 SLUG = "2026-12-14-us-cpi-grocery-gap"
@@ -84,6 +85,85 @@ class OwnedPublicationTests(unittest.TestCase):
     def effect_count(self):
         with closing(self.jobs.connect()) as db:
             return db.execute("SELECT count(*) FROM shadow_handoffs").fetchone()[0]
+
+    def test_workshop_cover_preflight_requires_signed_test_and_review_evidence(self):
+        slug = "rconf-user-2004"
+        image = b"RIFF0000WEBPreviewed image"
+        checksum = digest(image)
+        descriptor = {"workshop_uuid": slug, "sha256": checksum}
+        metadata = {**descriptor, "workshop_slug": slug, "mime_type": "image/webp", "alt_ko": "행사 발표자"}
+        cover = {"slug": slug, "uuid": slug, "sha256": checksum, "mime_type": "image/webp", "alt_ko": metadata["alt_ko"],
+                 "source_path": f"r-community/workshop-artwork/{slug}/cover.webp", "base_cover": "/old.webp"}
+        repository = self.root / "git"
+        repository.mkdir(mode=0o700)
+        key = bytes.fromhex(self.tokens["webr"]["receipt_key"])
+        key_path = self.root / "receipt.key"
+        key_path.write_bytes(key)
+        key_path.chmod(0o600)
+        live = {"origin": "https://testgo.web-r.org", "checks": ["covers", "sitemap"], "ids": [slug],
+                "generation": PARENT, "article_locale_sha256": {}}
+        older = request(job_type="community.review", content_ids=[slug], run_key="2026-12-14T18:30:00+09:00")
+        newer = {**older, "commit_sha": "c" * 40, "idempotency_key": "workshop-cover-test-selection"}
+        selection_path = "r-community/queue/cover-only.json"
+        selection = {"community_uuids": [], "existing_workshop_cover_ids": [slug],
+                     "excluded_unverified_community_uuids": [], "review_commit": older["commit_sha"],
+                     "scope": "TEST only; validated content selection for the owner publisher, not a native deployment trigger or acknowledgment"}
+
+        def build(body, _approval, _output):
+            files = {"r-community-review.json": canonical({"drafts": []}),
+                     "community-cover-digests.json": canonical({slug: descriptor})}
+            if body["commit_sha"] == newer["commit_sha"]:
+                files["community-test-selection.json"] = canonical(selection)
+            return files, {"controller_commit": "d" * 40}
+
+        approvals = [{**older, "repository_path": str(repository)},
+                     {**newer, "repository_path": str(repository), "selection_path": selection_path}]
+        with (patch.dict("owned_publication_workers.BUILD", {"community.review": build}),
+              patch("owned_publication_workers.exact_repo")):
+            worker = Worker(self.jobs, {"webr": key}, approvals, {"community.review": lambda *_: live})
+            worker.proof_scope = "live-test"
+            review_job, _ = self.jobs.submit(older)
+            review = worker.run(review_job["job_id"])
+            proof = {"job_id": review_job["job_id"], "commit_sha": older["commit_sha"],
+                     "artifact_sha256": review["receipt"]["evidence"]["artifact_sha256"]}
+            selection.update(owner_review=proof, review_artifact_id="owner:" + review_job["job_id"])
+            test_job, _ = self.jobs.submit(newer)
+            tested = worker.run(test_job["job_id"])
+
+        candidate = {"schema": cover_preflight.CANDIDATE_SCHEMA, "articles": [], "covers": [cover],
+                     "editorial_source_revision": newer["commit_sha"], "selection_sha256": digest(canonical(selection)),
+                     "owner_review": proof, "review_commit": proof["commit_sha"],
+                     "review_artifact_id": selection["review_artifact_id"], "test_community_authority": PARENT,
+                     "expected_community_authority": PARENT, "test_article_locale_sha256": {}}
+        candidate_file = self.root / "cover-candidate.json"
+        candidate_file.write_bytes(canonical(candidate))
+        candidate_file.chmod(0o600)
+        settings = {"state": str(self.root), "candidate": str(candidate_file), "selection": selection_path,
+                    "test_job_id": test_job["job_id"]}
+
+        def source(_repo, _revision, path):
+            if path == selection_path:
+                return canonical(selection)
+            return canonical(metadata) if path.endswith("cover.json") else image
+
+        with (patch.object(cover_preflight, "exact_repo"), patch.object(cover_preflight, "git"),
+              patch.object(cover_preflight, "source_file", side_effect=source),
+              patch.object(cover_preflight, "verify_community", return_value=live) as fresh,
+              patch.object(cover_preflight, "public_cover_parents") as parents):
+            images, report = cover_preflight.qualify(settings)
+            self.assertEqual(images[slug]["bytes"], image)
+            self.assertTrue(images[slug]["path"].endswith(checksum + ".webp"))
+            self.assertEqual(report["workshop_cover_test_job_id"], test_job["job_id"])
+            candidate_file.write_bytes(canonical({**candidate, "covers": [{**cover, "alt_ko": "변경된 설명"}]}))
+            with self.assertRaisesRegex(Blocked, "workshop_cover_review_metadata"):
+                cover_preflight.qualify(settings)
+            candidate_file.write_bytes(canonical(candidate))
+            fresh.return_value = {**live, "generation": "e" * 64}
+            with self.assertRaisesRegex(Blocked, "workshop_cover_test_parent_changed"):
+                cover_preflight.qualify(settings)
+            self.assertEqual(parents.call_count, 1)
+            self.assertEqual(self.jobs.get(test_job["job_id"]), tested)
+            self.assertEqual(self.effect_count(), 0)
 
     def test_locale_production_input_reuses_exact_owner_jobs_without_effects(self):
         uid = "b494a6e0-2428-241f-060a-d1bb814646d3"

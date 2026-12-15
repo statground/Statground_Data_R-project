@@ -184,6 +184,43 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
         with mock.patch.object(verifier.urllib.request, 'build_opener', return_value=opener or FakeOpener(self.remote, self.commit)):
             return verifier.verify(self.base, self.proof, self.assets, 1, 0, **kwargs)
 
+    def test_covers_require_exact_webp_bytes_mime_and_commit(self) -> None:
+        cover = b'RIFF0000WEBPworkshop-cover'
+        path = f'community/ko/workshop/covers/{hashlib.sha256(cover).hexdigest()}.webp'
+        target = self.root / path
+        target.parent.mkdir()
+        target.write_bytes(cover)
+        item = self.items['rconf-source-0']
+        item.update(cover_image_path=path, cover_image_alt='A speaker at the Workshop')
+        self.write_catalog()
+        self.refresh_remote()
+        image_url = self.base + '/' + path
+        self.remote[image_url] = cover
+        class ImageOpener(FakeOpener):
+            mode = ''
+
+            def open(self, request, timeout):
+                response = super().open(request, timeout)
+                if request.full_url == image_url:
+                    response.headers['Content-Type'] = 'image/webp'
+                    if self.mode == 'mime':
+                        response.headers['Content-Type'] = 'application/octet-stream'
+                    elif self.mode == 'version':
+                        response.headers['x-jsd-version'] = 'f' * 40
+                    elif self.mode == 'bytes':
+                        response.body += b'changed'
+                return response
+
+        opener = ImageOpener(self.remote, self.commit)
+        self.run_verify(opener)
+        for mode in ('mime', 'version', 'bytes'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'Workshop complete immutable inventory'):
+                opener.mode = mode
+                self.run_verify(opener)
+        target.write_bytes(cover + b'changed')
+        with self.assertRaisesRegex(ValueError, 'WebP content address'):
+            self.run_verify(opener)
+
     def test_locale_generation_requires_each_exact_index_and_body_shard(self) -> None:
         from community_locale_cdn import LOCALES, bodies_path, build_documents
         from owned_publication import Blocked, canonical, digest

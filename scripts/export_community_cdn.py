@@ -24,6 +24,7 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from clickhouse_http import build_clickhouse_url
+from community_workshop_cover_assets import WORKSHOP_COVER_DIR
 from workspace_paths import workspace_repo
 from export_r_ecosystem_cdn import (
     ClickHouseExportError,
@@ -124,6 +125,7 @@ def main() -> int:
         help="owner-only exact public-serving JSONEachRow output from the SQL publisher principal",
     )
     parser.add_argument("--locale-input", type=Path, help="owner-only input for signed and verified Community translations")
+    parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -145,7 +147,7 @@ def main() -> int:
         candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
     else:
         if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
-                or args.require_editorial_workshop or args.locale_input):
+                or args.require_editorial_workshop or args.locale_input or args.workshop_cover_input):
             raise SystemExit("candidate evidence requires --generation")
         candidate_receipt = None
         candidate_projection = None
@@ -319,6 +321,28 @@ def main() -> int:
 
     add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
 
+    cover_documents, cover_result = {}, {}
+    if args.workshop_cover_input or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
+        from community_workshop_cdn import workshop_cover_documents
+        from owned_publication import Blocked
+        from qualify_webr_workshop_covers import qualify as qualify_workshop_covers
+
+        try:
+            approved_covers = {}
+            if args.workshop_cover_input:
+                settings = load_candidate_json(args.workshop_cover_input, 64 * 1024, owner_only=True)
+                approved_covers, cover_result = qualify_workshop_covers(settings)
+            cover_documents = workshop_cover_documents(cdn_root, workshop_manifest_items, approved_covers,
+                                                       cover_result.get("workshop_cover_public_parent"))
+            if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
+                raise Blocked("workshop_cover_output_path")
+        except Blocked as exc:
+            raise SystemExit(f"Workshop cover export blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Workshop cover source, parent or publication evidence is invalid") from None
+    if cover_documents:
+        cover_result["workshop_cover_asset_count"] = len(cover_documents)
+
     generation_proof: dict[str, Any] | None = None
     if generation:
         if args.require_editorial_workshop:
@@ -400,6 +424,7 @@ def main() -> int:
             dry_result.update(generation_export_result(generation_proof))
         dry_result.update(workshop_export_result(workshop_proof))
         dry_result.update(locale_result)
+        dry_result.update(cover_result)
         print(json.dumps(dry_result, ensure_ascii=False))
         return 0
 
@@ -409,6 +434,11 @@ def main() -> int:
 
     for path, (locale, document) in locale_documents.items():
         write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
+
+    for path, body in cover_documents.items():
+        target = cdn_root / path
+        if not target.is_file() or target.stat().st_size != len(body) or target.read_bytes() != body:
+            write_bytes_atomic(target, body)
 
     manifest_path = f"community/{language}/index.json"
     encrypted_manifest = encrypt_document(manifest, key, manifest_path, language, "")
@@ -434,6 +464,7 @@ def main() -> int:
     )
     result["pruned_payloads"] = pruned_payloads
     result.update(locale_result)
+    result.update(cover_result)
     if generation_proof is not None:
         result.update(generation_export_result(generation_proof))
     result.update(workshop_export_result(workshop_proof))
@@ -1497,8 +1528,12 @@ def fetch_json_rows(env: dict[str, str], sql: str, query_name: str = "community"
 
 
 def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    write_bytes_atomic(path, body)
+
+
+def write_bytes_atomic(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as tmp:
         tmp.write(body)
         tmp_path = Path(tmp.name)

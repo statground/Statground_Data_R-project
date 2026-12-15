@@ -32,6 +32,35 @@ from export_community_cdn import (
 
 
 class CommunityCDNExportTest(unittest.TestCase):
+    def test_workshop_covers_stage_and_survive_subsequent_exports(self) -> None:
+        from community_workshop_cdn import workshop_cover_documents
+        from owned_publication import Blocked
+
+        uid = "rconf-user-2004"
+        cover = b"RIFF0000WEBPknown-cover"
+        path = f"community/ko/workshop/covers/{hashlib.sha256(cover).hexdigest()}.webp"
+        descriptor = {"uuid": uid, "path": path, "alt": "강연장 그림"}
+        original = {"uuid": uid, "slug": uid, "active": True, "title": "useR! 2004"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            items = {uid: dict(original)}
+            approved = {uid: {**descriptor, "bytes": cover}}
+            self.assertEqual(workshop_cover_documents(root, items, approved), {path: cover})
+            self.assertEqual(items[uid], {**original, "cover_image_path": path, "cover_image_alt": descriptor["alt"]})
+            with self.assertRaisesRegex(Blocked, "existing_identity"):
+                workshop_cover_documents(root, {}, approved)
+            target = root / path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(cover)
+            items = {uid: dict(original)}
+            with patch("community_workshop_cdn.live_covers", return_value=("a" * 64, {uid: descriptor})) as parents:
+                self.assertEqual(workshop_cover_documents(root, items, {}), {path: cover})
+                self.assertEqual(items[uid]["cover_image_path"], path)
+                self.assertEqual(parents.call_count, 2)
+                parents.side_effect = [("a" * 64, {uid: descriptor}), ("b" * 64, {})]
+                with self.assertRaisesRegex(Blocked, "inheritance_parent_changed"):
+                    workshop_cover_documents(root, {uid: dict(original)}, {})
+
     def test_workshop_source_query_includes_exact_posit_event_tag(self) -> None:
         query = workshop_event_sql(0)
         self.assertIn("tags_json,", query)
