@@ -185,7 +185,7 @@ def retained_locale_documents(root, key, parent, current, new_documents):
     return merge_retained_locales(previous, current, verified_locale_assets(previous, proof, key, load, budget), new_documents)
 
 
-def qualified_documents(settings, manifest):
+def qualified_documents(settings, manifest, *, expected_candidate_sha256=None):
     if set(settings) != {"state", "candidate", "archive_root", "selection", "test_job_id"}:
         raise Blocked("community_locale_export_config")
     state = private_path(Path(settings["state"]).absolute(), directory=True)
@@ -193,6 +193,8 @@ def qualified_documents(settings, manifest):
         candidate_bytes = f.read(MAX_CANDIDATE + 1)
     if len(candidate_bytes) > MAX_CANDIDATE:
         raise Blocked("community_locale_candidate_size")
+    if expected_candidate_sha256 is not None and digest(candidate_bytes) != expected_candidate_sha256:
+        raise Blocked("community_editorial_packet_candidate_digest")
     test_job = settings["test_job_id"]
     proof = qualify(state, candidate_bytes, test_job, settings["selection"], Path(settings["archive_root"]))
     key = private_path(state / "receipt.key").read_bytes()

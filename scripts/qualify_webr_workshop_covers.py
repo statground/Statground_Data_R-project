@@ -8,7 +8,7 @@ from community_workshop_cover_assets import WORKSHOP_COVER_DIR, validate_cover
 from owned_publication import Blocked, HEX, digest, matches, private_path, strict_json
 from owned_publication_workers import command, community_input, exact_repo, git, source_file, verify_community
 from qualify_webr_community_locales import (
-    CANDIDATE_SCHEMA, COMMIT, MAX_CANDIDATE, PUBLIC_ORIGINS, REPOSITORY, SELECTION, receipt_artifact,
+    CANDIDATE_SCHEMA, COMMIT, MAX_CANDIDATE, PUBLIC_ORIGINS, REPOSITORY, SELECTION, ReviewedEditorialBatch, receipt_artifact,
 )
 
 
@@ -61,7 +61,7 @@ def cover_assets(repo, revision, review_revision, covers, test_artifact, review_
     return images
 
 
-def qualify(settings):
+def reviewed_cover_candidate(settings, *, expected_candidate_sha256=None):
     if set(settings) != {"state", "candidate", "selection", "test_job_id"} or not matches(SELECTION, settings["selection"]):
         raise Blocked("workshop_cover_config")
     state = private_path(Path(settings["state"]).absolute(), directory=True)
@@ -69,6 +69,8 @@ def qualify(settings):
         body = stream.read(MAX_CANDIDATE + 1)
     if len(body) > MAX_CANDIDATE:
         raise Blocked("workshop_cover_candidate_size")
+    if expected_candidate_sha256 is not None and digest(body) != expected_candidate_sha256:
+        raise Blocked("community_editorial_packet_candidate_digest")
     candidate = strict_json(body)
     if candidate["schema"] != CANDIDATE_SCHEMA or candidate["articles"] != [] or candidate["test_article_locale_sha256"] != {}:
         raise Blocked("workshop_cover_selection")
@@ -110,11 +112,18 @@ def qualify(settings):
             or readback["article_locale_sha256"] != {} or not matches(HEX, readback["generation"])
             or readback["generation"] != candidate["test_community_authority"]):
         raise Blocked("workshop_cover_test_readback")
-    if {**verify_community(request, approval, test_artifact), "scope": "live-test"} != readback:
-        raise Blocked("workshop_cover_test_parent_changed")
     parent = candidate["expected_community_authority"]
     if not matches(HEX, parent):
         raise Blocked("workshop_cover_public_parent")
-    public_cover_parents(repo, tools_revision, covers, parent)
-    return images, {"workshop_cover_candidate_sha256": digest(body), "workshop_cover_test_job_id": test_job,
-                    "workshop_cover_public_parent": parent}
+    evidence = {"workshop_cover_candidate_sha256": digest(body), "workshop_cover_test_job_id": test_job,
+                "workshop_cover_public_parent": parent}
+    return ReviewedEditorialBatch(candidate, body, request, approval, test_artifact, readback, evidence, covers=images)
+
+
+def qualify(settings, *, expected_candidate_sha256=None):
+    reviewed = reviewed_cover_candidate(settings, expected_candidate_sha256=expected_candidate_sha256)
+    if {**verify_community(reviewed.request, reviewed.approval, reviewed.artifact), "scope": "live-test"} != reviewed.test_readback:
+        raise Blocked("workshop_cover_test_parent_changed")
+    public_cover_parents(Path(reviewed.approval["repository_path"]), reviewed.approval["tools_commit"],
+                         reviewed.candidate["covers"], reviewed.proof["workshop_cover_public_parent"])
+    return reviewed.covers, reviewed.proof

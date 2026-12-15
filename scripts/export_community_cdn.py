@@ -170,6 +170,7 @@ def main() -> int:
             raise SystemExit(f"Community editorial handoff blocked: {exc}") from None
         except (OSError, ValueError, TypeError, KeyError):
             raise SystemExit("Community editorial handoff is unavailable or invalid") from None
+    expected_candidates = editorial_result.get("editorial_packet_candidate_sha256", {})
 
     try:
         if generation:
@@ -352,7 +353,9 @@ def main() -> int:
             if args.workshop_cover_input:
                 cover_settings = load_candidate_json(args.workshop_cover_input, 64 * 1024, owner_only=True)
             if cover_settings is not None:
-                approved_covers, cover_result = qualify_workshop_covers(cover_settings)
+                approved_covers, cover_result = qualify_workshop_covers(
+                    cover_settings, expected_candidate_sha256=expected_candidates.get("covers"),
+                )
             cover_documents = workshop_cover_documents(cdn_root, workshop_manifest_items, approved_covers,
                                                        cover_result.get("workshop_cover_public_parent"))
             if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
@@ -413,7 +416,9 @@ def main() -> int:
             if args.locale_input:
                 locale_settings = load_candidate_json(args.locale_input, 64 * 1024, owner_only=True)
             if locale_settings is not None:
-                indexes, locale_documents, proof = qualified_documents(locale_settings, manifest)
+                indexes, locale_documents, proof = qualified_documents(
+                    locale_settings, manifest, expected_candidate_sha256=expected_candidates.get("locales"),
+                )
                 locale_result.update(locale_test_job_id=proof["test_job_id"],
                                      locale_candidate_sha256=proof["candidate_sha256"])
             if authority is not None:

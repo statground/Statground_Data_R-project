@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -23,6 +24,18 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 SELECTION = re.compile(r"r-community/queue/[a-z0-9][a-z0-9-]{0,140}\.json")
 PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
 MAX_CANDIDATE = 64 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class ReviewedEditorialBatch:
+    candidate: dict
+    candidate_bytes: bytes
+    request: dict
+    approval: dict
+    artifact: Artifact
+    test_readback: dict
+    proof: dict
+    covers: dict | None = None
 
 
 def receipt_artifact(state, key, job, stages):
@@ -95,7 +108,7 @@ def verify_public_parents(repo, tools_revision, articles, authority):
                     raise Blocked("community_locale_public_parent_changed")
 
 
-def qualify(state, candidate_bytes, test_job, selection_path, archive_root):
+def reviewed_locale_candidate(state, candidate_bytes, test_job, selection_path, archive_root):
     candidate = strict_json(candidate_bytes)
     if candidate["schema"] != CANDIDATE_SCHEMA or not matches(SELECTION, selection_path):
         raise Blocked("community_locale_candidate_schema")
@@ -136,15 +149,24 @@ def qualify(state, candidate_bytes, test_job, selection_path, archive_root):
         if row["events"] != entry["events"]:
             raise Blocked("community_locale_candidate_events")
     authority = candidate["expected_community_authority"]
-    fresh = verify_community(request, approval, artifact)
-    if {**fresh, "scope": "live-test"} != signed_readback:
+    if not matches(HEX, authority):
+        raise Blocked("community_locale_public_authority")
+    preflight = {"schema": "webr.r-community.locale-preflight.v1", "status": "verified",
+                 "candidate_sha256": digest(candidate_bytes), "selection_commit": ref,
+                 "artifact_sha256": artifact.zip_sha256, "manifest_sha256": artifact.manifest_sha256,
+                 "test_job_id": test_job, "review_job_id": proof["job_id"], "public_parent": authority,
+                 "article_locale_sha256": hashes}
+    return ReviewedEditorialBatch(candidate, candidate_bytes, request, approval, artifact, signed_readback, preflight)
+
+
+def qualify(state, candidate_bytes, test_job, selection_path, archive_root):
+    reviewed = reviewed_locale_candidate(state, candidate_bytes, test_job, selection_path, archive_root)
+    fresh = verify_community(reviewed.request, reviewed.approval, reviewed.artifact)
+    if {**fresh, "scope": "live-test"} != reviewed.test_readback:
         raise Blocked("community_locale_test_changed")
-    verify_public_parents(repo, tools_ref, candidate["articles"], authority)
-    return {"schema": "webr.r-community.locale-preflight.v1", "status": "verified",
-            "candidate_sha256": digest(candidate_bytes), "selection_commit": ref,
-            "artifact_sha256": artifact.zip_sha256, "manifest_sha256": artifact.manifest_sha256,
-            "test_job_id": test_job, "review_job_id": proof["job_id"], "public_parent": authority,
-            "article_locale_sha256": hashes}
+    verify_public_parents(Path(reviewed.approval["repository_path"]), reviewed.approval["tools_commit"],
+                          reviewed.candidate["articles"], reviewed.proof["public_parent"])
+    return reviewed.proof
 
 
 def main():
