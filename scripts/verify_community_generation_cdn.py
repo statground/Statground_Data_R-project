@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -447,6 +448,7 @@ def verify(
         "status": "verified",
         "commit_sha": commit,
         "generation": local_value["generation"],
+        "proof_sha256": hashlib.sha256(local_body).hexdigest(),
         "item_count": local_value["item_count"],
         "asset_count": len(assets),
         **({"locale_complete": True, "locale_verified_objects": len(locale_assets)} if locale_assets else {}),

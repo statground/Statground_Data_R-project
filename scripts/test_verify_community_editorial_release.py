@@ -8,7 +8,7 @@ import yaml
 
 import community_editorial_handoff as handoffs
 from materialize_community_publication_runtime import write_owner_only
-from owned_publication import Blocked, canonical
+from owned_publication import Blocked, canonical, digest
 import verify_community_editorial_release as postflight
 
 
@@ -56,7 +56,7 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(postflight.released(self.runtime, self.journal), {"status": "not_selected"})
         self.assertFalse(self.journal.exists())
 
-    def test_signed_transfer_uses_the_same_release_journal_with_no_test_state(self):
+    def signed_prepared(self):
         source = self.editorial / "source"
         selection = {"community_uuids": [], "existing_workshop_cover_ids": ["rconf-user-2004"]}
         signed = handoffs.SignedEditorialInput(
@@ -66,21 +66,76 @@ class EditorialReleaseTests(unittest.TestCase):
         provenance = {"editorial_handoff_status": "selected", "editorial_handoff_sha256": "b" * 64,
                       "editorial_transfer_receipt_sha256": "4" * 64,
                       "editorial_packet_candidate_sha256": {"covers": "2" * 64}}
-        export = {**provenance, "generation": GENERATION, "locale_parent_authority": "c" * 64,
+        parent = {"generation": "2026-12-15 00:00:00.000001"}
+        parent_authority = digest(postflight.go_canonical_json_bytes(parent))
+        self.record("locale-parent.json", parent)
+        proof = {"generation": GENERATION, "complete": True, "item_count": 3,
+                 "identity_hash": "8" * 64, "content_hash": "c" * 64}
+        self.record("generation-proof.json", proof)
+        export = {**provenance, "generation": GENERATION, "locale_parent_authority": parent_authority,
+                  "locale_parent_generation": parent["generation"], "generation_complete": True, "generation_item_count": 3,
+                  "generation_identity_hash": proof["identity_hash"], "generation_content_hash": proof["content_hash"],
                   "workshop_cover_test_job_id": "1" * 64, "workshop_cover_candidate_sha256": "2" * 64}
         self.record("community-export.json", export)
         self.record("community-cdn-verified.json", {"status": "verified", "generation": GENERATION,
-                                                    "workshop_complete": True, "commit_sha": "d" * 40})
+                                                    "workshop_complete": True, "commit_sha": "d" * 40,
+                                                    "item_count": 3, "proof_sha256": digest(canonical(proof))})
         with (patch.object(postflight, "receipt_artifact", side_effect=AssertionError("TEST state used")),
               patch.object(postflight, "exact_repo") as checked,
               patch.object(postflight, "read_handoff", return_value=({"covers": signed}, provenance))):
             self.assertEqual(postflight.prepare(self.runtime, self.handoff), {"status": "prepared", "batches": ["covers"]})
             checked.assert_called_once_with(source, postflight.REPOSITORY, postflight.VERIFIER_COMMIT)
-            with self.assertRaisesRegex(Blocked, "export_job"):
-                postflight.prepare_batch("covers", signed, {**export, "workshop_cover_candidate_sha256": "5" * 64})
+        return signed, export
+
+    def test_signed_transfer_uses_the_same_release_journal_with_no_test_state(self):
+        signed, export = self.signed_prepared()
+        with self.assertRaisesRegex(Blocked, "export_job"):
+            postflight.prepare_batch("covers", signed, {**export, "workshop_cover_candidate_sha256": "5" * 64})
         plan, _ = postflight.read_record(self.runtime / postflight.PLAN)
         self.assertEqual(plan["journal"], postflight.journal_identity(self.journal))
-        self.assertEqual(plan["batches"]["covers"], {**BATCH, "repo": str(source), "selection": selection})
+        self.assertEqual(plan["batches"]["covers"], {**BATCH, "repo": str(signed.repo), "selection": signed.selection})
+
+    def native_prelease(self):
+        return postflight.prelease(self.runtime, "a" * 40, self.runtime, self.runtime / "generation-proof.json",
+                                   self.runtime / "client-package.tgz")
+
+    def test_native_preflight_binds_staging_plan_and_reuses_identical_receipt(self):
+        _, export = self.signed_prepared()
+        with (patch.object(postflight, "native_preflight", return_value={"status": "preflight_pass"}) as check,
+              patch.object(postflight, "require_live_locale_parent") as public):
+            result = self.native_prelease()
+            self.assertEqual(self.native_prelease(), result)
+        persisted, _ = postflight.read_record(self.runtime / postflight.PRELEASE)
+        self.assertEqual(persisted, result)
+        self.assertEqual(result["schema"], postflight.PRELEASE_SCHEMA)
+        self.assertEqual(result["postflight_plan_sha256"], postflight.read_record(self.runtime / postflight.PLAN)[1])
+        self.assertEqual(check.call_args.args[0].generation, GENERATION)
+        self.assertEqual(check.call_args.args[0].cdn_commit, "d" * 40)
+        self.assertEqual(public.call_args.args, (export["locale_parent_authority"],))
+
+    def test_native_preflight_refuses_replaced_cdn_proof_before_reader_access(self):
+        self.signed_prepared()
+        proof_path = self.runtime / "generation-proof.json"
+        proof_path.write_bytes(proof_path.read_bytes() + b"\n")
+        with patch.object(postflight, "native_preflight") as check:
+            with self.assertRaisesRegex(Blocked, "prelease_proof_changed"):
+                self.native_prelease()
+        check.assert_not_called()
+        self.assertFalse((self.runtime / postflight.PRELEASE).exists())
+
+    def test_native_preflight_refuses_receipts_changed_during_reader_access(self):
+        self.signed_prepared()
+        cdn = self.runtime / "community-cdn-verified.json"
+
+        def changed(_binding):
+            cdn.write_bytes(cdn.read_bytes() + b"\n")
+            return {"status": "preflight_pass"}
+
+        with (patch.object(postflight, "native_preflight", side_effect=changed),
+              patch.object(postflight, "require_live_locale_parent")):
+            with self.assertRaisesRegex(Blocked, "prelease_stage_changed"):
+                self.native_prelease()
+        self.assertFalse((self.runtime / postflight.PRELEASE).exists())
 
     def test_selected_release_requires_immutable_cdn_verification_before_a_plan(self):
         export = {"generation": GENERATION, "editorial_handoff_status": "selected",

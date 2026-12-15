@@ -210,14 +210,18 @@ def native_publisher(runtime: Path, sql: Path):
 
 
 def capture_locale_parent(runtime: Path, sql: Path) -> dict:
-    from qualify_webr_community_locales import PUBLIC_ORIGINS
-
     native, publisher = native_publisher(runtime, sql)
     try:
         authority = publisher.latest_state().authority()
     except native.PublishError:
         raise FallbackError("the publisher could not verify the active Community locale parent") from None
-    token = native.canonical_json_hash(authority)
+    require_live_locale_parent(native.canonical_json_hash(authority))
+    return authority
+
+
+def require_live_locale_parent(token: str) -> None:
+    from qualify_webr_community_locales import PUBLIC_ORIGINS
+
     for origin in PUBLIC_ORIGINS:
         url = origin + "/community/ajax_list/?page=1&lang=ko"
         request = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
@@ -226,7 +230,6 @@ def capture_locale_parent(runtime: Path, sql: Path) -> dict:
                     or response.headers.get("X-WebR-Publication-Phase-Community") != "steady"
                     or response.headers.get("X-WebR-Publication-Authority-Community") != token):
                 raise FallbackError("the active Community locale parent differs across public hosts")
-    return authority
 
 
 def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:

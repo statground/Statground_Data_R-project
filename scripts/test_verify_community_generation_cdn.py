@@ -103,6 +103,7 @@ class CommunityGenerationCDNVerifyTest(unittest.TestCase):
                 result = verifier.verify(base, proof_path, [(path, index_path)], 1, 0)
             self.assertEqual(result["status"], "verified")
             self.assertEqual(result["asset_count"], 1)
+            self.assertEqual(result["proof_sha256"], hashlib.sha256(proof_bytes).hexdigest())
 
             corrupted_index = index_bytes.replace(b'"ciphertext":"', b'"ciphertext":"X', 1)
             with mock.patch.object(

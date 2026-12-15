@@ -9,20 +9,25 @@ import re
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import time
+from types import SimpleNamespace
 from uuid import UUID
 from zipfile import BadZipFile
 
 from community_editorial_handoff import SignedEditorialInput, editorial_path, read_handoff, read_settings
-from materialize_community_publication_runtime import RuntimeInputError, private_owner_bytes, write_owner_only
-from owned_publication import Blocked, canonical, digest, matches, private_path, strict_json
+from export_community_cdn import go_canonical_json_bytes
+from materialize_community_publication_runtime import RuntimeInputError, native_preflight, private_owner_bytes, write_owner_only
+from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import command, exact_repo, materialize, source_file
 from qualify_webr_community_locales import COMMIT, LOCALES, PUBLIC_ORIGINS, REPOSITORY, SELECTION, receipt_artifact
+from webr_community_publication_fallback import FallbackError, require_live_locale_parent
 
 
 VERIFIER_COMMIT = "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"
 TOOLS = ("verify_testgo.py", "inventory.py", "prepare.py")
 PLAN = "editorial-readback-plan.json"
 SCHEMA = "webr.r-community.editorial-postflight.v1"
+PRELEASE_SCHEMA = "webr.r-community.editorial-prelease.v1"
+PRELEASE = "publisher-preflight.json"
 RESULT = "verified.json"
 SLUG = re.compile(r"[a-z0-9-]+")
 READBACK_LIMIT_SECONDS = 300
@@ -82,10 +87,10 @@ def plan_batch(kind, repo, commit, selection, hashes):
 
 
 def prepare(runtime, handoff):
-    export, _ = read_settings(runtime / "community-export.json")
+    export, export_sha = read_settings(runtime / "community-export.json")
     if export.get("editorial_handoff_status") != "selected":
         return {"status": "not_selected"}
-    cdn, _ = read_settings(runtime / "community-cdn-verified.json")
+    cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
     if (cdn["status"] != "verified" or cdn["generation"] != export["generation"]
             or not matches(COMMIT, cdn["commit_sha"]) or cdn.get("workshop_complete") is not True):
         raise Blocked("community_postflight_cdn_receipt")
@@ -106,8 +111,68 @@ def prepare(runtime, handoff):
     plan = {"schema": SCHEMA, "generation": export["generation"], "cdn_commit": cdn["commit_sha"],
             "verifier_commit": VERIFIER_COMMIT, "handoff_sha256": provenance["editorial_handoff_sha256"],
             "journal": identity, "batches": batches}
+    if "editorial_transfer_receipt_sha256" in provenance:
+        plan["staging"] = signed_stage_binding(export, export_sha, cdn, cdn_sha)
     write_owner_only(runtime / PLAN, canonical(plan))
     return {"status": "prepared", "batches": sorted(inputs)}
+
+
+def signed_stage_binding(export, export_sha, cdn, cdn_sha):
+    transfer_sha = export.get("editorial_transfer_receipt_sha256")
+    parent = export.get("locale_parent_authority")
+    proof_sha = cdn.get("proof_sha256")
+    if (export.get("editorial_handoff_status") != "selected" or cdn.get("status") != "verified"
+            or export.get("generation_complete") is not True or cdn.get("workshop_complete") is not True
+            or cdn["generation"] != export["generation"] or type(export["generation_item_count"]) is not int
+            or type(cdn["item_count"]) is not int or cdn["item_count"] != export["generation_item_count"]
+            or not all(matches(HEX, value) for value in (transfer_sha, parent, proof_sha))):
+        raise Blocked("community_prelease_stage_binding")
+    return {"transfer_receipt_sha256": transfer_sha, "parent_authority": parent, "proof_sha256": proof_sha,
+            "export_sha256": export_sha, "cdn_receipt_sha256": cdn_sha}
+
+
+def check_signed_stage(plan, export, export_sha, cdn, cdn_sha):
+    binding = signed_stage_binding(export, export_sha, cdn, cdn_sha)
+    if (plan.get("schema") != SCHEMA or plan.get("verifier_commit") != VERIFIER_COMMIT
+            or plan.get("staging") != binding or plan["generation"] != cdn["generation"]
+            or plan["cdn_commit"] != cdn["commit_sha"] or plan["handoff_sha256"] != export["editorial_handoff_sha256"]
+            or ("locales" in plan["batches"] and cdn.get("locale_complete") is not True)):
+        raise Blocked("community_prelease_stage_changed")
+    return binding
+
+
+def prelease(runtime, source_sha, runner_temp, proof_path, client_archive):
+    plan, plan_sha = read_record(runtime / PLAN)
+    export, export_sha = read_settings(runtime / "community-export.json")
+    cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
+    binding = check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
+    parent, parent_sha = read_record(runtime / "locale-parent.json")
+    proof, proof_sha = read_settings(proof_path)
+    if (digest(go_canonical_json_bytes(parent)) != binding["parent_authority"]
+            or parent.get("generation") != export["locale_parent_generation"]):
+        raise Blocked("community_prelease_parent_changed")
+    if (binding["proof_sha256"] != proof_sha or proof["generation"] != plan["generation"]
+            or proof["complete"] is not True or proof["item_count"] != cdn["item_count"]
+            or proof["identity_hash"] != export["generation_identity_hash"]
+            or proof["content_hash"] != export["generation_content_hash"]):
+        raise Blocked("community_prelease_proof_changed")
+    report = native_preflight(SimpleNamespace(source_sha=source_sha, runner_temp=runner_temp,
+                                              generation=plan["generation"], expected_parent_generation=parent["generation"],
+                                              cdn_commit=plan["cdn_commit"], cdn_proof=proof_path,
+                                              cdn_proof_sha256=proof_sha, client_archive=client_archive))
+    require_live_locale_parent(binding["parent_authority"])
+    for name, expected in ((PLAN, plan_sha), ("community-export.json", export_sha),
+                           ("community-cdn-verified.json", cdn_sha), ("locale-parent.json", parent_sha)):
+        if read_record(runtime / name)[1] != expected:
+            raise Blocked("community_prelease_stage_changed")
+    result = {**report, "schema": PRELEASE_SCHEMA, "postflight_plan_sha256": plan_sha, "staging": binding}
+    path = runtime / PRELEASE
+    try:
+        write_owner_only(path, canonical(result))
+    except FileExistsError:
+        if read_record(path)[0] != result:
+            raise Blocked("community_prelease_receipt_changed") from None
+    return result
 
 
 def nonzero_uuid(value):
@@ -229,13 +294,15 @@ def verify_checkpoint(checkpoint, incoming=None):
 
 
 def released(runtime, journal):
-    export, _ = read_settings(runtime / "community-export.json")
+    export, export_sha = read_settings(runtime / "community-export.json")
     if export.get("editorial_handoff_status") != "selected":
         return {"status": "not_selected"}
     plan, _ = read_record(runtime / PLAN)
-    cdn, _ = read_settings(runtime / "community-cdn-verified.json")
+    cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
     if (cdn["status"], cdn["generation"], cdn["commit_sha"]) != ("verified", plan["generation"], plan["cdn_commit"]):
         raise Blocked("community_postflight_cdn_receipt_changed")
+    if "staging" in plan:
+        check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     receipt, checksum = read_settings(runtime / "community-publish-receipt.json")
     identity = release_identity(receipt, plan)
     if journal_identity(journal) != plan["journal"]:
@@ -251,6 +318,12 @@ def main():
     before = sub.add_parser("prepare")
     before.add_argument("--runtime-dir", type=Path, required=True)
     before.add_argument("--handoff", type=Path, required=True)
+    check = sub.add_parser("native-preflight")
+    check.add_argument("--runtime-dir", type=Path, required=True)
+    check.add_argument("--source-sha", required=True)
+    check.add_argument("--runner-temp", type=Path, required=True)
+    check.add_argument("--cdn-proof", type=Path, required=True)
+    check.add_argument("--client-archive", type=Path, required=True)
     after = sub.add_parser("released")
     after.add_argument("--runtime-dir", type=Path, required=True)
     after.add_argument("--journal", type=Path, required=True)
@@ -260,11 +333,14 @@ def main():
     try:
         if args.mode == "prepare":
             result = prepare(private_path(args.runtime_dir, directory=True), args.handoff)
+        elif args.mode == "native-preflight":
+            result = prelease(private_path(args.runtime_dir, directory=True), args.source_sha, args.runner_temp,
+                              args.cdn_proof, args.client_archive)
         elif args.mode == "released":
             result = released(private_path(args.runtime_dir, directory=True), args.journal)
         else:
             result = verify_checkpoint(args.checkpoint)
-    except Blocked as exc:
+    except (Blocked, FallbackError) as exc:
         parser.exit(1, f"{exc}\n")
     except (OSError, KeyError, ValueError, RuntimeInputError, TypeError, BadZipFile):
         parser.exit(1, "community_postflight_evidence_invalid\n")
