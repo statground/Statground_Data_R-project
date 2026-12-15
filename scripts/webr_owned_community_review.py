@@ -19,7 +19,7 @@ from owned_publication_workers import (Worker, command, community_review_inputs,
 REPOSITORY = "statground/web-r_contents"
 BRANCH = re.compile(r"refs/heads/dot/r-community-(\d{4}-\d{2}-\d{2})")
 PULL = re.compile(r"refs/pull/([1-9]\d*)/head")
-MANUSCRIPT = re.compile(r"r-community/posts/([a-f0-9-]{36})/(?:entry\.json|body\.md)")
+MANUSCRIPT = re.compile(r"r-community/posts/([a-f0-9-]{36})/(?:entry\.json|body\.md|locales\.json)")
 COVER = re.compile(r"r-community/workshop-artwork/([a-z0-9][a-z0-9-]{0,119})/cover\.(?:json|webp)")
 SHA = re.compile(r"[a-f0-9]{40}")
 SSH = "core.sshCommand=/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"

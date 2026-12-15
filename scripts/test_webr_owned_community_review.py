@@ -17,8 +17,14 @@ class CommunityReviewTest(unittest.TestCase):
 
     def test_review_ids_are_unique_and_come_from_existing_data_paths(self):
         uid = "b494a6e0-2428-241f-060a-d1bb814646d3"
-        paths = [f"r-community/posts/{uid}/{name}" for name in ("entry.json", "body.md")]
+        paths = [f"r-community/posts/{uid}/{name}" for name in ("entry.json", "body.md", "locales.json")]
         paths += [f"r-community/workshop-artwork/rconf-user-2004/{name}" for name in ("cover.json", "cover.webp")]
         paths.append("r-community/tools/inventory.py")
         with patch("webr_owned_community_review.git", return_value="\0".join(paths).encode()):
             self.assertEqual(review_ids("repo", "base", "head"), ([uid, "rconf-user-2004"], ["rconf-user-2004"]))
+
+    def test_locale_only_revision_is_reviewed_under_the_original_article_id(self):
+        uid = "b494a6e0-2428-241f-060a-d1bb814646d3"
+        path = f"r-community/posts/{uid}/locales.json\0".encode()
+        with patch("webr_owned_community_review.git", return_value=path):
+            self.assertEqual(review_ids("repo", "base", "head"), ([uid], []))
