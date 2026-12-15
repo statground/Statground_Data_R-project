@@ -51,6 +51,7 @@ class ProjectionTest(unittest.TestCase):
                      loader_receipt_sha256="6" * 64)
             def native_publication(article, handoff):
                 note(article, "released", generation=handoff["generation"])
+                raise OSError("interrupted ephemeral-file cleanup")
             native = SimpleNamespace(pressure=lambda: None, materialize=lambda: None,
                                      load=lambda article: {"generation": "2026-12-16 01:00:00.123456"},
                                      export=loaded_article, publish=native_publication)

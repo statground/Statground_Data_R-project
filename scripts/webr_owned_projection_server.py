@@ -171,6 +171,7 @@ class Native:
                                            "loader_preflight", 120))
         if readback.get("status") != "preflight_pass" or not readback.get("previous_generation"):
             raise Hold("prior_generation_missing")
+        self.pressure()
         generation = self.now()
         if generation == first:
             raise Hold("fresh_generation_missing")
@@ -292,6 +293,9 @@ def run_request(request):
             native.export(article, loaded)
     except (Hold, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as error:
         last = read_status(job_id)
+        if last.get("state") == "released":
+            print(json.dumps({"job_id": job_id, "state": "released", "cleanup": "pending"}), flush=True)
+            return
         detail = str(error) if isinstance(error, Hold) else type(error).__name__
         if (last.get("state") == "publishing" or last.get("state") == "loading"
                 and not (work / "loader-receipt.json").is_file()):
