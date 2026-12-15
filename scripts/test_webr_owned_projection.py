@@ -1,0 +1,94 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+import webr_owned_projection_protocol as protocol
+import webr_owned_projection_server as server
+
+
+class ProjectionTest(unittest.TestCase):
+    def setUp(self):
+        self.signer = Ed25519PrivateKey.generate()
+        self.public = self.signer.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        slug = "2026-12-16-verified"
+        self.article = {"job_id": "a" * 64, "slug": slug, "uuid": protocol.identity(slug), "commit": "b" * 40,
+                        "artifact_sha256": "c" * 64, "manifest_sha256": "d" * 64,
+                        "document_sha256": "e" * 64, "rendered_sha256": "f" * 64,
+                        "published_at": "2026-12-16T09:30:00+09:00"}
+
+    def test_signed_handoff_binds_the_original_notebook_and_exact_generation(self):
+        candidate = {"generation": "2026-12-16 01:00:00.123456", "cdn_commit": "4" * 40,
+                     "proof_sha256": "5" * 64, "loader_receipt_sha256": "6" * 64}
+        signed = protocol.signed(self.signer, "publish", self.article, candidate)
+        output = protocol.verify(signed, self.public)
+        self.assertEqual(output["handoff"], candidate)
+        forged = json.loads(signed)
+        forged["handoff"]["generation"] = "2026-12-16 02:00:00.123456"
+        with self.assertRaises(InvalidSignature):
+            protocol.verify(protocol.canonical(forged), self.public)
+        changed = {**self.article, "uuid": protocol.identity("2026-12-16-another")}
+        with self.assertRaises(ValueError):
+            protocol.verify(protocol.signed(self.signer, "load", changed), self.public)
+
+    def test_same_job_never_reloads_or_republishes_the_native_generation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for ancestor in ("jobs", "outbox", "state"):
+                (root / ancestor).mkdir()
+            state = {}
+            def note(article, phase, **evidence):
+                state.clear()
+                state.update(state=phase, article_sha256=protocol.sha(protocol.canonical(article)), **evidence)
+            def loaded_article(article, receipt):
+                note(article, "candidate_loaded", generation=receipt["generation"],
+                     loader_receipt_sha256="6" * 64)
+            def native_publication(article, handoff):
+                note(article, "released", generation=handoff["generation"])
+            native = SimpleNamespace(pressure=lambda: None, materialize=lambda: None,
+                                     load=lambda article: {"generation": "2026-12-16 01:00:00.123456"},
+                                     export=loaded_article, publish=native_publication)
+            settings = root / "settings.json"
+            settings.write_text("{}")
+            with (patch.object(server, "ROOT", root), patch.object(server, "SETTINGS", settings),
+                  patch.object(server, "read_bounded", side_effect=lambda path, *args: path.read_bytes()),
+                  patch.object(server, "save"), patch.object(server, "check_readers"),
+                  patch.object(server.os, "chown"), patch.object(server, "note", side_effect=note),
+                  patch.object(server, "command", return_value=b"Runner.Listener\n"),
+                  patch.object(server, "read_status", side_effect=lambda job_id: dict(state)),
+                  patch.object(native, "load", wraps=native.load) as loaded,
+                  patch.object(native, "publish", wraps=native.publish) as published,
+                  patch.object(server, "Native", return_value=native)):
+                load = {"operation": "load", "article": self.article}
+                server.run_request(load)
+                server.run_request(load)
+                self.assertEqual(loaded.call_count, 1)
+                release = {"operation": "publish", "article": self.article,
+                           "handoff": {"generation": state["generation"]}}
+                server.run_request(release)
+                server.run_request(release)
+                self.assertEqual(published.call_count, 1)
+                self.assertEqual(state["state"], "released")
+
+    def test_interrupted_native_load_is_held_without_a_new_generation(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = {"state": "loading", "article_sha256": protocol.sha(protocol.canonical(self.article)),
+                     "generation": "2026-12-16 01:00:00.123456"}
+            with (patch.object(server, "ROOT", root), patch.object(server, "read_status", return_value=state),
+                  patch.object(server, "save"), patch.object(server, "note") as note,
+                  patch.object(server, "Native") as native):
+                server.run_request({"operation": "load", "article": self.article})
+            native.assert_not_called()
+            note.assert_called_once_with(self.article, "reconcile_required", stage="interrupted_native_load",
+                                         generation=state["generation"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Project verified Notebook into the native Web-R Community generation
+After=network-online.target docker.service
+RequiresMountsFor=/var/lib/webr-owned-notebook-projection /var/lib/webr-community-publication-inputs
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/webr-owned-notebook-projection run
+TimeoutStartSec=18min
+Nice=10
+IOSchedulingClass=idle
+UMask=0077

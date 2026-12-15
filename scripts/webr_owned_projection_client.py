@@ -1,0 +1,219 @@
+"""Continue a verified Notebook through the native public generation on the owner servers."""
+
+import argparse
+import base64
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from urllib.request import urlopen
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from webr_owned_projection_protocol import MAX_HANDOFF, MAX_PUBLIC_BYTES, NOTEBOOK_FIELDS, canonical, read_bounded, save, sha, signed
+
+REMOTE = ("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
+          "-oConnectTimeout=7", "lv999@192.168.0.15", "/usr/local/bin/webr-owned-notebook-projection")
+CDN_REPO = "git@github.com:statground/web-r_CDN2_community.git"
+FILES = ("loader-receipt.json", "candidate-cdn-projection.json", "candidate-public-rows.jsonl")
+
+
+class Pending(RuntimeError):
+    pass
+
+
+def run(argv, phase, *, data=None, timeout=45, env=None):
+    result = subprocess.run(argv, input=data, capture_output=True, check=False, timeout=timeout, env=env)
+    if result.returncode:
+        raise Pending(phase)
+    return result.stdout
+
+
+def remote(action, job_id=None, data=None):
+    args = (*REMOTE, action) if job_id is None else (*REMOTE, action, job_id)
+    raw = run(args, "owner_exchange_" + action, data=data, timeout=45)
+    if len(raw) > (64 << 20 if action == "export" else MAX_HANDOFF):
+        raise ValueError("projection exchange response size differs")
+    return json.loads(raw)
+
+
+def git(repo, *args, timeout=70):
+    return run(("git", "-C", str(repo), *args), "git_" + next(x for x in args if not x.startswith("-")),
+               timeout=timeout).decode().strip()
+
+
+def load_module(name, path):
+    sys.path.insert(0, str(path.parent))
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def pending_notebook(repo, state, publisher):
+    if git(repo, "remote", "get-url", "origin") != f"git@github.com:{publisher.SOURCE}.git":
+        raise ValueError("verified Notebook queue repository differs")
+    for entry in sorted(state.glob("????-??-??-*.json")):
+        current = json.loads(read_bounded(entry, MAX_HANDOFF))
+        if current.get("status") != "pending_public_visibility" or current.get("native_status") not in {
+            "registered", "already_registered",
+        }:
+            continue
+        blob = current["blob"]
+        if not publisher.SHA.fullmatch(blob) or int(publisher.git(repo, "cat-file", "-s", blob)) > publisher.MAX_BYTES:
+            raise ValueError("invalid verified Notebook bundle identity")
+        source, record, published = publisher.load_bundle(publisher.git(repo, "cat-file", "blob", blob), current["id"])
+        if source.get("schema") != publisher.OWNED_SCHEMA:
+            continue
+        active = publisher.OWNED_REQUESTS + current["id"] + ".json"
+        if json.loads(publisher.git(repo, "show", f"refs/remotes/origin/main:{active}")) != source:
+            raise ValueError("Notebook projection is no longer approved")
+        row = publisher.native_row(source, record, published)
+        if row["uuid_share"] != current["uuid"]:
+            raise ValueError("Notebook projection identity differs")
+        visibility = publisher.public_visibility(row)
+        if all(all(checks.values()) for checks in visibility.values()):
+            continue
+        publisher.require_testgo(row)
+        rendered = {field: record[field] for field in NOTEBOOK_FIELDS}
+        return {"job_id": source["job_id"], "slug": source["id"], "uuid": row["uuid_share"],
+                "commit": source["commit"], "artifact_sha256": source["archive_sha256"],
+                "manifest_sha256": source["manifest_sha256"], "document_sha256": source["document_sha256"],
+                "rendered_sha256": sha(canonical(rendered)), "published_at": source["published_at"]}
+    return None
+
+
+def export_candidate(article, status, store, cdn, scripts, env_file):
+    generation = status["generation"]
+    note = f"community/ko/notebook/{article['slug'][:4]}/{article['slug'][5:7]}/{article['uuid']}.json"
+    transfer = store / "cdn-transfer.json"
+    tree = store / "cdn"
+    if git(cdn, "remote", "get-url", "origin") != CDN_REPO:
+        raise ValueError("Community CDN Git origin differs")
+    parent = git(cdn, "ls-remote", "origin", "refs/heads/main").split()[0]
+    if transfer.exists():
+        checkpoint = json.loads(read_bounded(transfer, MAX_HANDOFF))
+        if checkpoint["generation"] != generation:
+            raise ValueError("local CDN handoff generation differs")
+        commit = checkpoint["cdn_commit"]
+        if git(tree, "rev-parse", "HEAD") != commit:
+            raise ValueError("local CDN handoff source differs")
+        if parent != commit and parent != checkpoint["parent"]:
+            local = subprocess.run(["git", "-C", str(cdn), "merge-base", "--is-ancestor", commit, parent],
+                                   capture_output=True, timeout=12)
+            if local.returncode:
+                raise Pending("cdn_remote_changed_after_checkpoint")
+    else:
+        intent = store / "cdn-intent.json"
+        if not intent.is_file():
+            save(intent, canonical({"parent": parent, "generation": generation}))
+        expected = json.loads(read_bounded(intent, MAX_HANDOFF))
+        if expected["generation"] != generation:
+            raise ValueError("local CDN export reservation differs")
+        bundle = remote("export", article["job_id"])
+        if set(bundle) != set(FILES):
+            raise ValueError("Community candidate payload set differs")
+        for name in FILES:
+            raw = base64.b64decode(bundle[name], validate=True)
+            if not 0 < len(raw) <= MAX_PUBLIC_BYTES:
+                raise ValueError("Community candidate payload size differs")
+            save(store / name, raw)
+        receipt_raw = read_bounded(store / FILES[0], MAX_HANDOFF)
+        receipt = json.loads(receipt_raw)
+        projection = json.loads(read_bounded(store / FILES[1], 16 << 20))
+        if (sha(receipt_raw) != status["loader_receipt_sha256"] or receipt["generation"] != generation
+                or projection["generation"] != generation or article["uuid"] not in projection["items"]
+                or projection["projection_sha256"] != receipt["cdn_projection_sha256"]):
+            raise ValueError("Community candidate differs from the certified Notebook")
+        if not tree.exists():
+            git(cdn, "fetch", "--quiet", "--no-tags", "origin", "refs/heads/main", timeout=115)
+            if git(cdn, "rev-parse", "FETCH_HEAD") != parent:
+                raise Pending("cdn_remote_changed_during_fetch")
+            git(cdn, "worktree", "add", "--detach", str(tree), parent, timeout=175)
+        tree_head = git(tree, "rev-parse", "HEAD")
+        if tree_head != expected["parent"]:
+            proof = json.loads(read_bounded(tree / "community/ko/generation-proof.json", MAX_HANDOFF))
+            if (git(tree, "rev-parse", "HEAD^") != expected["parent"] or proof["generation"] != generation
+                    or not (tree / note).is_file() or git(tree, "status", "--porcelain")):
+                raise Pending("cdn_worktree_parent_changed")
+            save(transfer, canonical({**expected, "cdn_commit": tree_head}))
+            return export_candidate(article, status, store, cdn, scripts, env_file)
+        if parent != expected["parent"]:
+            raise Pending("cdn_remote_changed_during_candidate")
+        cmd = [sys.executable, "-B", str(scripts / "export_community_cdn.py"), "--env", str(env_file),
+               "--cdn-root", str(tree), "--generation", generation, "--candidate-receipt", str(store / FILES[0]),
+               "--candidate-projection", str(store / FILES[1]), "--generation-rows-file", str(store / FILES[2])]
+        report = json.loads(run(cmd, "community_export", timeout=210,
+                                env={**os.environ, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN": "false"}))
+        if (report["generation"] != generation or report["export_deferred"] or not report["generation_complete"]
+                or not report["workshop_complete"] or report["workshop_export"] != report["workshop_item_count"]
+                or not (tree / note).is_file()):
+            raise ValueError("certified Community export is incomplete")
+        git(tree, "add", "--", "community")
+        git(tree, "diff", "--cached", "--check")
+        staged = git(tree, "diff", "--cached", "--name-only").splitlines()
+        if not staged or not all(name.startswith("community/") for name in staged):
+            raise ValueError("Community CDN export staging differs")
+        git(tree, "-c", "user.name=statground-r-project-bot", "-c", "user.email=actions@users.noreply.github.com",
+            "commit", "-m", "Publish exact Web-R Community generation with verified Notebook")
+        commit = git(tree, "rev-parse", "HEAD")
+        save(transfer, canonical({"parent": parent, "generation": generation, "cdn_commit": commit}))
+    if parent == git(tree, "rev-parse", "HEAD^"):
+        git(tree, "push", "origin", "HEAD:refs/heads/main", timeout=145)
+        if git(cdn, "ls-remote", "origin", "refs/heads/main").split()[0] != commit:
+            raise Pending("published_cdn_identity")
+    base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + commit
+    proof = tree / "community/ko/generation-proof.json"
+    exporter = load_module("projection_cdn_export", scripts / "export_community_cdn.py")
+    key = exporter.content_secret(exporter.load_env(env_file))
+    verify = [sys.executable, "-B", str(scripts / "verify_community_generation_cdn.py"), "--base-url", base,
+              "--proof", str(proof), "--workshop-root", str(tree), "--attempts", "8", "--backoff-seconds", "5"]
+    for name in ("community/ko/index.json", "community/ko/workshop/index.json"):
+        verify.extend(("--asset", name, str(tree / name)))
+    run(verify, "immutable_cdn_readback", timeout=175, env={**os.environ, "R_ECOSYSTEM_CONTENT_KEY": key})
+    with urlopen(base + "/" + note, timeout=15) as retrieved:
+        if retrieved.geturl() != base + "/" + note or retrieved.read(8 << 20) != (tree / note).read_bytes():
+            raise ValueError("Notebook immutable CDN bytes differ")
+    return {"generation": generation, "cdn_commit": commit, "proof_sha256": sha(proof.read_bytes()),
+            "loader_receipt_sha256": status["loader_receipt_sha256"]}
+
+
+def reconcile(args):
+    publisher = load_module("projection_notebook_publisher", args.publisher)
+    article = pending_notebook(args.repository, args.state, publisher)
+    if article is None:
+        return {"state": "nothing_due"}
+    private = Ed25519PrivateKey.from_private_bytes(read_bounded(args.signer, 32, os.geteuid()))
+    job_id = article["job_id"]
+    status = remote("status", job_id)
+    if status["state"] in {"released", "reconcile_required", "loading", "publishing"}:
+        return status
+    if status["state"] != "candidate_loaded":
+        return remote("submit", data=signed(private, "load", article))
+    store = args.workspace / job_id
+    store.mkdir(mode=0o700, exist_ok=True)
+    handoff = export_candidate(article, status, store, args.cdn, args.export_scripts, args.env_file)
+    return remote("submit", data=signed(private, "publish", article, handoff))
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("repository", "state", "workspace", "cdn", "publisher", "signer", "env-file", "export-scripts"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    args = parser.parse_args()
+    args.workspace.mkdir(mode=0o700, exist_ok=True)
+    with (args.workspace / "controller.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            result = reconcile(args)
+        except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError, Pending) as error:
+            result = {"state": "queued", "stage": str(error) if isinstance(error, Pending) else type(error).__name__}
+        print(json.dumps(result, sort_keys=True), flush=True)
+
+
+if __name__ == "__main__":
+    main()
