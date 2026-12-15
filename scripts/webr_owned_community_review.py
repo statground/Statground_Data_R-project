@@ -106,11 +106,19 @@ def check_testgo(repo, base, tools_commit):
 
 
 def run(options):
+    if not SHA.fullmatch(options.tools_commit):
+        raise Blocked("community_review_config")
+    if options.testgo_readback:
+        base = remote_revisions(options.repo)[MAIN]
+        fetch(options.repo, MAIN, base)
+        exact_repo(options.repo, REPOSITORY, options.tools_commit)
+        return check_testgo(options.repo, base, options.tools_commit)
+
     key = private_path(options.receipt_key).read_bytes()
-    if len(key) != 32 or not SHA.fullmatch(options.tools_commit):
+    if len(key) != 32:
         raise Blocked("community_review_config")
     jobs = Jobs(options.state)
-    lock = jobs.lock("community-testgo-readback" if options.testgo_readback else "community-review-discovery")
+    lock = jobs.lock("community-review-discovery")
     if lock is None:
         return 0
     with lock:
@@ -118,8 +126,6 @@ def run(options):
         base = refs[MAIN]
         fetch(options.repo, MAIN, base)
         exact_repo(options.repo, REPOSITORY, options.tools_commit)
-        if options.testgo_readback:
-            return check_testgo(options.repo, base, options.tools_commit)
         started = 0
         failed = False
         for slot, revision, pulls in discover(refs, datetime.now(ZoneInfo("Asia/Seoul")).date()):
