@@ -2,7 +2,9 @@
 
 import argparse
 from datetime import date, datetime
+import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -59,13 +61,16 @@ def discover(refs, today):
 
 
 def fetch(repo, ref, revision):
-    try:
-        exact_repo(repo, REPOSITORY, revision)
-    except Blocked:
-        git(repo, "-c", SSH, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-            "--no-auto-maintenance", "origin", ref)
-        exact_repo(repo, REPOSITORY, revision)
-    git(repo, "update-ref", f"refs/owned-review/sources/{revision}", revision)
+    fd = os.open(repo / "owned-review-fetch.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            exact_repo(repo, REPOSITORY, revision)
+        except Blocked:
+            git(repo, "-c", SSH, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                "--no-auto-maintenance", "origin", ref)
+            exact_repo(repo, REPOSITORY, revision)
+        git(repo, "update-ref", f"refs/owned-review/sources/{revision}", revision)
 
 
 def review_ids(repo, base, revision):
