@@ -2,7 +2,7 @@ from datetime import date
 import unittest
 from unittest.mock import patch
 
-from webr_owned_community_review import discover, review_ids
+from webr_owned_community_review import discover, remote_revisions, review_ids
 
 
 class CommunityReviewTest(unittest.TestCase):
@@ -14,6 +14,21 @@ class CommunityReviewTest(unittest.TestCase):
                 "refs/heads/dot/r-community-2026-02-30": head,
                 "refs/heads/other/r-community-2026-12-15": missing}
         self.assertEqual(list(discover(refs, date(2026, 12, 15))), [(date(2026, 12, 15), head, [7])])
+
+    @patch("webr_owned_community_review.exact_repo_origin")
+    @patch("webr_owned_community_review.git")
+    def test_discovers_documented_and_legacy_branches_once_in_date_order(self, git, _):
+        main, current, older = "a" * 40, "b" * 40, "c" * 40
+        refs = {"refs/heads/main": main,
+                "refs/heads/dot/r-community-2026-12-15": current,
+                "refs/heads/dot/r-community/2026-12-15": current,
+                "refs/heads/dot/r-community-2026-12-14-first-review": older,
+                "refs/pull/9/head": current, "refs/pull/8/head": current, "refs/pull/7/head": older}
+        git.return_value = "".join(f"{rev}\t{ref}\n" for ref, rev in refs.items()).encode()
+        self.assertEqual(list(discover(remote_revisions("repo"), date(2026, 12, 15))),
+                         [(date(2026, 12, 15), current, [8, 9]), (date(2026, 12, 14), older, [7])])
+        self.assertIn("refs/heads/dot/r-community/*", git.call_args.args)
+        self.assertIn("refs/heads/dot/r-community-*", git.call_args.args)
 
     def test_review_ids_are_unique_and_come_from_existing_data_paths(self):
         uid = "b494a6e0-2428-241f-060a-d1bb814646d3"

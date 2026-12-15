@@ -17,7 +17,7 @@ from owned_publication_workers import (Worker, command, community_review_inputs,
 
 
 REPOSITORY = "statground/web-r_contents"
-BRANCH = re.compile(r"refs/heads/dot/r-community-(\d{4}-\d{2}-\d{2})")
+BRANCH = re.compile(r"refs/heads/dot/r-community[-/](\d{4}-\d{2}-\d{2})(?:-[a-z0-9]+)*")
 PULL = re.compile(r"refs/pull/([1-9]\d*)/head")
 MANUSCRIPT = re.compile(r"r-community/posts/([a-f0-9-]{36})/(?:entry\.json|body\.md|locales\.json)")
 COVER = re.compile(r"r-community/workshop-artwork/([a-z0-9][a-z0-9-]{0,119})/cover\.(?:json|webp)")
@@ -30,7 +30,7 @@ SELECTION = re.compile(r"r-community/queue/\d{4}-\d{2}-\d{2}-test-publication-se
 def remote_revisions(repo):
     exact_repo_origin(repo, REPOSITORY)
     refs = git(repo, "-c", SSH, "ls-remote", "--refs", "origin", MAIN,
-               "refs/heads/dot/r-community-*", "refs/pull/*/head")
+               "refs/heads/dot/r-community-*", "refs/heads/dot/r-community/*", "refs/pull/*/head")
     result = {}
     for line in refs.decode("ascii").splitlines():
         revision, ref = line.split("\t")
@@ -48,7 +48,8 @@ def discover(refs, today):
         match = PULL.fullmatch(ref)
         if match:
             pulls.setdefault(revision, []).append(int(match[1]))
-    for ref, revision in sorted(refs.items(), reverse=True):
+    requests = set()
+    for ref, revision in refs.items():
         match = BRANCH.fullmatch(ref)
         if not match or revision not in pulls:
             continue
@@ -57,7 +58,9 @@ def discover(refs, today):
         except ValueError:
             continue
         if slot <= today:
-            yield slot, revision, sorted(pulls[revision])
+            requests.add((slot, revision))
+    for slot, revision in sorted(requests, reverse=True):
+        yield slot, revision, sorted(pulls[revision])
 
 
 def fetch(repo, ref, revision):
