@@ -18,7 +18,7 @@ from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Conflict, Cred
                                canonical, digest, handler, signed_receipt, verify_receipt)
 from owned_publication_workers import (Worker, build_community_digest, discover_community_digest,
                                        discover_community_digest_application,
-                                       discover_notebook, scheduled_requests, stage_mirtype_test, verify_community_digest,
+                                       discover_notebook, scheduled_requests, stage_mirtype_test, verify_community, verify_community_digest,
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
 
@@ -83,6 +83,31 @@ class OwnedPublicationTests(unittest.TestCase):
     def effect_count(self):
         with closing(self.jobs.connect()) as db:
             return db.execute("SELECT count(*) FROM shadow_handoffs").fetchone()[0]
+
+    def test_community_handoff_requires_source_bound_locale_proof(self):
+        uid = "b494a6e0-2428-241f-060a-d1bb814646d3"
+        selection = {"community_uuids": [uid], "existing_workshop_cover_ids": []}
+        approved = {"repository_path": str(self.root), "tools_commit": "a" * 40}
+        selected = request(job_type="community.review", content_ids=[uid])
+        variant = {"title": "Sommaire", "summary": "Description", "body_markdown": "Édition."}
+        artifact = Mock()
+        artifact.files.return_value = {"r-community-review.json": canonical({"drafts": [
+            {"uuid": uid, "locales": {"variants": {"fr": variant}}},
+        ]})}
+        result = {"verified_community_uuids": [uid], "verified_cover_ids": [], "community_authority": PARENT}
+        with (patch("owned_publication_workers.community_input", return_value=selection),
+              patch("owned_publication_workers.community_review_inputs", return_value=self.root),
+              patch("owned_publication_workers.command", return_value=canonical(result)) as command):
+            with self.assertRaisesRegex(Blocked, "community_testgo_locale_proof"):
+                verify_community(selected, approved, artifact)
+            result["verified_article_locales"] = {uid: {"fr": "0" * 64}}
+            command.return_value = canonical(result)
+            with self.assertRaisesRegex(Blocked, "community_testgo_locale_proof"):
+                verify_community(selected, approved, artifact)
+            result["verified_article_locales"] = {uid: {"fr": digest(canonical(variant))}}
+            command.return_value = canonical(result)
+            self.assertEqual(verify_community(selected, approved, artifact)["article_locale_sha256"],
+                             result["verified_article_locales"])
 
     def test_mirtype_stage_waits_for_native_lock_and_resumes_same_signed_request(self):
         body = request(app="mirtype", job_type="editorial.prepare", target_environment="test",

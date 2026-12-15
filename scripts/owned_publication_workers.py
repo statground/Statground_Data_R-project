@@ -684,8 +684,20 @@ def verify_community(request, approval, artifact):
     if (result["verified_community_uuids"] != selection["community_uuids"]
             or result["verified_cover_ids"] != selection["existing_workshop_cover_ids"]):
         raise Blocked("community_testgo_identity")
-    return {"origin": notebook.TESTGO, "checks": ["list", "title_search", "detail", "covers", "sitemap"],
-            "generation": result["community_authority"], "ids": request["content_ids"]}
+    selected_ids = set(selection["community_uuids"])
+    reviewed = json.loads(artifact.files()["r-community-review.json"])["drafts"]
+    expected_locales = {
+        row["uuid"]: {lang: digest(canonical(text)) for lang, text in row["locales"]["variants"].items()}
+        for row in reviewed if row["uuid"] in selected_ids and row.get("locales")
+    }
+    if result.get("verified_article_locales", {}) != expected_locales:
+        raise Blocked("community_testgo_locale_proof")
+    checks = ["list", "title_search", "detail", "covers", "sitemap"]
+    if expected_locales:
+        checks.append("localized_html")
+    return {"origin": notebook.TESTGO, "checks": checks,
+            "generation": result["community_authority"], "ids": request["content_ids"],
+            "article_locale_sha256": expected_locales}
 
 
 def verify_mirtype(request, approval, artifact):
