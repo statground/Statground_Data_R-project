@@ -82,29 +82,98 @@ def read_bounded(response: Any, limit: int, budget: VerificationBudget | None) -
     return b"".join(chunks)
 
 
-def decrypt_workshop(body: bytes, key: bytes, path: str) -> dict[str, Any]:
+def decrypt_document(body: bytes, key: bytes, path: str, language: str, limit: int) -> bytes:
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from export_community_cdn import ENCRYPTED_SCHEMA
 
-    if not body or len(body) > MAX_WORKSHOP_BYTES:
-        raise ValueError("Workshop object exceeds the runtime body limit")
+    if not body or len(body) > limit:
+        raise ValueError("Community object exceeds the runtime body limit")
     doc = json.loads(body.decode("utf-8"), object_pairs_hook=strict_object)
     if not isinstance(doc, dict) or (
         doc.get("schema") != ENCRYPTED_SCHEMA or doc.get("alg") != "AES-256-GCM"
-        or doc.get("kdf") != "SHA256(secret+purpose:v1)" or doc.get("language") != "ko"
+        or doc.get("kdf") != "SHA256(secret+purpose:v1)" or doc.get("language") != language
         or doc.get("path") != path
     ):
-        raise ValueError("Workshop encrypted schema or path differs from the export contract")
+        raise ValueError("Community encrypted schema or path differs from the export contract")
     try:
         nonce = base64.b64decode(doc["nonce"] + "=" * (-len(doc["nonce"]) % 4), altchars=b"-_", validate=True)
         cipher = base64.b64decode(doc["ciphertext"] + "=" * (-len(doc["ciphertext"]) % 4), altchars=b"-_", validate=True)
-        plain = AESGCM(key).decrypt(nonce, cipher, path.encode("utf-8"))
-        result = json.loads(plain.decode("utf-8"), object_pairs_hook=strict_object)
+        return AESGCM(key).decrypt(nonce, cipher, path.encode("utf-8"))
     except Exception as exc:
-        raise ValueError("Workshop authenticated decryption failed") from exc
+        raise ValueError("Community authenticated decryption failed") from exc
+
+
+def decrypt_workshop(body: bytes, key: bytes, path: str) -> dict[str, Any]:
+    plain = decrypt_document(body, key, path, "ko", MAX_WORKSHOP_BYTES)
+    result = json.loads(plain.decode("utf-8"), object_pairs_hook=strict_object)
     if not isinstance(result, dict):
         raise ValueError("Workshop plaintext has an invalid shape")
     return result
+
+
+def locale_inventory(root: Path, key: bytes, proof: dict[str, Any], budget: VerificationBudget) -> list[tuple[str, bytes]]:
+    path = "community/ko/index.json"
+    with (root / path).open("rb") as f:
+        encrypted = f.read(MAX_WORKSHOP_BYTES + 1)
+    data = decrypt_document(encrypted, key, path, "ko", MAX_WORKSHOP_BYTES)
+    manifest = json.loads(data.decode(), object_pairs_hook=strict_object)
+    if "locale_indexes" not in manifest:
+        return []
+
+    from community_locale_cdn import (BODIES_SCHEMA, BUCKET, INDEX_SCHEMA, LOCALES, MAX_ASSET, UUID,
+                                      active_article, bodies_path, context, index_path)
+    from export_community_cdn import GENERATION_MANIFEST_SCHEMA
+    from owned_publication import HEX, digest, matches
+
+    indexes = manifest["locale_indexes"]
+    if (manifest["schema"] != GENERATION_MANIFEST_SCHEMA or manifest["complete"] is not True
+            or set(indexes) != LOCALES or manifest["generation"] != proof["generation"]
+            or manifest["content_hash"] != proof["content_hash"]):
+        raise ValueError("Community translations do not identify the complete serving generation")
+
+    inventory = []
+
+    def read(path, lang, sha):
+        budget.remaining()
+        with (root / path).open("rb") as f:
+            encrypted = f.read(MAX_ASSET + 1)
+        plain = decrypt_document(encrypted, key, path, lang, MAX_ASSET)
+        if not matches(HEX, sha) or digest(plain) != sha:
+            raise ValueError("Community translations do not match their index hash")
+        inventory.append((path, encrypted))
+        return json.loads(plain.decode(), object_pairs_hook=strict_object)
+
+    base_hashes = None
+    for language, sha in sorted(indexes.items()):
+        generation = context(manifest, language)
+        index = read(index_path(language), language, sha)
+        if index.get("schema") != INDEX_SCHEMA or any(index.get(k) != v for k, v in generation.items()):
+            raise ValueError("Community translation index does not identify its language and generation")
+        items, shards = index["items"], index["body_shards"]
+        hashes = {uid: entry.get("base_sha256") for uid, entry in items.items()}
+        if not items or (base_hashes is not None and hashes != base_hashes):
+            raise ValueError("Community translation indexes disagree on their original revision")
+        base_hashes = hashes
+        bucketed: dict[str, set[str]] = {}
+        for uid, entry in items.items():
+            if (not matches(UUID, uid) or not active_article(manifest, uid)
+                    or not all(matches(HEX, entry.get(k)) for k in ("base_sha256", "body_sha256", "variant_sha256"))
+                    or not all(isinstance(entry.get(k), str) and entry[k].strip() for k in ("title", "summary"))):
+                raise ValueError("Community translation index includes invalid or inactive content")
+            bucketed.setdefault(uid[:2], set()).add(uid)
+        if set(shards) != set(bucketed):
+            raise ValueError("Community translation index has incomplete body shards")
+        for bucket, sha in sorted(shards.items()):
+            if not matches(BUCKET, bucket):
+                raise ValueError("Community translation index has an invalid shard identity")
+            body = read(bodies_path(language, bucket), language, sha)
+            if (body.get("schema") != BODIES_SCHEMA or body.get("bucket") != bucket
+                    or any(body.get(k) != v for k, v in generation.items()) or set(body["items"]) != bucketed[bucket]):
+                raise ValueError("Community translation body shard does not identify the indexed articles")
+            for uid, html in body["items"].items():
+                if not isinstance(html, str) or not html.strip() or digest(html.encode()) != items[uid]["body_sha256"]:
+                    raise ValueError("Community translated body differs from the indexed hash")
+    return inventory
 
 
 def validate_typed_fields(value: Any, *, post: bool = False) -> None:
@@ -185,6 +254,7 @@ def workshop_inventory(root: Path, key: bytes, base_url: str, budget: Verificati
 def verify_workshop_inventory(
     opener: urllib.request.OpenerDirector, base_url: str, commit: str,
     inventory: list[tuple[str, bytes]], attempts: int, backoff: float, budget: VerificationBudget,
+    *, kind: str = "Workshop",
 ) -> None:
     def one(asset: tuple[str, bytes]) -> None:
         path, expected = asset
@@ -200,12 +270,12 @@ def verify_workshop_inventory(
                         or response.headers.get("x-jsd-version", "").strip().lower() != commit
                         or response.headers.get("x-jsd-version-type", "").strip().lower() != "commit"
                     ):
-                        raise ValueError("Workshop exact immutable bytes or commit headers differ")
+                        raise ValueError(f"{kind} exact immutable bytes or commit headers differ")
                 budget.remaining()
                 return
             except (OSError, ValueError, urllib.error.URLError):
                 if attempt == attempts:
-                    raise ValueError("Workshop complete immutable inventory is unavailable") from None
+                    raise ValueError(f"{kind} complete immutable inventory is unavailable") from None
                 budget.pause(backoff * attempt)
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=WORKSHOP_WORKERS)
     futures = [pool.submit(one, asset) for asset in inventory]
@@ -310,6 +380,15 @@ def verify(
     budget = VerificationBudget(attempts, backoff) if workshop_root is not None else None
     inventory, workshop_count = workshop_inventory(workshop_root, workshop_key, base_url, budget) if workshop_root is not None else ([], 0)
     local_body, local_value = load_local_proof(proof_path)
+    locale_assets = locale_inventory(workshop_root, workshop_key, local_value, budget) if budget is not None else []
+    if locale_assets:
+        parent = "community/ko/index.json"
+        native_index = workshop_root / parent
+        matching = [path for relative, path in assets if relative == parent]
+        if any(path.resolve() != native_index.resolve() for path in matching):
+            raise ValueError("Community locale inventory must share the verified native index")
+        if not matching:
+            assets = [*assets, (parent, native_index)]
     url = base_url.strip().rstrip("/") + "/community/ko/generation-proof.json"
     opener = urllib.request.build_opener(NoRedirect())
     last_error = "unavailable"
@@ -338,12 +417,16 @@ def verify(
         immutable_bytes(opener, base_url, commit, relative_path, local_path, attempts, backoff, budget)
     if budget is not None:
         verify_workshop_inventory(opener, base_url, commit, inventory, attempts, backoff, budget)
+        if locale_assets:
+            verify_workshop_inventory(opener, base_url, commit, locale_assets, attempts, backoff, budget,
+                                      kind="Community locales")
     return {
         "status": "verified",
         "commit_sha": commit,
         "generation": local_value["generation"],
         "item_count": local_value["item_count"],
         "asset_count": len(assets),
+        **({"locale_complete": True, "locale_verified_objects": len(locale_assets)} if locale_assets else {}),
         **({"workshop_complete": True, "workshop_item_count": workshop_count,
             "workshop_verified_objects": len(inventory), "workshop_parallel_limit": WORKSHOP_WORKERS,
             "aggregate_budget_seconds": budget.seconds} if budget is not None else {}),
@@ -361,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
         metavar=("CDN_PATH", "LOCAL_PATH"),
         default=[],
     )
-    parser.add_argument("--workshop-root", type=Path, help="committed CDN root for complete Workshop verification")
+    parser.add_argument("--workshop-root", type=Path, help="committed CDN root for Workshop and Community locale verification")
     parser.add_argument("--attempts", type=int, default=6)
     parser.add_argument("--backoff-seconds", type=float, default=5.0)
     args = parser.parse_args(argv)
@@ -382,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
             workshop_root=args.workshop_root,
             workshop_key=workshop_key,
         )
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
         print(json.dumps({"status": "blocked", "error": str(exc)}, sort_keys=True), file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))

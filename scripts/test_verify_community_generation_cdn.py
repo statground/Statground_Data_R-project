@@ -151,8 +151,7 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
             'withdrawal_revision': 1, 'account_authority_revision': 2, 'category_authority_revision': 3,
         }))
         index = self.root / 'community/ko/index.json'
-        index.parent.mkdir(parents=True, exist_ok=True)
-        index.write_bytes(b'{"existing":"index"}')
+        self.write_document('community/ko/index.json', {'schema': GENERATION_MANIFEST_SCHEMA, 'items': {}})
         self.assets = [('community/ko/index.json', index),
                        ('community/ko/workshop/index.json', self.root / 'community/ko/workshop/index.json')]
         self.refresh_remote()
@@ -184,6 +183,45 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
         kwargs = {'workshop_root': self.root, 'workshop_key': self.key} if 'workshop_root' in inspect.signature(verifier.verify).parameters else {}
         with mock.patch.object(verifier.urllib.request, 'build_opener', return_value=opener or FakeOpener(self.remote, self.commit)):
             return verifier.verify(self.base, self.proof, self.assets, 1, 0, **kwargs)
+
+    def test_locale_generation_requires_each_exact_index_and_body_shard(self) -> None:
+        from community_locale_cdn import LOCALES, bodies_path, build_documents
+        from owned_publication import Blocked, canonical, digest
+
+        uid = 'b494a6e0-2428-241f-060a-d1bb814646d3'
+        proof = json.loads(self.proof.read_bytes())
+        item = {'uuid': uid, 'source': 'rcommunity', 'category_url': 'rcommunity', 'source_id': 'community:test'}
+        manifest = {**proof, 'schema': GENERATION_MANIFEST_SCHEMA, 'items': {uid: item}}
+        variants = {locale: {'title': f'Title {locale}', 'summary': f'Summary {locale}', 'body_markdown': 'Body'}
+                    for locale in LOCALES}
+        hashes = {uid: {locale: digest(canonical(fields)) for locale, fields in variants.items()}}
+        article = {'uuid': uid, 'source_id': item['source_id'], 'base_sha256': 'd' * 64,
+                   'locales': {'variants': variants}}
+        html = {uid: {locale: f'<p>Body {locale}</p>' for locale in LOCALES}}
+        with self.assertRaisesRegex(Blocked, 'community_locale_export_parent'):
+            build_documents({**manifest, 'items': {}}, [article], html, hashes)
+        indexes, documents = build_documents(manifest, [article], html, hashes)
+        self.assertEqual(set(indexes), LOCALES)
+        self.assertEqual(len(documents), 46)
+        self.write_document('community/ko/index.json', {**manifest, 'locale_indexes': indexes})
+        for path, (locale, document) in documents.items():
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(encrypt_document(document, self.key, path, locale, '')))
+        self.refresh_remote()
+        self.assertEqual(self.run_verify()['locale_verified_objects'], 46)
+
+        path = bodies_path('uk', uid[:2])
+        corrupt = dict(self.remote)
+        corrupt[self.base + '/' + path] += b' '
+        with self.assertRaisesRegex(ValueError, 'Community locales complete immutable inventory'):
+            self.run_verify(FakeOpener(corrupt, self.commit))
+
+        language, shard = documents[path]
+        altered = {**shard, 'items': {uid: '<p>Updated after TEST</p>'}}
+        (self.root / path).write_text(json.dumps(encrypt_document(altered, self.key, path, language, '')))
+        with self.assertRaisesRegex(ValueError, 'translations do not match their index hash'):
+            self.run_verify()
 
     def test_index_success_cannot_hide_missing_unchanged_detail(self) -> None:
         import urllib.error

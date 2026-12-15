@@ -123,6 +123,7 @@ def main() -> int:
         "--generation-rows-file", type=Path,
         help="owner-only exact public-serving JSONEachRow output from the SQL publisher principal",
     )
+    parser.add_argument("--locale-input", type=Path, help="owner-only input for signed and verified Community translations")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -143,7 +144,8 @@ def main() -> int:
         candidate_receipt = load_candidate_json(args.candidate_receipt, 64 * 1024)
         candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
     else:
-        if args.candidate_receipt or args.candidate_projection or args.generation_rows_file or args.require_editorial_workshop:
+        if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
+                or args.require_editorial_workshop or args.locale_input):
             raise SystemExit("candidate evidence requires --generation")
         candidate_receipt = None
         candidate_projection = None
@@ -355,6 +357,24 @@ def main() -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "items": manifest_items,
         }
+    locale_documents = {}
+    locale_result = {}
+    if args.locale_input:
+        from community_locale_cdn import qualified_documents
+        from owned_publication import Blocked
+
+        settings = load_candidate_json(args.locale_input, 64 * 1024, owner_only=True)
+        try:
+            indexes, locale_documents, locale_proof = qualified_documents(settings, manifest)
+        except Blocked as exc:
+            raise SystemExit(f"Community locale export blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Community locale export input or evidence is invalid") from None
+        manifest["locale_indexes"] = indexes
+        locale_result = {"locale_artifact_count": len(locale_documents), "locale_count": len(indexes),
+                         "locale_article_count": len(locale_proof["article_locale_sha256"]),
+                         "locale_test_job_id": locale_proof["test_job_id"],
+                         "locale_candidate_sha256": locale_proof["candidate_sha256"]}
     workshop_manifest = {
         "schema": WORKSHOP_MANIFEST_SCHEMA,
         "language": language,
@@ -379,12 +399,16 @@ def main() -> int:
         if generation_proof is not None:
             dry_result.update(generation_export_result(generation_proof))
         dry_result.update(workshop_export_result(workshop_proof))
+        dry_result.update(locale_result)
         print(json.dumps(dry_result, ensure_ascii=False))
         return 0
 
     for uuid, (rel_path, payload) in payloads.items():
         encrypted = encrypt_document(payload, key, rel_path, language, encrypted_doc_uuid(payload, uuid))
         write_json_atomic(cdn_root / rel_path, encrypted)
+
+    for path, (locale, document) in locale_documents.items():
+        write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
 
     manifest_path = f"community/{language}/index.json"
     encrypted_manifest = encrypt_document(manifest, key, manifest_path, language, "")
@@ -409,6 +433,7 @@ def main() -> int:
         duplicate_count,
     )
     result["pruned_payloads"] = pruned_payloads
+    result.update(locale_result)
     if generation_proof is not None:
         result.update(generation_export_result(generation_proof))
     result.update(workshop_export_result(workshop_proof))
