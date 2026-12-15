@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import shlex
+import tarfile
 import time
 import types
 import tempfile
@@ -303,7 +304,7 @@ class SourceSelectedDispatch(unittest.TestCase):
                     with self.assertRaises(M.RuntimeInputError): M.workflow_source_selection()
                 self.assertFalse(marker.exists())
 
-    def test_native_validation_checks_real_git_source_and_sealed_fixture(self):
+    def test_native_validation_and_preflight_use_real_git_source_and_sealed_fixture(self):
         with self.repository() as (root, materializer, workflow, selector, git):
             base = git("rev-parse", "HEAD")
             git("remote", "add", "origin", f"git@github.com:{M.DATA_REPOSITORY}.git")
@@ -349,14 +350,78 @@ class SourceSelectedDispatch(unittest.TestCase):
                 return metadata
 
             args = ["--native-owner", "--source-sha", child, "--sql-sha", M.SQL_SHA, "--validate-inputs"]
+            candidate = root / "cdn-proof.json"
+            candidate_body = b'{"fixture":"candidate"}'
+            M.write_owner_only(candidate, candidate_body)
+            candidate_hash = hashlib.sha256(candidate_body).hexdigest()
+            archive = root / "client.tgz"
+            binary = b"inert synthetic executable"
+            with tarfile.open(archive, "w:gz") as package:
+                member = tarfile.TarInfo(M.NATIVE_CLIENT_MEMBER)
+                member.size = len(binary)
+                package.addfile(member, io.BytesIO(binary))
+            archive.chmod(0o600)
+            generation = "2026-10-22 10:00:00.000001"
+            parent = "2026-10-22 09:00:00.000001"
+            native_args = ["native-preflight", "--source-sha", child, "--runner-temp", str(root),
+                           "--generation", generation, "--expected-parent-generation", parent,
+                           "--cdn-commit", "a" * 40, "--cdn-proof", str(candidate),
+                           "--cdn-proof-sha256", candidate_hash, "--client-archive", str(archive)]
+            served_parent = parent
+
+            def run_preflight(argv, *, recheck):
+                self.assertEqual(argv[0], "preflight")
+                self.assertNotIn("--recover-orphan-lease", argv)
+                self.assertNotIn("--prelease-runtime-proof-bundle", argv)
+                self.assertTrue(recheck())
+                local_proof = Path(argv[argv.index("--cdn-proof") + 1])
+                self.assertEqual(local_proof.read_bytes(), candidate_body)
+                local_binary = Path(argv[argv.index("--clickhouse-client") + 1])
+                self.assertEqual(local_binary.read_bytes(), binary)
+                self.assertEqual(stat.S_IMODE(local_binary.stat().st_mode), 0o700)
+                self.assertEqual(argv[argv.index("--cdn-base-url") + 1],
+                                 "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + "a" * 40)
+                self.assertEqual([argv[index + 1].split("=", 1)[0] for index, flag in enumerate(argv) if flag == "--endpoint"],
+                                 list(M.ENDPOINTS))
+                print(json.dumps({"status": "preflight_pass", "generation": generation, "current_generation": served_parent,
+                                  "reader_count": len(inventory["readers"]), "orphan_bootstrap_ready": False}))
+                return 0
+
             with (mock.patch.object(M, "__file__", str(materializer)), mock.patch.object(M, "OWNER_INPUT_DIR", owner),
                   mock.patch.object(P, "__file__", str(materializer.with_name("webr_community_prelease_runtime_proof.py"))),
                   mock.patch.object(Path, "lstat", autospec=True, side_effect=fixture_lstat),
                   mock.patch.dict(os.environ, {"PATH": os.defpath}, clear=True),
-                  contextlib.redirect_stdout(io.StringIO()) as output):
+                  mock.patch.object(M, "invoke_checked_sql_publisher", side_effect=run_preflight) as publisher,
+                  mock.patch.object(M, "NATIVE_CLIENT_ARCHIVE_SHA512", hashlib.sha512(archive.read_bytes()).hexdigest()),
+                  contextlib.redirect_stdout(io.StringIO()) as output,
+                  contextlib.redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(M.main(args), 0)
-            self.assertEqual(json.loads(output.getvalue()), {"status": "validated", "endpoint_count": 4, "reader_count": 2})
+                self.assertEqual(M.main(native_args), 0, errors.getvalue())
+                served_parent = generation
+                self.assertEqual(M.main(native_args), 2)
+                self.assertIn("serving parent differs", errors.getvalue())
+                candidate.write_bytes(b"candidate substituted")
+                self.assertEqual(M.main(native_args), 2)
+                self.assertIn("CDN proof differs", errors.getvalue())
+                candidate.write_bytes(candidate_body)
+                archive.write_bytes(b"different archive")
+                self.assertEqual(M.main(native_args), 2)
+                self.assertIn("client package differs", errors.getvalue())
+                self.assertEqual(publisher.call_count, 2)
+            validated, receipt = map(json.loads, output.getvalue().splitlines())
+            self.assertEqual(validated, {"status": "validated", "endpoint_count": 4, "reader_count": 2})
+            self.assertEqual(receipt, {"status": "preflight_pass", "source_sha": child, "sql_sha": M.SQL_SHA,
+                                       "bundle_sha256": proof_sha, "generation": generation, "current_generation": parent,
+                                       "cdn_commit": "a" * 40, "cdn_proof_sha256": candidate_hash, "reader_count": 2})
+            self.assertFalse(list(root.glob("community-preflight-*")))
             self.assertNotIn("dummy-not-operational", output.getvalue())
+
+    def test_native_preflight_client_uses_the_existing_workflow_package(self):
+        workflow = Path(M.__file__).resolve().parents[1] / ".github/workflows/r-project-all.yml"
+        contents = workflow.read_text()
+        self.assertIn(f"CLICKHOUSE_COMMON_STATIC_SHA512: {M.NATIVE_CLIENT_ARCHIVE_SHA512}", contents)
+        version = M.NATIVE_CLIENT_MEMBER.split("/", 1)[0].removeprefix("clickhouse-common-static-")
+        self.assertIn(f"CLICKHOUSE_CLIENT_VERSION: {version}\n", contents)
 
     def test_none_preserves_legacy_argv_but_cannot_enter_prelease(self):
         argv = ["publish", "--generation", "synthetic-fixture"]
@@ -434,7 +499,7 @@ class SourceSelectedDispatch(unittest.TestCase):
                     "--cdn-base-url", "https://cdn.jsdelivr.net/gh/statground/Statground_CDN@" + "a" * 40,
                     "--reader-inventory", str(runtime / "reader-inventory.json"), "--reader-timeout-seconds", "90"]
             for endpoint in M.ENDPOINTS: args.extend(("--endpoint", endpoint + "=" + str(runtime / "endpoints" / (endpoint + ".xml"))))
-            observed, selections = [], []
+            observed, selections, reader_probes = [], [], []
             def execute(code, namespace):
                 builtins.exec(code, namespace)
                 if namespace.get("__name__") == names[1]:
@@ -452,6 +517,17 @@ class SourceSelectedDispatch(unittest.TestCase):
                         observed.append(arguments)
                         return {"status": "synthetic_inert_publish_boundary"}
                     namespace["Publisher"].publish = inert_publish
+                    namespace["Publisher"].preflight = lambda publisher, *arguments: (
+                        types.SimpleNamespace(row_count=3, visible_row_count=2), {},
+                        types.SimpleNamespace(generation_id="2026-10-21 00:00:00.000001", fence_token=10),
+                    )
+                    namespace["Publisher"].prove_reader_inventory = lambda publisher, inventory: ("inventory-id", "a" * 64)
+
+                    def inert_readers(publisher, inventory):
+                        reader_probes.append(len(inventory.readers))
+                        return [types.SimpleNamespace(phase="steady") for _ in inventory.readers]
+
+                    namespace["Publisher"].discover_readers = inert_readers
             previous = {name: sys.modules.get(name) for name in names}
             with mock.patch.object(M, "__file__", str(materializer)), mock.patch.object(M, "SQL_SHA", sql_sha), \
                  mock.patch.object(M, "workflow_source_selection", return_value=selected), \
@@ -461,6 +537,14 @@ class SourceSelectedDispatch(unittest.TestCase):
                 self.assertEqual(M.invoke_source_selected_publisher(args), 0)
                 self.assertEqual(len(observed), 1)
                 self.assertEqual(selections, [selected, selected])
+                self.assertEqual({name: sys.modules.get(name) for name in names}, previous)
+                with contextlib.redirect_stdout(io.StringIO()) as preflight_output:
+                    self.assertEqual(M.invoke_checked_sql_publisher(["preflight", *args[1:]], recheck=lambda: True), 0)
+                preflight_receipt = json.loads(preflight_output.getvalue())
+                self.assertEqual(preflight_receipt["status"], "preflight_pass")
+                self.assertFalse(preflight_receipt["orphan_bootstrap_ready"])
+                self.assertEqual(reader_probes, [2])
+                self.assertEqual(len(observed), 1)
                 self.assertEqual({name: sys.modules.get(name) for name in names}, previous)
                 parser_path = sql_directory / (names[0] + ".py")
                 parser_path.write_bytes(sources[names[0]] + b"\n# uncommitted fixture mutation\n")
