@@ -1,7 +1,11 @@
 import contextlib
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -244,7 +248,9 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertIn("prelease_sha256", postflight.read_record(intent / "intent.json")[0])
         self.runtime.rename(self.runtime.with_name("lost-runtime"))
         with patch.object(postflight, "readback", return_value=PROOF) as readback:
+            recovered = postflight.retry_latest_publication(self.journal)
             result = postflight.resume_publication_readback(intent)
+            self.assertEqual(recovered, {**result, "unknown_outcomes": 0})
             self.assertEqual(postflight.resume_publication_readback(intent), result)
         readback.assert_called_once()
         self.assertEqual(result["transition_id"], TRANSITION)
@@ -261,7 +267,82 @@ class EditorialReleaseTests(unittest.TestCase):
         intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
         with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
             postflight.resume_publication_readback(intent)
+        self.assertEqual(postflight.retry_latest_publication(self.journal),
+                         {"status": "no_released_publication", "unknown_outcomes": 1})
         publish.assert_called_once_with()
+
+    def test_signed_workflow_readback_binds_the_same_durable_receipt_as_recovery(self):
+        self.ready_for_publication()
+
+        def publisher_receipt():
+            print(json.dumps(self.receipt))
+            return 0
+
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(self.run_candidate(publisher_receipt), 0)
+        runtime_receipt = self.runtime / "community-publish-receipt.json"
+        write_owner_only(runtime_receipt, stdout.getvalue().encode("utf-8"))
+        with patch.object(postflight, "readback", return_value=PROOF) as readback:
+            first = postflight.released(self.runtime, self.journal)
+            second = postflight.retry_latest_publication(self.journal)
+        self.assertEqual(first["native_receipt_sha256"], digest(canonical(self.receipt)))
+        self.assertEqual(second, {**first, "unknown_outcomes": 0})
+        readback.assert_called_once()
+        cli = subprocess.run(
+            [sys.executable, "-EsB", postflight.__file__, "retry-latest-publication", "--journal", str(self.journal)],
+            env={"PATH": os.defpath}, capture_output=True, check=True, timeout=8,
+        )
+        self.assertEqual(json.loads(cli.stdout)["native_receipt_sha256"], first["native_receipt_sha256"])
+
+        changed = {**self.receipt, "fence_token": self.receipt["fence_token"] + 1}
+        runtime_receipt.write_bytes(canonical(changed))
+        with self.assertRaisesRegex(Blocked, "native_receipt_changed"):
+            postflight.released(self.runtime, self.journal)
+
+    def journal_candidate(self, candidate, fence=None, transition=TRANSITION):
+        plan = {**self.plan, "journal": postflight.journal_identity(self.journal, create=True)}
+        identity = {"parent_authority": "f" * 64, "candidates": {"covers": candidate * 64}}
+        path = self.journal / postflight.PUBLICATION_INTENTS / digest(canonical(identity))
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.mkdir(mode=0o700)
+        intent = {"schema": postflight.PUBLICATION_INTENT_SCHEMA, "identity": identity, "plan": plan}
+        write_owner_only(path / "intent.json", canonical(intent))
+        if fence is not None:
+            receipt = {**self.receipt, "fence_token": fence, "transition_id": transition}
+            write_owner_only(path / postflight.NATIVE_RECEIPT, canonical(receipt))
+        return path
+
+    def test_recovery_checks_only_the_latest_confirmed_release_and_counts_unknown_outcomes(self):
+        self.journal_candidate("a", 12, ACK)
+        self.journal_candidate("b", 9)
+        self.journal_candidate("c")
+        with patch.object(postflight, "readback", return_value=PROOF) as readback:
+            result = postflight.retry_latest_publication(self.journal)
+            self.assertEqual(postflight.retry_latest_publication(self.journal), result)
+        self.assertEqual(result["transition_id"], ACK)
+        self.assertEqual(result["unknown_outcomes"], 1)
+        readback.assert_called_once()
+        self.assertFalse((self.journal / TRANSITION).exists())
+
+    def test_recovery_rejects_conflicting_newest_receipts_before_readback(self):
+        self.journal_candidate("a", 12, ACK)
+        self.journal_candidate("b", 12)
+        with patch.object(postflight, "readback") as readback:
+            with self.assertRaisesRegex(Blocked, "native_fence_conflict"):
+                postflight.retry_latest_publication(self.journal)
+        readback.assert_not_called()
+
+    def test_scheduled_readback_does_not_report_failure_while_verification_is_running(self):
+        self.journal_candidate("a", 12)
+        checkpoint = self.journal / TRANSITION
+        checkpoint.mkdir(mode=0o700)
+        lock_path = checkpoint / "verify.lock"
+        write_owner_only(lock_path, b"")
+        with lock_path.open("r+b") as lock, patch.object(postflight, "readback") as readback:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(postflight.retry_latest_publication(self.journal),
+                             {"status": "verification_in_progress", "unknown_outcomes": 0})
+        readback.assert_not_called()
 
     def test_signed_publication_rejects_duplicate_generation_operands_before_opening_intent(self):
         self.signed_prepared()

@@ -271,6 +271,15 @@ def required_prelease(runtime, plan, plan_sha, parent_generation, source_sha, bu
     return receipt_sha
 
 
+def signed_intent_path(journal, plan, export):
+    candidates = export["editorial_packet_candidate_sha256"]
+    if (set(candidates) != set(plan["batches"]) or not candidates
+            or not all(matches(HEX, value) for value in candidates.values())):
+        raise Blocked("community_publication_intent_candidates")
+    identity = {"parent_authority": plan["staging"]["parent_authority"], "candidates": candidates}
+    return journal / PUBLICATION_INTENTS / digest(canonical(identity)), identity
+
+
 def run_signed_publication(runtime, argv, publish, *, source_sha, bundle_sha256):
     """Retain one native release receipt across transient publisher runtimes."""
     export_path = runtime / "community-export.json"
@@ -286,19 +295,15 @@ def run_signed_publication(runtime, argv, publish, *, source_sha, bundle_sha256)
         return publish()
     plan, plan_sha = read_record(plan_path)
     cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
-    binding = check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
+    check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     signed_publication_operands(argv, plan)
     journal = Path(plan["journal"]["path"])
     if journal_identity(journal) != plan["journal"]:
         raise Blocked("community_postflight_journal_changed")
-    candidates = export["editorial_packet_candidate_sha256"]
-    if (set(candidates) != set(plan["batches"]) or not candidates
-            or not all(matches(HEX, value) for value in candidates.values())):
-        raise Blocked("community_publication_intent_candidates")
-    identity = {"parent_authority": binding["parent_authority"], "candidates": candidates}
-    requests = journal / PUBLICATION_INTENTS
+    root, identity = signed_intent_path(journal, plan, export)
+    requests = root.parent
     requests.mkdir(mode=0o700, exist_ok=True)
-    root = private_path(requests, directory=True) / digest(canonical(identity))
+    private_path(requests, directory=True)
     root.mkdir(mode=0o700, exist_ok=True)
     private_path(root, directory=True)
     intent = {"schema": PUBLICATION_INTENT_SCHEMA, "identity": identity, "plan": plan}
@@ -339,7 +344,7 @@ def run_signed_publication(runtime, argv, publish, *, source_sha, bundle_sha256)
         os.close(lock)
 
 
-def resume_publication_readback(intent_path):
+def resume_publication_readback(intent_path, *, expected_release=None):
     root = private_path(editorial_path(intent_path), directory=True)
     intent, _ = read_record(root / "intent.json")
     if intent.get("schema") != PUBLICATION_INTENT_SCHEMA or digest(canonical(intent["identity"])) != root.name:
@@ -351,7 +356,49 @@ def resume_publication_readback(intent_path):
     if not (root / NATIVE_RECEIPT).exists():
         raise Blocked("community_publication_outcome_unknown")
     receipt, receipt_sha = read_record(root / NATIVE_RECEIPT)
+    if expected_release is not None and expected_release != (plan, receipt):
+        raise Blocked("community_postflight_native_receipt_changed")
     return confirm_release_readback(journal, plan, receipt, receipt_sha)
+
+
+def retry_latest_publication(journal):
+    """Resume the latest confirmed release using only the durable journal."""
+    journal = Path(journal_identity(journal)["path"])
+    intents = journal / PUBLICATION_INTENTS
+    if not intents.exists():
+        return {"status": "no_released_publication", "unknown_outcomes": 0}
+    private_path(intents, directory=True)
+    latest, latest_fence = None, 0
+    conflicting_fence = False
+    unknown = 0
+    for path in intents.iterdir():
+        if not matches(HEX, path.name):
+            continue
+        private_path(path, directory=True)
+        try:
+            receipt, _ = read_record(path / NATIVE_RECEIPT)
+        except FileNotFoundError:
+            unknown += int((path / "intent.json").exists())
+            continue
+        fence = receipt.get("fence_token") if isinstance(receipt, dict) else None
+        if type(fence) is not int or fence <= 0 or receipt.get("status") not in {"released", "already_released"}:
+            raise Blocked("community_postflight_native_receipt_invalid")
+        if fence > latest_fence:
+            latest, latest_fence = path, fence
+            conflicting_fence = False
+        elif fence == latest_fence:
+            conflicting_fence = True
+    if conflicting_fence:
+        raise Blocked("community_postflight_native_fence_conflict")
+    if latest is None:
+        return {"status": "no_released_publication", "unknown_outcomes": unknown}
+    try:
+        report = resume_publication_readback(latest)
+    except Blocked as exc:
+        if str(exc) != "community_postflight_busy":
+            raise
+        report = {"status": "verification_in_progress"}
+    return {**report, "unknown_outcomes": unknown}
 
 
 def readback(plan, batch, transition, deadline):
@@ -469,6 +516,11 @@ def released(runtime, journal):
     if "staging" in plan:
         check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     receipt, checksum = read_settings(runtime / "community-publish-receipt.json")
+    if "staging" in plan:
+        if journal_identity(journal) != plan["journal"]:
+            raise Blocked("community_postflight_journal_changed")
+        intent, _ = signed_intent_path(journal, plan, export)
+        return resume_publication_readback(intent, expected_release=(plan, receipt))
     return confirm_release_readback(journal, plan, receipt, checksum)
 
 
@@ -504,6 +556,8 @@ def main():
     retry.add_argument("checkpoint", type=Path)
     retry_publication = sub.add_parser("retry-publication")
     retry_publication.add_argument("intent", type=Path)
+    retry_latest = sub.add_parser("retry-latest-publication")
+    retry_latest.add_argument("--journal", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.mode == "prepare":
@@ -518,6 +572,8 @@ def main():
             result = released(private_path(args.runtime_dir, directory=True), args.journal)
         elif args.mode == "retry-publication":
             result = resume_publication_readback(args.intent)
+        elif args.mode == "retry-latest-publication":
+            result = retry_latest_publication(args.journal)
         else:
             result = verify_checkpoint(args.checkpoint)
     except (Blocked, FallbackError) as exc:
