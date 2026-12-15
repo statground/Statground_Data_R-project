@@ -5,10 +5,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from community_editorial_handoff import read_handoff
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
+
+from community_editorial_handoff import TRANSFER_FILE, read_handoff, read_signed_transfer
 from community_locale_cdn import qualified_documents
 from materialize_community_publication_runtime import write_owner_only
 from owned_publication import Blocked, canonical, digest, strict_json
+from qualify_webr_community_locales import CANDIDATE_SCHEMA
 from qualify_webr_workshop_covers import qualify as qualify_covers
 import stage_webr_community_editorial_handoff as stage
 
@@ -26,10 +30,78 @@ class StageEditorialHandoffTests(unittest.TestCase):
         self.inputs = {kind: self.root / f"{kind}.json" for kind in ("locales", "covers")}
         self.checked = {}
         for kind in self.inputs:
-            candidate = {"expected_community_authority": PARENT, "fixture": kind}
+            candidate = {"schema": CANDIDATE_SCHEMA, "expected_community_authority": PARENT,
+                         "test_community_authority": "c" * 64, "editorial_source_revision": "d" * 40,
+                         "articles": [{"fixture": "locales"}] if kind == "locales" else [],
+                         "covers": [{"fixture": "covers"}] if kind == "covers" else []}
             settings = {"state": str(self.root), "selection": "r-community/queue/fixture.json",
                         "candidate": str(self.root / f"{kind}-original.json"), "test_job_id": "b" * 64}
-            self.checked[kind] = settings, SimpleNamespace(candidate=candidate, candidate_bytes=canonical(candidate))
+            self.checked[kind] = settings, SimpleNamespace(
+                candidate=candidate, candidate_bytes=canonical(candidate),
+                artifact=SimpleNamespace(zip_sha256="e" * 64, manifest_sha256="f" * 64),
+                request={"commit_sha": "d" * 40}, approval={"tools_commit": "1" * 40},
+                test_readback={"generation": "c" * 64},
+            )
+
+    def transfer(self):
+        key = Ed25519PrivateKey.generate()
+        signer = self.root / "fixture-signer"
+        receiver = self.root / "receiver"
+        receiver.mkdir(mode=0o700)
+        public_key = receiver / "trusted-key"
+        write_owner_only(signer, key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()))
+        write_owner_only(public_key, key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
+        with patch.object(stage, "checked_input", side_effect=lambda kind, path: self.checked[kind]):
+            first = stage.stage_signed_transfer(self.outbox, self.inputs, signer)
+            second = stage.stage_signed_transfer(self.outbox, self.inputs, signer)
+        delivered = receiver / first["packet_id"]
+        shutil.copytree(Path(first["packet"]), delivered)
+        return first, second, delivered, public_key
+
+    def test_signed_transfer_reuses_packet_and_needs_only_receiver_public_key(self):
+        first, second, delivered, public_key = self.transfer()
+        self.assertTrue(first["created"])
+        self.assertEqual(first, {**second, "created": True})
+        self.assertEqual({path.name for path in delivered.iterdir()},
+                         {TRANSFER_FILE, "locales-candidate.json", "covers-candidate.json"})
+        with patch.object(stage, "checked_input", side_effect=AssertionError("TEST state accessed")):
+            manifest, candidates, receipt = read_signed_transfer(delivered, public_key, PARENT)
+        self.assertEqual(first["receipt_sha256"], receipt)
+        self.assertEqual(candidates, {kind: checked[1].candidate_bytes for kind, checked in self.checked.items()})
+        self.assertEqual(manifest["inputs"]["locales"]["artifact_sha256"], "e" * 64)
+        self.assertNotIn(str(self.root).encode(), (delivered / TRANSFER_FILE).read_bytes())
+
+    def test_signed_transfer_refuses_stale_parent_setup_and_changed_candidate(self):
+        _, _, delivered, public_key = self.transfer()
+        with self.assertRaisesRegex(Blocked, "transfer_parent_changed"):
+            read_signed_transfer(delivered, public_key, "2" * 64)
+        with self.assertRaisesRegex(Blocked, "transfer_signature"):
+            read_signed_transfer(delivered, delivered / TRANSFER_FILE, PARENT)
+        (delivered / "locales-candidate.json").write_bytes(b'{"changed":true}')
+        with self.assertRaisesRegex(Blocked, "transfer_candidate_digest"):
+            read_signed_transfer(delivered, public_key, PARENT)
+
+    def test_signed_transfer_refuses_wrong_signer_and_changed_receipt(self):
+        _, _, delivered, public_key = self.transfer()
+        other = Ed25519PrivateKey.generate().public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        with self.assertRaisesRegex(Blocked, "transfer_signature"):
+            wrong_key = public_key.with_name("wrong-key")
+            write_owner_only(wrong_key, other)
+            read_signed_transfer(delivered, wrong_key, PARENT)
+        receipt_path = delivered / TRANSFER_FILE
+        receipt = strict_json(receipt_path.read_bytes())
+        receipt["manifest"]["inputs"]["locales"]["test_job_id"] = "3" * 64
+        receipt_path.write_bytes(canonical(receipt))
+        with self.assertRaisesRegex(Blocked, "transfer_signature"):
+            read_signed_transfer(delivered, public_key, PARENT)
+
+    def test_signed_transfer_refuses_to_reuse_test_receipt_signing_key(self):
+        receipt_key = self.root / "receipt.key"
+        write_owner_only(receipt_key, b"o" * 32)
+        with patch.object(stage, "checked_input", side_effect=lambda kind, path: self.checked[kind]):
+            with self.assertRaisesRegex(Blocked, "transfer_signer_scope"):
+                stage.stage_signed_transfer(self.outbox, self.inputs, receipt_key)
+        self.assertEqual(list(self.outbox.iterdir()), [])
 
     def test_same_inputs_reuse_one_immutable_packet_and_normal_publisher_reads_it(self):
         with patch.object(stage, "checked_input", side_effect=lambda kind, path: self.checked[kind]):

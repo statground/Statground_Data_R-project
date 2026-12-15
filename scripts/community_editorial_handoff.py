@@ -1,16 +1,20 @@
 """Select exact owner-verified editorial inputs for an existing native export."""
 
+import argparse
+import json
 import os
 from pathlib import Path
 import re
 import stat
 
-from materialize_community_publication_runtime import OWNER_INPUT_DIR
-from owned_publication import Blocked, HEX, digest, matches, private_path, strict_json
+from materialize_community_publication_runtime import OWNER_INPUT_DIR, RuntimeInputError, private_owner_bytes
+from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
 
 
 SCHEMA = "webr.r-community.editorial-export-handoff.v1"
 PACKET_SELECTION_SCHEMA = "webr.r-community.editorial-packet-selection.v1"
+SIGNED_TRANSFER_SCHEMA = "webr.r-community.editorial-signed-transfer.v1"
+TRANSFER_FILE = "editorial-transfer.json"
 INPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,120}[.]json")
 MAX_SETTINGS_BYTES = 64 * 1024
 
@@ -90,3 +94,78 @@ def read_handoff(path, authority):
     if candidate_hashes:
         report["editorial_packet_candidate_sha256"] = candidate_hashes
     return settings, report
+
+
+def read_signed_transfer(path, public_key, authority):
+    """Verify transferable TEST evidence in the receiving service's custody."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from qualify_webr_community_locales import CANDIDATE_SCHEMA, COMMIT, MAX_CANDIDATE, SELECTION
+
+    root = private_path(editorial_path(path), directory=True)
+    trusted_key = editorial_path(public_key)
+    envelope, receipt_sha = read_settings(root / TRANSFER_FILE)
+    if (trusted_key.is_relative_to(root) or set(envelope) != {"manifest", "signature"}
+            or not isinstance(envelope["signature"], str)
+            or not re.fullmatch(r"[a-f0-9]{128}", envelope["signature"])):
+        raise Blocked("community_transfer_signature")
+    manifest = envelope["manifest"]
+    body = canonical(manifest)
+    try:
+        key = Ed25519PublicKey.from_public_bytes(private_owner_bytes(trusted_key, 32))
+        key.verify(bytes.fromhex(envelope["signature"]), body)
+    except (InvalidSignature, ValueError):
+        raise Blocked("community_transfer_signature") from None
+    if (not isinstance(manifest, dict) or set(manifest) != {"schema", "expected_community_authority", "inputs"}
+            or manifest["schema"] != SIGNED_TRANSFER_SCHEMA or digest(body) != root.name):
+        raise Blocked("community_transfer_identity")
+    if not matches(HEX, authority) or manifest["expected_community_authority"] != authority:
+        raise Blocked("community_transfer_parent_changed")
+    inputs = manifest["inputs"]
+    if not isinstance(inputs, dict) or not inputs or set(inputs) - {"locales", "covers"}:
+        raise Blocked("community_transfer_selection")
+    if {item.name for item in root.iterdir()} != {TRANSFER_FILE, *(f"{kind}-candidate.json" for kind in inputs)}:
+        raise Blocked("community_transfer_files")
+
+    candidates = {}
+    for kind, entry in inputs.items():
+        hashes = {"candidate_sha256", "test_job_id", "artifact_sha256", "manifest_sha256", "test_authority"}
+        required = hashes | {"source_commit", "tools_commit", "selection"}
+        if (not isinstance(entry, dict) or set(entry) != required
+                or not all(matches(HEX, entry[field]) for field in hashes)
+                or not matches(COMMIT, entry["source_commit"]) or not matches(COMMIT, entry["tools_commit"])
+                or not matches(SELECTION, entry["selection"])):
+            raise Blocked("community_transfer_input_identity")
+        candidate_bytes = private_owner_bytes(root / f"{kind}-candidate.json", MAX_CANDIDATE)
+        if digest(candidate_bytes) != entry["candidate_sha256"]:
+            raise Blocked("community_transfer_candidate_digest")
+        candidate = strict_json(candidate_bytes)
+        if (not isinstance(candidate, dict) or candidate.get("schema") != CANDIDATE_SCHEMA
+                or candidate.get("expected_community_authority") != authority
+                or candidate.get("test_community_authority") != entry["test_authority"]
+                or candidate.get("editorial_source_revision") != entry["source_commit"]
+                or (bool(candidate.get("articles")), bool(candidate.get("covers"))) != (kind == "locales", kind == "covers")):
+            raise Blocked("community_transfer_candidate_binding")
+        candidates[kind] = candidate_bytes
+    return manifest, candidates, receipt_sha
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Verify a signed R Community transfer without the TEST state or signer.")
+    parser.add_argument("--packet", required=True, type=Path)
+    parser.add_argument("--public-key", required=True, type=Path)
+    parser.add_argument("--public-parent", required=True)
+    args = parser.parse_args()
+    try:
+        manifest, _, receipt_sha = read_signed_transfer(args.packet, args.public_key, args.public_parent)
+    except Blocked as exc:
+        parser.exit(1, f"{exc}\n")
+    except (OSError, TypeError, ValueError, RuntimeInputError):
+        parser.exit(1, "community_transfer_invalid\n")
+    print(json.dumps({"status": "transfer_verified", "packet_id": digest(canonical(manifest)),
+                      "receipt_sha256": receipt_sha, "public_parent": args.public_parent,
+                      "scopes": sorted(manifest["inputs"])}, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()
