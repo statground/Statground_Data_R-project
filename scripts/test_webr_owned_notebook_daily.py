@@ -50,15 +50,18 @@ class DailyNotebookTest(unittest.TestCase):
             other = {"id": "existing-other-id"}
             catalog.write_bytes(canonical({"schema": testgo.SCHEMA, "entries": [other]}))
             with (patch.object(testgo, "TARGET", catalog),
-                  patch.object(testgo, "inspect", return_value={"Health": {"Status": "healthy"}}),
-                  patch.object(testgo, "restart_and_verify") as restart,
-                  patch.object(testgo, "installed_sha", side_effect=lambda _: digest(catalog.read_bytes()))):
+                  patch.object(testgo, "inspect", return_value={
+                      "Health": {"Status": "healthy"}, "StartedAt": "same-process",
+                  }),
+                  patch.object(testgo, "verify_reader") as verify_reader,
+                  patch.object(testgo, "docker") as docker):
                 self.assertEqual(testgo.apply(config, dict(signed))["state"], "applied")
                 self.assertEqual(testgo.apply(config, dict(signed))["state"], "already_present")
                 with self.assertRaises(InvalidSignature):
                     testgo.apply(config, {**signed, "artifact_sha256": "d" * 64})
                 self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other, record])
-                restart.assert_called_once()
+                self.assertEqual(verify_reader.call_count, 2)
+                docker.assert_not_called()
 
     def test_pending_day_recovers_without_reopening_the_next_slot(self):
         config = {"repository_path": "/owner/source"}

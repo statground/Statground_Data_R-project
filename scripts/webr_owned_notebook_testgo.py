@@ -10,9 +10,10 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import time
-from urllib.request import urlopen
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from uuid import NAMESPACE_URL, uuid5
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
@@ -47,46 +48,52 @@ def inspect(config):
     return row["State"]
 
 
-def atomic_write(data, metadata):
-    descriptor, name = tempfile.mkstemp(prefix=".owner-notebook-", dir=TARGET.parent)
-    try:
-        with os.fdopen(descriptor, "wb") as stream:
-            os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
-            os.fchmod(stream.fileno(), stat.S_IMODE(metadata.st_mode))
-            stream.write(data)
+def write_catalog(data, expected):
+    descriptor = os.open(TARGET, os.O_RDWR | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "r+b") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        if stream.read(MAX_BYTES + 1) != expected:
+            raise RuntimeError("testgo catalog changed concurrently")
+        def replace(body):
+            stream.seek(0)
+            stream.write(body)
+            stream.truncate()
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(name, TARGET)
-        directory = os.open(TARGET.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    finally:
-        Path(name).unlink(missing_ok=True)
+            replace(data)
+        except OSError:
+            replace(expected)
+            raise
 
 
 def installed_sha(config):
     return docker("exec", config["container"], "sha256sum", TARGET_MOUNT).decode().split()[0]
 
 
-def restart_and_verify(config, expected):
-    docker("restart", "--time", "10", config["container"], timeout=35)
-    deadline = time.monotonic() + 60
+def verify_reader(config, started, expected, record):
+    identity = str(uuid5(NAMESPACE_URL, "https://github.com/statground/web-r_contents/notebooks/" + record["id"]))
+    path = f"/webr/notebook/view/{identity}/"
+    request = Request(ORIGIN + "/blank/ajax_board/get_article_list/",
+                      data=urlencode({"tag": "notebook", "page": 1, "page_size": 20}).encode(),
+                      headers={"Origin": ORIGIN, "X-Statground-Synthetic-Probe": "true"})
+    deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         try:
-            if inspect(config)["Health"]["Status"] == "healthy":
-                for path in ("/healthz", "/readyz", "/community/", "/workshop/"):
-                    with urlopen(ORIGIN + path, timeout=5) as response:
-                        if response.status != 200 or response.url != ORIGIN + path:
-                            raise RuntimeError("testgo route is not ready")
-                if installed_sha(config) != expected:
-                    raise RuntimeError("testgo bound catalog differs")
-                return
-        except (OSError, RuntimeError, subprocess.SubprocessError):
+            state = inspect(config)
+            if state["StartedAt"] != started:
+                raise RuntimeError("testgo reader restarted during catalog verification")
+            if state["Health"]["Status"] == "healthy" and installed_sha(config) == expected:
+                with urlopen(request, timeout=5) as response:
+                    listing = json.load(response)
+                if (not any(listing.get(field) for field in ("pending", "partial", "partial_sections"))
+                        and sum(item.get("url") == path and item.get("title") == record["title"]
+                                for item in listing["list"].values()) == 1):
+                    return
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             pass
-        time.sleep(2)
-    raise RuntimeError("testgo reader failed verification")
+        time.sleep(1)
+    raise RuntimeError("testgo did not reload the mounted catalog")
 
 
 def candidate(config, envelope):
@@ -111,10 +118,10 @@ def apply(config, envelope):
     slug, record = candidate(config, envelope)
     with (TARGET.parent / "owned-test-editorial.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if inspect(config)["Health"]["Status"] != "healthy":
+        state = inspect(config)
+        if state["Health"]["Status"] != "healthy":
             raise RuntimeError("testgo reader is not ready for staging")
-        metadata = TARGET.lstat()
-        if not stat.S_ISREG(metadata.st_mode):
+        if not stat.S_ISREG(TARGET.lstat().st_mode):
             raise RuntimeError("testgo catalog type changed")
         before = TARGET.read_bytes()
         catalog = json.loads(before)
@@ -122,30 +129,26 @@ def apply(config, envelope):
             raise ValueError("invalid installed testgo catalog")
         existing = [row for row in catalog["entries"] if row["id"] == slug]
         backup = TARGET.parent / (slug + ".owned-testgo-before.json")
-        if existing and (existing != [record] or installed_sha(config) != digest(before)):
-            if existing != [record] or not backup.is_file():
-                raise ValueError("testgo candidate requires reconciliation")
-        elif existing:
-            return {"state": "already_present", "id": slug, "sha256": digest(before)}
+        if existing and existing != [record]:
+            raise ValueError("testgo candidate requires reconciliation")
         if existing:
-            updated, before = before, backup.read_bytes()
-        else:
-            updated = canonical({**catalog, "entries": catalog["entries"] + [record]})
-            if len(updated) > MAX_BYTES:
-                raise ValueError("testgo catalog size limit")
-            if backup.exists() and backup.read_bytes() != before:
-                raise ValueError("testgo rollback baseline changed")
-            if not backup.exists():
-                with backup.open("xb") as out:
-                    out.write(before)
-                    out.flush()
-                    os.fsync(out.fileno())
-            atomic_write(updated, metadata)
+            verify_reader(config, state["StartedAt"], digest(before), record)
+            return {"state": "already_present", "id": slug, "sha256": digest(before)}
+        updated = canonical({**catalog, "entries": catalog["entries"] + [record]})
+        if len(updated) > MAX_BYTES:
+            raise ValueError("testgo catalog size limit")
+        if backup.exists() and backup.read_bytes() != before:
+            raise ValueError("testgo rollback baseline changed")
+        if not backup.exists():
+            with backup.open("xb") as out:
+                out.write(before)
+                out.flush()
+                os.fsync(out.fileno())
+        write_catalog(updated, before)
         try:
-            restart_and_verify(config, digest(updated))
+            verify_reader(config, state["StartedAt"], digest(updated), record)
         except (OSError, RuntimeError, subprocess.SubprocessError):
-            atomic_write(before, metadata)
-            restart_and_verify(config, digest(before))
+            write_catalog(before, updated)
             raise
         return {"state": "applied", "id": slug, "sha256": digest(updated)}
 
