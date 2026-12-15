@@ -8,7 +8,7 @@ from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 
-from community_editorial_handoff import TRANSFER_FILE, read_handoff, read_signed_transfer
+from community_editorial_handoff import TRANSFER_FILE, TRANSFER_SELECTION_SCHEMA, read_handoff, read_signed_transfer
 from community_locale_cdn import qualified_documents
 from materialize_community_publication_runtime import write_owner_only
 from owned_publication import Blocked, canonical, digest, strict_json
@@ -43,7 +43,7 @@ class StageEditorialHandoffTests(unittest.TestCase):
                 test_readback={"generation": "c" * 64},
             )
 
-    def transfer(self):
+    def transfer(self, inputs=None):
         key = Ed25519PrivateKey.generate()
         signer = self.root / "fixture-signer"
         receiver = self.root / "receiver"
@@ -52,9 +52,9 @@ class StageEditorialHandoffTests(unittest.TestCase):
         write_owner_only(signer, key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()))
         write_owner_only(public_key, key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
         with patch.object(stage, "checked_input", side_effect=lambda kind, path: self.checked[kind]):
-            first = stage.stage_signed_transfer(self.outbox, self.inputs, signer)
-            second = stage.stage_signed_transfer(self.outbox, self.inputs, signer)
-        delivered = receiver / first["packet_id"]
+            first = stage.stage_signed_transfer(self.outbox, inputs or self.inputs, signer)
+            second = stage.stage_signed_transfer(self.outbox, inputs or self.inputs, signer)
+        delivered = receiver / "outbox" / first["packet_id"]
         shutil.copytree(Path(first["packet"]), delivered)
         return first, second, delivered, public_key
 
@@ -102,6 +102,39 @@ class StageEditorialHandoffTests(unittest.TestCase):
             with self.assertRaisesRegex(Blocked, "transfer_signer_scope"):
                 stage.stage_signed_transfer(self.outbox, self.inputs, receipt_key)
         self.assertEqual(list(self.outbox.iterdir()), [])
+
+    def test_signed_selection_keeps_existing_handoff_gate_and_proves_fresh_testgo_authority(self):
+        _, reviewed = self.checked["covers"]
+        review = {"commit_sha": "2" * 40, "job_id": "3" * 64, "artifact_sha256": "4" * 64}
+        selection = {"community_uuids": [], "existing_workshop_cover_ids": ["rconf-user-2004"],
+                     "excluded_unverified_community_uuids": [], "owner_review": review,
+                     "review_commit": review["commit_sha"], "review_artifact_id": "owner:" + review["job_id"],
+                     "scope": "TEST only; validated content selection for the owner publisher, not a native deployment trigger or acknowledgment"}
+        raw = canonical(selection)
+        reviewed.candidate.update(owner_review=review, review_commit=review["commit_sha"],
+                                  review_artifact_id=selection["review_artifact_id"], selection_sha256=digest(raw),
+                                  covers=[{"slug": "rconf-user-2004"}], test_article_locale_sha256={})
+        reviewed.candidate_bytes = canonical(reviewed.candidate)
+        first, _, delivered, incoming_key = self.transfer({"covers": self.inputs["covers"]})
+        root = delivered.parent.parent
+        write_owner_only(root / "transfer-public-key", incoming_key.read_bytes())
+        (root / "source").mkdir(mode=0o700)
+        config = root / "editorial-handoff.json"
+        write_owner_only(config, canonical({"schema": TRANSFER_SELECTION_SCHEMA, "packet_id": first["packet_id"],
+                                           "receipt_sha256": first["receipt_sha256"]}))
+        with (patch("owned_publication_workers.exact_repo"), patch("owned_publication_workers.git"),
+              patch("owned_publication_workers.source_file", return_value=raw),
+              patch("owned_publication_workers.verify_community_selection", return_value={"generation": "c" * 64}) as check):
+            accepted, report = read_handoff(config, PARENT)
+            self.assertEqual(report["editorial_handoff_status"], "selected")
+            self.assertEqual(report["editorial_transfer_receipt_sha256"], first["receipt_sha256"])
+            accepted["covers"].verify_testgo()
+            check.assert_called_once_with(root / "source", "d" * 40, "1" * 40, selection, {},
+                                          ["rconf-user-2004"], selected_only=True)
+            check.return_value = {"generation": "5" * 64}
+            with self.assertRaisesRegex(Blocked, "transfer_testgo_authority_changed"):
+                accepted["covers"].verify_testgo()
+        self.assertEqual(read_handoff(config, "6" * 64)[0], {})
 
     def test_same_inputs_reuse_one_immutable_packet_and_normal_publisher_reads_it(self):
         with patch.object(stage, "checked_input", side_effect=lambda kind, path: self.checked[kind]):

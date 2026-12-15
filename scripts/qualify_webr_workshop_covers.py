@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from community_editorial_handoff import SignedEditorialInput
 from community_workshop_cover_assets import WORKSHOP_COVER_DIR, validate_cover
 from owned_publication import Blocked, HEX, digest, matches, private_path, strict_json
 from owned_publication_workers import command, community_input, exact_repo, git, source_file, verify_community
@@ -33,13 +34,20 @@ def public_cover_parents(repo, tools_revision, covers, parent):
 def cover_assets(repo, revision, review_revision, covers, test_artifact, review_artifact):
     tested = strict_json(test_artifact.files()["community-cover-digests.json"])
     reviewed = strict_json(review_artifact.files()["community-cover-digests.json"])
+    for cover in covers:
+        descriptor = {"workshop_uuid": cover["uuid"], "sha256": cover["sha256"]}
+        if tested.get(cover["slug"]) != descriptor or reviewed.get(cover["slug"]) != descriptor:
+            raise Blocked("workshop_cover_review_digest")
+    return committed_cover_assets(repo, revision, review_revision, covers)
+
+
+def committed_cover_assets(repo, revision, review_revision, covers):
     images = {}
     used_bytes = 0
     for cover in covers:
         slug, uuid, checksum = cover["slug"], cover["uuid"], cover["sha256"]
         path = f"r-community/workshop-artwork/{slug}"
-        descriptor = {"workshop_uuid": uuid, "sha256": checksum}
-        if (not matches(HEX, checksum) or tested.get(slug) != descriptor or reviewed.get(slug) != descriptor
+        if (not matches(HEX, checksum)
                 or cover["source_path"] != path + "/cover.webp" or cover["mime_type"] != "image/webp"):
             raise Blocked("workshop_cover_review_digest")
         metadata = source_file(repo, revision, path + "/cover.json")
@@ -121,6 +129,17 @@ def reviewed_cover_candidate(settings, *, expected_candidate_sha256=None):
 
 
 def qualify(settings, *, expected_candidate_sha256=None):
+    if isinstance(settings, SignedEditorialInput):
+        if settings.entry["candidate_sha256"] != expected_candidate_sha256:
+            raise Blocked("community_editorial_packet_candidate_digest")
+        settings.verify_testgo()
+        covers = settings.candidate["covers"]
+        parent = settings.candidate["expected_community_authority"]
+        images = committed_cover_assets(settings.repo, settings.entry["source_commit"],
+                                        settings.candidate["review_commit"], covers)
+        public_cover_parents(settings.repo, settings.entry["tools_commit"], covers, parent)
+        return images, {"workshop_cover_candidate_sha256": expected_candidate_sha256,
+                        "workshop_cover_test_job_id": settings.entry["test_job_id"], "workshop_cover_public_parent": parent}
     reviewed = reviewed_cover_candidate(settings, expected_candidate_sha256=expected_candidate_sha256)
     if {**verify_community(reviewed.request, reviewed.approval, reviewed.artifact), "scope": "live-test"} != reviewed.test_readback:
         raise Blocked("workshop_cover_test_parent_changed")

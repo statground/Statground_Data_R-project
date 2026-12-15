@@ -12,7 +12,7 @@ import time
 from uuid import UUID
 from zipfile import BadZipFile
 
-from community_editorial_handoff import editorial_path, read_handoff, read_settings
+from community_editorial_handoff import SignedEditorialInput, editorial_path, read_handoff, read_settings
 from materialize_community_publication_runtime import RuntimeInputError, private_owner_bytes, write_owner_only
 from owned_publication import Blocked, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import command, exact_repo, materialize, source_file
@@ -45,6 +45,13 @@ def journal_identity(path, *, create=False):
 
 def prepare_batch(kind, settings, export):
     prefix = "locale" if kind == "locales" else "workshop_cover"
+    if isinstance(settings, SignedEditorialInput):
+        if (export[f"{prefix}_test_job_id"] != settings.entry["test_job_id"]
+                or export[f"{prefix}_candidate_sha256"] != settings.entry["candidate_sha256"]):
+            raise Blocked("community_postflight_export_job")
+        exact_repo(settings.repo, REPOSITORY, VERIFIER_COMMIT)
+        return plan_batch(kind, settings.repo, settings.entry["source_commit"], settings.selection,
+                          settings.candidate["test_article_locale_sha256"])
     job = settings["test_job_id"]
     if export[f"{prefix}_test_job_id"] != job or not matches(SELECTION, settings["selection"]):
         raise Blocked("community_postflight_export_job")
@@ -61,9 +68,14 @@ def prepare_batch(kind, settings, export):
     selection = strict_json(source_file(repo, commit, settings["selection"]))
     if selection != strict_json(artifact.files()["community-test-selection.json"]):
         raise Blocked("community_postflight_selection")
+    if set(selection["community_uuids"] + selection["existing_workshop_cover_ids"]) != set(tested["ids"]):
+        raise Blocked("community_postflight_content_binding")
+    return plan_batch(kind, repo, commit, selection, tested["article_locale_sha256"])
+
+
+def plan_batch(kind, repo, commit, selection, hashes):
     articles, covers = selection["community_uuids"], selection["existing_workshop_cover_ids"]
-    hashes = tested["article_locale_sha256"]
-    if (set(articles + covers) != set(tested["ids"]) or (bool(articles), bool(covers)) != (kind == "locales", kind == "covers")
+    if ((bool(articles), bool(covers)) != (kind == "locales", kind == "covers")
             or set(hashes) != set(articles) or any(set(fields) != LOCALES for fields in hashes.values())):
         raise Blocked("community_postflight_content_binding")
     return {"repo": str(repo), "source_commit": commit, "selection": selection, "locale_hashes": hashes}

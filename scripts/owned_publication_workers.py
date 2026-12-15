@@ -345,8 +345,14 @@ def stage_mirtype_test(request, approval, artifact):
     return {"source_commit": source, "generation": generation, "receipt_sha256": digest(receipt_bytes)}
 
 
-def community_review_inputs(repo, revision, tools_commit, scratch, tools, cover_ids):
-    materialize(repo, revision, "r-community/posts", scratch)
+def community_review_inputs(repo, revision, tools_commit, scratch, tools, cover_ids, *, article_ids=None):
+    if article_ids is None:
+        materialize(repo, revision, "r-community/posts", scratch)
+    else:
+        for uid in article_ids:
+            if str(UUID(uid)) != uid:
+                raise Blocked("community_article_id")
+            materialize(repo, revision, f"r-community/posts/{uid}", scratch)
     for slug in cover_ids:
         if not re.fullmatch(r"[a-z0-9-]+", slug):
             raise Blocked("community_cover_id")
@@ -669,11 +675,23 @@ def community_input(request, approval, artifact):
 def verify_community(request, approval, artifact):
     selection = community_input(request, approval, artifact)
     repo, rev = Path(approval["repository_path"]), request["commit_sha"]
+    selected_ids = set(selection["community_uuids"])
+    reviewed = json.loads(artifact.files()["r-community-review.json"])["drafts"]
+    expected_locales = {
+        row["uuid"]: {lang: digest(canonical(text)) for lang, text in row["locales"]["variants"].items()}
+        for row in reviewed if row["uuid"] in selected_ids and row.get("locales")
+    }
+    return verify_community_selection(repo, rev, approval["tools_commit"], selection, expected_locales,
+                                      request["content_ids"])
+
+
+def verify_community_selection(repo, rev, tools_commit, selection, expected_locales, ids, *, selected_only=False):
     with TemporaryDirectory() as temp:
         scratch = Path(temp)
-        tools = community_review_inputs(repo, rev, approval["tools_commit"], scratch,
+        tools = community_review_inputs(repo, rev, tools_commit, scratch,
                                         ("verify_testgo.py", "inventory.py", "prepare.py"),
-                                        selection["existing_workshop_cover_ids"])
+                                        selection["existing_workshop_cover_ids"],
+                                        article_ids=selection["community_uuids"] if selected_only else None)
         path = scratch / "selection.json"
         path.write_bytes(canonical(selection))
         try:
@@ -686,19 +704,13 @@ def verify_community(request, approval, artifact):
         raise Blocked("community_testgo_identity")
     if "owner_review" in selection and not matches(HEX, result.get("community_authority")):
         raise Blocked("community_testgo_authority_missing")
-    selected_ids = set(selection["community_uuids"])
-    reviewed = json.loads(artifact.files()["r-community-review.json"])["drafts"]
-    expected_locales = {
-        row["uuid"]: {lang: digest(canonical(text)) for lang, text in row["locales"]["variants"].items()}
-        for row in reviewed if row["uuid"] in selected_ids and row.get("locales")
-    }
     if result.get("verified_article_locales", {}) != expected_locales:
         raise Blocked("community_testgo_locale_proof")
     checks = ["list", "title_search", "detail", "covers", "sitemap"]
     if expected_locales:
         checks.append("localized_html")
     return {"origin": notebook.TESTGO, "checks": checks,
-            "generation": result["community_authority"], "ids": request["content_ids"],
+            "generation": result["community_authority"], "ids": ids,
             "article_locale_sha256": expected_locales}
 
 

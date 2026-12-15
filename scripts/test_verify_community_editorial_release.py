@@ -56,6 +56,32 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(postflight.released(self.runtime, self.journal), {"status": "not_selected"})
         self.assertFalse(self.journal.exists())
 
+    def test_signed_transfer_uses_the_same_release_journal_with_no_test_state(self):
+        source = self.editorial / "source"
+        selection = {"community_uuids": [], "existing_workshop_cover_ids": ["rconf-user-2004"]}
+        signed = handoffs.SignedEditorialInput(
+            source, {"test_job_id": "1" * 64, "candidate_sha256": "2" * 64, "source_commit": "a" * 40},
+            selection, {"test_article_locale_sha256": {}},
+        )
+        provenance = {"editorial_handoff_status": "selected", "editorial_handoff_sha256": "b" * 64,
+                      "editorial_transfer_receipt_sha256": "4" * 64,
+                      "editorial_packet_candidate_sha256": {"covers": "2" * 64}}
+        export = {**provenance, "generation": GENERATION, "locale_parent_authority": "c" * 64,
+                  "workshop_cover_test_job_id": "1" * 64, "workshop_cover_candidate_sha256": "2" * 64}
+        self.record("community-export.json", export)
+        self.record("community-cdn-verified.json", {"status": "verified", "generation": GENERATION,
+                                                    "workshop_complete": True, "commit_sha": "d" * 40})
+        with (patch.object(postflight, "receipt_artifact", side_effect=AssertionError("TEST state used")),
+              patch.object(postflight, "exact_repo") as checked,
+              patch.object(postflight, "read_handoff", return_value=({"covers": signed}, provenance))):
+            self.assertEqual(postflight.prepare(self.runtime, self.handoff), {"status": "prepared", "batches": ["covers"]})
+            checked.assert_called_once_with(source, postflight.REPOSITORY, postflight.VERIFIER_COMMIT)
+            with self.assertRaisesRegex(Blocked, "export_job"):
+                postflight.prepare_batch("covers", signed, {**export, "workshop_cover_candidate_sha256": "5" * 64})
+        plan, _ = postflight.read_record(self.runtime / postflight.PLAN)
+        self.assertEqual(plan["journal"], postflight.journal_identity(self.journal))
+        self.assertEqual(plan["batches"]["covers"], {**BATCH, "repo": str(source), "selection": selection})
+
     def test_selected_release_requires_immutable_cdn_verification_before_a_plan(self):
         export = {"generation": GENERATION, "editorial_handoff_status": "selected",
                   "editorial_handoff_sha256": "b" * 64, "locale_parent_authority": "c" * 64}

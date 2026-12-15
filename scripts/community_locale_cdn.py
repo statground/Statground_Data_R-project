@@ -6,9 +6,10 @@ import re
 import sys
 from tempfile import TemporaryDirectory
 
+from community_editorial_handoff import SignedEditorialInput
 from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import command, exact_repo, source_file
-from qualify_webr_community_locales import LOCALES, MAX_CANDIDATE, qualify, receipt_artifact
+from qualify_webr_community_locales import LOCALES, MAX_CANDIDATE, qualify, receipt_artifact, verify_public_parents
 
 
 INDEX_SCHEMA = "web-r.community.locale-index.v1"
@@ -40,13 +41,13 @@ def active_article(manifest, uid):
             and item.get("category_url") == "rcommunity")
 
 
-def render_body_html(state, tools_revision, articles):
+def render_body_html(repo, tools_revision, articles):
     inputs = {row["uuid"]: {lang: fields["body_markdown"] for lang, fields in row["locales"]["variants"].items()}
               for row in articles}
     with TemporaryDirectory() as temp:
         path = Path(temp)
         for name in ("prepare.py", "inventory.py"):
-            (path / name).write_bytes(source_file(state / "git", tools_revision, f"r-community/tools/{name}"))
+            (path / name).write_bytes(source_file(repo, tools_revision, f"r-community/tools/{name}"))
         (path / "source.json").write_bytes(canonical(inputs))
         program = (
             "import json; from pathlib import Path; from prepare import render_markdown; "
@@ -186,6 +187,18 @@ def retained_locale_documents(root, key, parent, current, new_documents):
 
 
 def qualified_documents(settings, manifest, *, expected_candidate_sha256=None):
+    if isinstance(settings, SignedEditorialInput):
+        if settings.entry["candidate_sha256"] != expected_candidate_sha256:
+            raise Blocked("community_editorial_packet_candidate_digest")
+        settings.verify_testgo()
+        parent = settings.candidate["expected_community_authority"]
+        articles = settings.candidate["articles"]
+        tools_commit = settings.entry["tools_commit"]
+        verify_public_parents(settings.repo, tools_commit, articles, parent)
+        html = render_body_html(settings.repo, tools_commit, articles)
+        indexes, documents = build_documents(manifest, articles, html, settings.candidate["test_article_locale_sha256"])
+        return indexes, documents, {"candidate_sha256": expected_candidate_sha256, "test_job_id": settings.entry["test_job_id"],
+                                    "public_parent": parent}
     if set(settings) != {"state", "candidate", "archive_root", "selection", "test_job_id"}:
         raise Blocked("community_locale_export_config")
     state = private_path(Path(settings["state"]).absolute(), directory=True)
@@ -200,6 +213,6 @@ def qualified_documents(settings, manifest, *, expected_candidate_sha256=None):
     key = private_path(state / "receipt.key").read_bytes()
     _, artifact = receipt_artifact(state, key, test_job, {"test_verified"})
     articles = strict_json(candidate_bytes)["articles"]
-    html = render_body_html(state, artifact.manifest["runtime"]["controller_commit"], articles)
+    html = render_body_html(state / "git", artifact.manifest["runtime"]["controller_commit"], articles)
     indexes, documents = build_documents(manifest, articles, html, proof["article_locale_sha256"])
     return indexes, documents, proof
