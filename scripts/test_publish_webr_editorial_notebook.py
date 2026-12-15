@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,6 +47,39 @@ class EditorialPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "testgo failed"):
                 publisher.register({}, row, True)
             insert.assert_not_called()
+
+    def test_standing_owned_authority_binds_job_and_manifest(self):
+        slug = "2026-12-16-reviewed-example"
+        key = Ed25519PrivateKey.generate()
+        public_key = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        manifest = {
+            "schema": "owned-publication.artifact.v1", "repository": publisher.SOURCE,
+            "request_hash": "a" * 64, "commit_sha": "b" * 40, "archive_root": slug,
+            "artifact_sha256": "c" * 64, "files": {"notebook-document.json": "d" * 64},
+        }
+        encoded_manifest = publisher.encode(manifest).encode()
+        request = {
+            "schema": publisher.OWNED_SCHEMA, "id": slug, "pr": 7, "commit": "b" * 40,
+            "job_id": "a" * 64, "archive_sha256": "c" * 64, "document_sha256": "d" * 64,
+            "manifest_sha256": hashlib.sha256(encoded_manifest).hexdigest(),
+            "published_at": "2026-12-16T09:30:00+09:00",
+        }
+        payload = {
+            "schema": "webr.owned-notebook-testgo-proof.v1", "request": request, "scope": "live-test",
+            "url": f"{publisher.TESTGO}/webr/notebook/view/{publisher.notebook_identity(slug)}/",
+            "checks": publisher.OWNED_CHECKS, "test_receipt_sha256": "e" * 64,
+            "verified_at": "2026-12-16T09:31:00+09:00",
+        }
+        proof = {**payload, "signature": key.sign(publisher.encode(payload).encode()).hex()}
+        with patch.object(publisher, "OWNED_SERVER_PUBLIC_KEY", public_key):
+            publisher.check_owned_proof(request, slug, proof)
+            publisher.check_owned_manifest(request, encoded_manifest)
+            with self.assertRaisesRegex(ValueError, "differs from approved"):
+                publisher.check_owned_proof({**request, "pr": 8}, slug, proof)
+            with self.assertRaisesRegex(ValueError, "invalid owned Notebook request"):
+                publisher.check_owned_proof({**request, "published_at": "2026-12-16T09:29:00+09:00"}, slug, proof)
+            with self.assertRaisesRegex(ValueError, "manifest differs"):
+                publisher.check_owned_manifest({**request, "job_id": "f" * 64}, encoded_manifest)
 
     def test_first_insert_follows_matching_testgo(self):
         row = {"uuid": "same-id"}

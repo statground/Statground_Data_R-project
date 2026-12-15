@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 from generate_webr_notebook_daily import (
@@ -30,6 +30,7 @@ TABLE = "webr_webr.notebook"
 MAX_BYTES = 8 << 20
 ID = re.compile(r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile("[a-f0-9]{40}")
+SHA256 = re.compile("[a-f0-9]{64}")
 FIELDS = ("data_markdown", "data_rcode", "data_rcode_result", "data_rpackage", "data_meta")
 KST = ZoneInfo("Asia/Seoul")
 PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
@@ -48,6 +49,9 @@ OWNED_REQUEST = {
 }
 OWNED_PUBLIC_KEY = "2b59cd6a019edd77aafb3eb19d9b016e7173f398e6e62416499452c358edb4d0"
 OWNED_UUID = "3962ec12-cf13-5f15-9d0b-90cefe137020"
+OWNED_SCHEMA = "webr.owned-notebook.v1"
+OWNED_SCHEMAS = {OWNED_SCHEMA, OWNED_REQUEST["schema"]}
+OWNED_SERVER_PUBLIC_KEY = "60a00f32de709efb1783d6d455dc25896b19487b32a1bfdd5fd38914ef7e08e9"
 OWNED_CHECKS = ["list", "title_search", "detail", "r_output", "sitemap"]
 
 
@@ -62,27 +66,52 @@ def bounded_entry(archive, name):
     return archive.read(entry)
 
 
+def notebook_identity(slug):
+    return str(uuid5(NAMESPACE_URL, f"https://github.com/{SOURCE}/notebooks/{slug}"))
+
+
 def check_owned_proof(request, slug, proof):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-    if request != OWNED_REQUEST or slug != OWNED_REQUEST["id"]:
-        raise ValueError("request falls outside the approved one-use Notebook publication")
+    if request["schema"] == OWNED_SCHEMA:
+        hashes = {"archive_sha256", "document_sha256", "manifest_sha256", "job_id"}
+        if (set(request) != hashes | {"schema", "id", "pr", "commit", "published_at"}
+                or request["id"] != slug or not ID.fullmatch(slug) or not SHA.fullmatch(request["commit"])
+                or type(request["pr"]) is not int or request["pr"] < 1
+                or request["published_at"] != slug[:10] + "T09:30:00+09:00"
+                or any(not SHA256.fullmatch(request[name]) for name in hashes)):
+            raise ValueError("invalid owned Notebook request")
+        public_key, identity = OWNED_SERVER_PUBLIC_KEY, notebook_identity(slug)
+    else:
+        if request != OWNED_REQUEST or slug != OWNED_REQUEST["id"]:
+            raise ValueError("request falls outside the approved one-use Notebook publication")
+        public_key, identity = OWNED_PUBLIC_KEY, OWNED_UUID
     signature = bytes.fromhex(proof["signature"])
     evidence = {key: value for key, value in proof.items() if key != "signature"}
     try:
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(OWNED_PUBLIC_KEY)).verify(
+        Ed25519PublicKey.from_public_bytes(bytes.fromhex(public_key)).verify(
             signature, encode(evidence).encode("utf-8"),
         )
     except InvalidSignature:
         raise ValueError("invalid signed Notebook testgo proof") from None
     if (proof["schema"] != "webr.owned-notebook-testgo-proof.v1"
             or proof["request"] != request or proof["scope"] != "live-test"
-            or proof["url"] != f"{TESTGO}/webr/notebook/view/{OWNED_UUID}/"
+            or proof["url"] != f"{TESTGO}/webr/notebook/view/{identity}/"
             or proof["checks"] != OWNED_CHECKS
-            or not re.fullmatch("[a-f0-9]{64}", proof["test_receipt_sha256"])
+            or not SHA256.fullmatch(proof["test_receipt_sha256"])
             or datetime.fromisoformat(proof["verified_at"]) < datetime.fromisoformat(request["published_at"])):
         raise ValueError("signed Notebook testgo proof differs from approved publication")
+
+
+def check_owned_manifest(request, manifest_bytes):
+    manifest = json.loads(manifest_bytes)
+    if (hashlib.sha256(manifest_bytes).hexdigest() != request["manifest_sha256"]
+            or manifest["schema"] != "owned-publication.artifact.v1" or manifest["repository"] != SOURCE
+            or manifest["request_hash"] != request["job_id"] or manifest["commit_sha"] != request["commit"]
+            or manifest["archive_root"] != request["id"] or manifest["artifact_sha256"] != request["archive_sha256"]
+            or manifest["files"]["notebook-document.json"] != request["document_sha256"]):
+        raise ValueError("owned Notebook execution manifest differs from signed testgo proof")
 
 
 def load_bundle(data, slug):
@@ -95,9 +124,11 @@ def load_bundle(data, slug):
         compiled = json.loads(bounded_entry(bundle, prefix + "compiled.json"))
         prepared = json.loads(bounded_entry(bundle, prefix + "notebook-document.json"))
         preview_bytes = bounded_entry(bundle, prefix + "preview.zip")
-        owned = request["schema"] == OWNED_REQUEST["schema"]
+        owned = request["schema"] in OWNED_SCHEMAS
         if owned:
             check_owned_proof(request, slug, json.loads(bounded_entry(bundle, prefix + "owned-testgo-proof.json")))
+        if request["schema"] == OWNED_SCHEMA:
+            check_owned_manifest(request, bounded_entry(bundle, prefix + "owned-manifest.json"))
     if not owned and (request["schema"] != "webr.testgo-notebook-request.v1" or request["id"] != slug
             or not SHA.fullmatch(request["commit"]) or any(
                 type(request[k]) is not int or request[k] < 1 for k in ("pr", "run", "artifact"))):
@@ -135,14 +166,16 @@ def load_bundle(data, slug):
 
 def native_row(request, document, published):
     slug = request["id"]
-    identity = str(uuid5(NAMESPACE_URL, f"https://github.com/{SOURCE}/notebooks/{slug}"))
+    identity = notebook_identity(slug)
     timestamp = published.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     provenance = {"action": "publish_webr_editorial_notebook", "source_repo": SOURCE,
                   "editorial_id": slug, "source_commit": request["commit"],
                   "document_sha256": request["document_sha256"]}
-    if request["schema"] == OWNED_REQUEST["schema"]:
+    if request["schema"] in OWNED_SCHEMAS:
         provenance.update(owned_archive_sha256=request["archive_sha256"],
                           owned_manifest_sha256=request["manifest_sha256"])
+        if request["schema"] == OWNED_SCHEMA:
+            provenance["owned_job_id"] = request["job_id"]
     else:
         provenance["artifact_id"] = request["artifact"]
     return {"uuid": identity, "uuid_share": identity, "uuid_user": NOTEBOOK_BOT_UUID,
@@ -265,6 +298,7 @@ def public_visibility(row):
     for origin in PUBLIC_ORIGINS:
         checks = {}
         for name, verify in (
+            ("list", lambda: public_list_contains(origin, row, path, page_size=20)),
             ("detail", lambda: bool(public_response(origin + path)) and notebook_reader_matches(origin, row)),
             ("search", lambda: public_search_contains(origin, row, path)),
             ("sitemap", lambda: public_sitemap_contains(origin, path)),
@@ -305,7 +339,7 @@ def reconcile(repo, state, env, apply):
             if int(git(repo, "cat-file", "-s", blob)) > MAX_BYTES:
                 raise ValueError("oversized Notebook queue item")
             request, document, published = load_bundle(git(repo, "cat-file", "blob", blob), slug)
-            owned = request.get("schema") == OWNED_REQUEST["schema"]
+            owned = request.get("schema") in OWNED_SCHEMAS
             request_path = (OWNED_REQUESTS if owned else REQUESTS) + slug + ".json"
             active = git(repo, "ls-tree", "--name-only", head, "--", request_path)
             if not active:
@@ -314,10 +348,11 @@ def reconcile(repo, state, env, apply):
                 raise ValueError("verified input differs from the current publication request")
             row = native_row(request, document, published)
             if owned:
-                pr_head = git(repo, "ls-remote", "origin", "refs/pull/5/head").decode().split()
-                if pr_head != [request["commit"], "refs/pull/5/head"] or row["uuid"] != OWNED_UUID:
-                    raise ValueError("one-use Notebook source identity changed")
-                path = f"/webr/notebook/view/{OWNED_UUID}/"
+                pull_ref = f"refs/pull/{request['pr']}/head"
+                pr_head = git(repo, "ls-remote", "origin", pull_ref).decode().split()
+                if pr_head != [request["commit"], pull_ref]:
+                    raise ValueError("owned Notebook source identity changed")
+                path = f"/webr/notebook/view/{row['uuid']}/"
                 if (not public_response(TESTGO + "/community/notebook/")
                         or not public_list_contains(TESTGO, row, path, page_size=20)):
                     raise ValueError("testgo Notebook list verification failed before registration")
@@ -333,7 +368,7 @@ def reconcile(repo, state, env, apply):
                 temp = receipt.with_suffix(".tmp")
                 temp.write_text(encode(result) + "\n", encoding="utf-8")
                 temp.replace(receipt)
-        except (OSError, ValueError, KeyError, RuntimeError, SystemExit, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, BadZipFile, SystemExit, subprocess.SubprocessError) as exc:
             print(encode({"status": "failed", "id": slug, "error": str(exc)}), flush=True)
             failed.append(slug)
     if failed:
