@@ -163,6 +163,63 @@ class PreleaseMaterialization(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(M.main(["--validate-inputs"]), 2)
 
+    def test_native_owner_uses_same_sealed_inputs_and_no_actions_environment(self):
+        with self.fixture() as (original, owner, _, body, selected), mock.patch.dict(os.environ, {}, clear=True):
+            git_output = M.subprocess.check_output.side_effect
+
+            def git(argv, **kwargs):
+                if argv[-3:] == ["remote", "get-url", "origin"]:
+                    return f"git@github.com:{M.DATA_REPOSITORY}.git\n".encode()
+                return git_output(argv, **kwargs)
+
+            args = ["--native-owner", "--source-sha", original.source_sha, "--sql-sha", M.SQL_SHA]
+            before = {p.name: p.read_bytes() for p in owner.iterdir()}
+            with (mock.patch.object(M, "workflow_source_selection", side_effect=AssertionError("Actions context used")),
+                  mock.patch.object(M, "committed_source_selection", return_value=selected) as source_check,
+                  mock.patch.object(M.subprocess, "check_output", side_effect=git),
+                  mock.patch.object(M, "decode_bundle", side_effect=AssertionError("environment bundle used")),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(M.main(["--validate-inputs", *args]), 0)
+                self.assertEqual(json.loads(output.getvalue()), {"status": "validated", "endpoint_count": 4, "reader_count": 2})
+                self.assertFalse((owner.parent / "native-runtime").exists())
+                output.truncate(0)
+                output.seek(0)
+                runtime = owner.parent / "native-runtime"
+                self.assertEqual(M.main(["--runtime-dir", str(runtime), "--runner-temp", str(owner.parent), *args]), 0)
+                self.assertEqual(json.loads(output.getvalue())["status"], "materialized")
+                self.assertEqual((runtime / M.PRELEASE_BUNDLE_FILE).read_bytes(), body)
+                self.assertEqual({p.name: p.read_bytes() for p in owner.iterdir()}, before)
+                self.assertTrue(all(call.args == (original.source_sha,) for call in source_check.call_args_list))
+                self.assertTrue(all(stat.S_IMODE(p.stat().st_mode) == 0o600
+                                    for p in runtime.rglob("*") if p.is_file()))
+                self.assertNotIn("fixture-not-operational", output.getvalue())
+
+    def test_native_owner_unqualified_source_refuses_before_private_reads(self):
+        with (mock.patch.dict(os.environ, {}, clear=True),
+              mock.patch.object(M, "committed_source_selection", return_value=None),
+              mock.patch.object(M, "private_owner_bytes") as owner_read,
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            result = M.main(["--native-owner", "--validate-inputs", "--source-sha", "a" * 40, "--sql-sha", M.SQL_SHA])
+        self.assertEqual(result, 2)
+        self.assertIn("unbound", errors.getvalue())
+        owner_read.assert_not_called()
+
+    def test_native_owner_different_origin_refuses_before_private_reads(self):
+        with self.fixture() as (original, _, _, _, selected):
+            git_output = M.subprocess.check_output.side_effect
+
+            def git(argv, **kwargs):
+                if argv[-3:] == ["remote", "get-url", "origin"]:
+                    return b"git@github.com:fixture/other.git\n"
+                return git_output(argv, **kwargs)
+
+            with (mock.patch.object(M, "committed_source_selection", return_value=selected),
+                  mock.patch.object(M.subprocess, "check_output", side_effect=git),
+                  mock.patch.object(M, "private_owner_bytes") as owner_read):
+                with self.assertRaisesRegex(M.RuntimeInputError, "native owner repository"):
+                    M.native_owner_input_bundles(original.source_sha, M.SQL_SHA)
+                owner_read.assert_not_called()
+
 
 class SourceSelectedDispatch(unittest.TestCase):
     @contextlib.contextmanager
@@ -210,6 +267,10 @@ class SourceSelectedDispatch(unittest.TestCase):
             self.assertEqual(git("diff", "--name-only", base, child), "scripts/webr_community_prelease_selection.py")
             self.assertEqual((materializer.read_bytes(), workflow.read_bytes()), before)
             git("merge-base", "--is-ancestor", base, child)
+            with mock.patch.object(M, "__file__", str(materializer)), mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(M.prelease_source_selection(child), selected)
+                with self.assertRaisesRegex(M.RuntimeInputError, "executing source"):
+                    M.workflow_source_selection()
             with mock.patch.object(M, "__file__", str(materializer)), mock.patch.dict(os.environ, {"GITHUB_SHA": child}):
                 self.assertEqual(M.workflow_source_selection(), selected)
                 self.assertEqual(P.validate_runtime_proof_bundle(body, expected_selection=selected,
@@ -241,6 +302,61 @@ class SourceSelectedDispatch(unittest.TestCase):
                      mock.patch.dict(os.environ, {"GITHUB_SHA": git("rev-parse", "HEAD")}):
                     with self.assertRaises(M.RuntimeInputError): M.workflow_source_selection()
                 self.assertFalse(marker.exists())
+
+    def test_native_validation_checks_real_git_source_and_sealed_fixture(self):
+        with self.repository() as (root, materializer, workflow, selector, git):
+            base = git("rev-parse", "HEAD")
+            git("remote", "add", "origin", f"git@github.com:{M.DATA_REPOSITORY}.git")
+            bundle, _, _, inventory = public_fixture()
+            source = {"data_source_sha": base, "sql_commit_sha": M.SQL_SHA,
+                      "workflow_sha256": hashlib.sha256(workflow.read_bytes()).hexdigest(),
+                      "materializer_sha256": hashlib.sha256(materializer.read_bytes()).hexdigest()}
+            bundle["source_binding"] = source
+            proof = P.canonical_bytes(bundle) + b"\n"
+            proof_sha = hashlib.sha256(proof).hexdigest()
+            contract = bundle["qualification_contract"]
+            selected = {"bundle_sha256": proof_sha, "source_binding": source, "qualification_contract": contract}
+            selector.write_text("PRELEASE_RUNTIME_SOURCE_SELECTION = " + repr(selected) + "\n")
+            git("add", str(selector))
+            git("-c", "user.name=Source fixture", "-c", "user.email=fixture@invalid",
+                "commit", "-qm", "synthetic native source qualification")
+            child = git("rev-parse", "HEAD")
+            for reader in inventory["readers"]:
+                reader["url"] = reader["inventory_endpoint"].replace("/inventory", "/transition")
+            endpoints = {name: f"<config><user>{M.PUBLISHER_USER}</user></config>" for name in M.ENDPOINTS}
+            tokens = {reader["instance_id"]: "dummy-not-operational" for reader in inventory["readers"]}
+            bodies = dict(zip(M.OWNER_FILES, [json.dumps(item).encode() for item in (endpoints, inventory, tokens)]))
+            manifest = {"schema": "web-r.community.owner-inputs.v2", "source_sha": base,
+                        "sql_commit_sha": M.SQL_SHA, "runner_name": M.RUNNER_NAME,
+                        "workflow_sha256": source["workflow_sha256"], "materializer_sha256": source["materializer_sha256"],
+                        "reader_inventory_revision": inventory["reader_inventory_revision"],
+                        "files": {name: hashlib.sha256(body).hexdigest() for name, body in bodies.items()},
+                        "prelease_runtime_proof": {"bundle_file": M.PRELEASE_BUNDLE_FILE, "bundle_sha256": proof_sha,
+                                                  "qualification_contract": contract,
+                                                  "qualification_contract_sha256": P.canonical_sha256(contract)}}
+            owner = root / "sealed-inputs"
+            owner.mkdir(mode=0o700)
+            for name, body in {**bodies, "manifest.json": json.dumps(manifest).encode(), M.PRELEASE_BUNDLE_FILE: proof}.items():
+                M.write_owner_only(owner / name, body)
+            original_lstat = Path.lstat
+
+            def fixture_lstat(path):
+                metadata = original_lstat(path)
+                if path == Path("/tmp"):
+                    fields = list(metadata)
+                    fields[0] &= ~0o022
+                    return os.stat_result(fields)
+                return metadata
+
+            args = ["--native-owner", "--source-sha", child, "--sql-sha", M.SQL_SHA, "--validate-inputs"]
+            with (mock.patch.object(M, "__file__", str(materializer)), mock.patch.object(M, "OWNER_INPUT_DIR", owner),
+                  mock.patch.object(P, "__file__", str(materializer.with_name("webr_community_prelease_runtime_proof.py"))),
+                  mock.patch.object(Path, "lstat", autospec=True, side_effect=fixture_lstat),
+                  mock.patch.dict(os.environ, {"PATH": os.defpath}, clear=True),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(M.main(args), 0)
+            self.assertEqual(json.loads(output.getvalue()), {"status": "validated", "endpoint_count": 4, "reader_count": 2})
+            self.assertNotIn("dummy-not-operational", output.getvalue())
 
     def test_none_preserves_legacy_argv_but_cannot_enter_prelease(self):
         argv = ["publish", "--generation", "synthetic-fixture"]

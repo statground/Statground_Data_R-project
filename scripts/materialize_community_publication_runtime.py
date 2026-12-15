@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ MAX_BUNDLE_BYTES = 256 * 1024
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 OWNER_INPUT_DIR = Path("/var/lib/webr-community-publication-inputs")
 RUNNER_NAME = "webr-community-publisher-local"
+DATA_REPOSITORY = "statground/Statground_Data_R-project"
 PUBLISHER_USER = "webr_community_generation_publisher"
 SQL_SHA = "6ef76aa0586dbcd212722040a958d6a091b00160"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
@@ -191,14 +193,18 @@ def private_json(body: bytes) -> Any:
         raise RuntimeInputError("owner input JSON is invalid") from None
 
 
-def prelease_source_selection() -> dict:
-    selected = workflow_source_selection()
+def prelease_source_selection(source_sha: str | None = None) -> dict:
+    selected = workflow_source_selection() if source_sha is None else committed_source_selection(source_sha)
     if selected is None:
         raise RuntimeInputError("public runtime qualification source is unbound or invalid")
     return selected
 
 
 def workflow_source_selection() -> dict | None:
+    return committed_source_selection(os.environ.get("GITHUB_SHA", ""))
+
+
+def committed_source_selection(source_sha: str) -> dict | None:
     """Read literal source operands without executing an imported selector.
 
     None preserves the original workflow. Every selector must be a clean,
@@ -230,7 +236,6 @@ def workflow_source_selection() -> dict | None:
             selected = proof.validate_source_selection(selected)
     except (UnicodeError, SyntaxError, ValueError, TypeError):
         raise RuntimeInputError("public runtime qualification source is unbound or invalid") from None
-    source_sha = os.environ.get("GITHUB_SHA", "")
     if source_sha and not SHA40.fullmatch(source_sha) or selected is not None and not source_sha:
         raise RuntimeInputError("public qualification executing source is unavailable")
     try:
@@ -415,16 +420,42 @@ def owner_input_bundles(owner_dir: Path, source_sha: str, sql_sha: str, environm
 
     Environment/Git checks prove consistency, not protected-job authentication.
     """
-    selected = prelease_source_selection() if prelease_runtime_proof else None
-    if (owner_dir != OWNER_INPUT_DIR or os.geteuid() == 0 or
-            environment.get("RUNNER_NAME") != RUNNER_NAME or environment.get("RUNNER_ENVIRONMENT") != "self-hosted" or
-            environment.get("GITHUB_REPOSITORY") != "statground/Statground_Data_R-project" or
-            not SHA40.fullmatch(source_sha) or sql_sha != SQL_SHA):
+    if (environment.get("RUNNER_NAME") != RUNNER_NAME or environment.get("RUNNER_ENVIRONMENT") != "self-hosted" or
+            environment.get("GITHUB_REPOSITORY") != DATA_REPOSITORY or environment.get("GITHUB_SHA") != source_sha):
         raise RuntimeInputError("owner input runner or source context differs")
+    selector = prelease_source_selection if prelease_runtime_proof else None
+    return _sealed_owner_inputs(owner_dir, source_sha, sql_sha, selector)
+
+
+def native_owner_input_bundles(source_sha: str, sql_sha: str) -> tuple[Any, ...]:
+    """Load the same sealed, source-qualified inputs under the server owner."""
+    def selection() -> dict:
+        return prelease_source_selection(source_sha)
+
+    try:
+        return _sealed_owner_inputs(OWNER_INPUT_DIR, source_sha, sql_sha, selection, native=True)
+    except (OSError, KeyError):
+        raise RuntimeInputError("native owner publication qualification unavailable; private details withheld") from None
+
+
+def _sealed_owner_inputs(
+    owner_dir: Path, source_sha: str, sql_sha: str,
+    select_source: Callable[[], dict] | None, *, native: bool = False,
+) -> tuple[Any, ...]:
+    if (owner_dir != OWNER_INPUT_DIR or os.geteuid() == 0 or
+            not SHA40.fullmatch(source_sha) or sql_sha != SQL_SHA):
+        raise RuntimeInputError("owner input identity or source context differs")
+    selected = select_source() if select_source is not None else None
+    prelease_runtime_proof = selected is not None
     source_root = Path(__file__).resolve().parents[1]
     try:
         actual_source = subprocess.check_output(["git", "-C", str(source_root), "rev-parse", "HEAD"],
                                                 stderr=subprocess.DEVNULL, timeout=5).decode().strip()
+        if native:
+            origin = subprocess.check_output(["git", "-C", str(source_root), "remote", "get-url", "origin"],
+                                             stderr=subprocess.DEVNULL, timeout=5).decode().strip()
+            if origin not in (f"git@github.com:{DATA_REPOSITORY}.git", f"https://github.com/{DATA_REPOSITORY}.git"):
+                raise RuntimeInputError("native owner repository identity differs")
         source_hashes = {}
         for name in ("scripts/materialize_community_publication_runtime.py", ".github/workflows/r-project-all.yml"):
             committed = subprocess.check_output(["git", "-C", str(source_root), "show", source_sha + ":" + name],
@@ -437,7 +468,7 @@ def owner_input_bundles(owner_dir: Path, source_sha: str, sql_sha: str, environm
             checked_prelease_parser_source(source_root, source_sha)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise RuntimeInputError("owner input source identity unavailable") from None
-    if actual_source != source_sha or environment.get("GITHUB_SHA") != source_sha:
+    if actual_source != source_sha:
         raise RuntimeInputError("owner input source identity differs")
     before = private_owner_directory(owner_dir)
     with os.scandir(owner_dir) as entries:
@@ -502,7 +533,7 @@ def owner_input_bundles(owner_dir: Path, source_sha: str, sql_sha: str, environm
         raise RuntimeInputError("owner input reader revision differs")
     if prelease_runtime_proof:
         validate_prelease_bundle(public_body, bundles[1], selected)
-        if stable_fields(before) != stable_fields(after) or prelease_source_selection() != selected:
+        if stable_fields(before) != stable_fields(after) or select_source() != selected:
             raise RuntimeInputError("owner public qualification custody differs")
         return (*bundles, public_body)
     return tuple(bundles)
@@ -544,9 +575,11 @@ def materialize(
     configs_bundle: Any,
     inventory_bundle: Any,
     tokens_bundle: Any,
-    *, prelease_runtime_proof: bytes | None = None,
+    *, prelease_runtime_proof: bytes | None = None, native_source_sha: str | None = None,
 ) -> dict[str, int | str]:
-    selected = prelease_source_selection() if prelease_runtime_proof is not None else None
+    if native_source_sha is not None and prelease_runtime_proof is None:
+        raise RuntimeInputError("native owner runtime requires a qualified prelease bundle")
+    selected = prelease_source_selection(native_source_sha) if prelease_runtime_proof is not None else None
     runtime_dir, _ = checked_destination(runtime_dir, runner_temp)
     configs, readers = validate_bundles(configs_bundle, inventory_bundle, tokens_bundle)
     if prelease_runtime_proof is not None:
@@ -605,23 +638,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runtime-dir", type=Path)
     parser.add_argument("--runner-temp", type=Path)
     parser.add_argument("--validate-inputs", action="store_true")
+    parser.add_argument("--native-owner", action="store_true", help="use the sealed inputs on the owner server")
     parser.add_argument("--owner-input-dir", type=Path)
     parser.add_argument("--source-sha", default="")
     parser.add_argument("--sql-sha", default="")
     parser.add_argument("--prelease-runtime-proof-bundle", type=Path)
     args = parser.parse_args(argv)
     try:
-        selected = workflow_source_selection()
         public_bundle = args.prelease_runtime_proof_bundle
-        if selected is not None:
-            expected_bundle = OWNER_INPUT_DIR / PRELEASE_BUNDLE_FILE
-            if args.owner_input_dir != OWNER_INPUT_DIR or public_bundle not in (None, expected_bundle):
-                raise RuntimeInputError("source-selected publication requires the fixed owner bundle")
-            public_bundle = expected_bundle
-        elif public_bundle is not None:
-            prelease_source_selection()
-        loaded = input_bundles(dict(os.environ), args.owner_input_dir, args.source_sha, args.sql_sha,
-                               prelease_runtime_proof_bundle=public_bundle)
+        native_source_sha = args.source_sha if args.native_owner else None
+        if args.native_owner:
+            public_bundle_path = OWNER_INPUT_DIR / PRELEASE_BUNDLE_FILE
+            if args.owner_input_dir not in (None, OWNER_INPUT_DIR) or public_bundle not in (None, public_bundle_path):
+                raise RuntimeInputError("native owner publication requires the fixed owner bundle")
+            selected = prelease_source_selection(native_source_sha)
+            public_bundle = public_bundle_path
+            loaded = native_owner_input_bundles(args.source_sha, args.sql_sha)
+        else:
+            selected = workflow_source_selection()
+            if selected is not None:
+                expected_bundle = OWNER_INPUT_DIR / PRELEASE_BUNDLE_FILE
+                if args.owner_input_dir != OWNER_INPUT_DIR or public_bundle not in (None, expected_bundle):
+                    raise RuntimeInputError("source-selected publication requires the fixed owner bundle")
+                public_bundle = expected_bundle
+            elif public_bundle is not None:
+                prelease_source_selection()
+            loaded = input_bundles(dict(os.environ), args.owner_input_dir, args.source_sha, args.sql_sha,
+                                   prelease_runtime_proof_bundle=public_bundle)
         bundles = loaded[:3]
         public_body = loaded[3] if public_bundle is not None else None
         if args.validate_inputs:
@@ -630,8 +673,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if args.runtime_dir is None or args.runner_temp is None:
                 raise RuntimeInputError("runtime-dir and runner-temp are required")
-            result = materialize(args.runtime_dir, args.runner_temp, *bundles, prelease_runtime_proof=public_body)
-        if workflow_source_selection() != selected:
+            if args.native_owner:
+                try:
+                    if args.runner_temp != args.runner_temp.resolve(strict=True):
+                        raise RuntimeInputError("native owner runtime parent is not canonical")
+                    private_owner_directory(args.runner_temp)
+                except OSError:
+                    raise RuntimeInputError("native owner runtime parent is unavailable") from None
+            result = materialize(args.runtime_dir, args.runner_temp, *bundles, prelease_runtime_proof=public_body,
+                                 native_source_sha=native_source_sha)
+        current = prelease_source_selection(native_source_sha) if args.native_owner else workflow_source_selection()
+        if current != selected:
             raise RuntimeInputError("source-selected workflow mode changed")
     except RuntimeInputError as exc:
         print(json.dumps({"status": "blocked", "error": str(exc)}, sort_keys=True), file=sys.stderr)
