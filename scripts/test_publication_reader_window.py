@@ -28,8 +28,8 @@ import uuid
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-SQL_SHA = "6ef76aa0586dbcd212722040a958d6a091b00160"
-PUBLISHER_SHA256 = "aef0589bb259e249be4cba50705b86b87d0dc59f6a6e06609010f2f499d65bfb"
+SQL_SHA = "c7e3c96d9417a00a18457dbd7ea62aee5938f581"
+PUBLISHER_SHA256 = "782e306d14a2c7f0d53d4eddfc450b087de2c794e58071ca711e82276904c886"
 
 
 def scheduled_arguments():
@@ -80,7 +80,7 @@ def checked(path, size, digest):
 
 
 def pinned_fixtures(path):
-    raw = checked(path, 199709, PUBLISHER_SHA256)
+    raw = checked(path, 200654, PUBLISHER_SHA256)
     module = types.ModuleType("natural_reader95_pinned_sql")
     module.__file__ = str(path)
     sys.modules[module.__name__] = module
