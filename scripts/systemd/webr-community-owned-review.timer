@@ -1,0 +1,10 @@
+[Unit]
+Description=Pick up R Community editorial PRs after the 18:30 KST handoff
+
+[Timer]
+OnCalendar=*-*-* *:04/5:00 Asia/Seoul
+Persistent=true
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

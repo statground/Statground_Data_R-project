@@ -1,0 +1,10 @@
+[Unit]
+Description=Read back the R Community selection at 19:21 KST
+
+[Timer]
+OnCalendar=*-*-* 19:21:00 Asia/Seoul
+Persistent=true
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

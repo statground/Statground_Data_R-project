@@ -345,6 +345,19 @@ def stage_mirtype_test(request, approval, artifact):
     return {"source_commit": source, "generation": generation, "receipt_sha256": digest(receipt_bytes)}
 
 
+def community_review_inputs(repo, revision, tools_commit, scratch, tools, cover_ids):
+    materialize(repo, revision, "r-community/posts", scratch)
+    for slug in cover_ids:
+        if not re.fullmatch(r"[a-z0-9-]+", slug):
+            raise Blocked("community_cover_id")
+        materialize(repo, revision, f"r-community/workshop-artwork/{slug}", scratch)
+    directory = scratch / "r-community/tools"
+    directory.mkdir()
+    for name in tools:
+        (directory / name).write_bytes(source_file(repo, tools_commit, f"r-community/tools/{name}"))
+    return directory
+
+
 def build_community(request, approval, output):
     repo, revision = Path(approval["repository_path"]), request["commit_sha"]
     if not approval.get("selection_path"):
@@ -353,28 +366,33 @@ def build_community(request, approval, output):
     else:
         pin = approval["selection_commit"]
         selection = json.loads(source_file(repo, pin, approval["selection_path"]))
+    cover_ids = (selection["existing_workshop_cover_ids"] if selection is not None
+                 else approval.get("review_cover_ids", []))
     with TemporaryDirectory(dir=output) as temp:
         scratch = Path(temp)
-        materialize(repo, revision, "r-community", scratch)
-        tool = scratch / "r-community/tools/prepare.py"
-        tool.write_bytes(source_file(repo, approval["tools_commit"], "r-community/tools/prepare.py"))
+        tools = community_review_inputs(repo, revision, approval["tools_commit"], scratch,
+                                        ("prepare.py", "inventory.py"), cover_ids)
         name = output / "r-community-review.json"
-        command([sys.executable, "-B", str(tool), "--output", str(name)], timeout=90)
+        try:
+            command([sys.executable, "-B", str(tools / "prepare.py"), "--output", str(name)], timeout=90)
+        except Blocked:
+            raise Blocked("community_manuscript_validation") from None
         covers = {}
-        if selection is not None:
-            for slug in selection["existing_workshop_cover_ids"]:
-                if not re.fullmatch(r"[a-z0-9-]+", slug):
-                    raise Blocked("community_cover_id")
-                assets = scratch / "r-community/workshop-artwork" / slug
-                metadata = json.loads((assets / "cover.json").read_bytes())
-                checksum = digest((assets / "cover.webp").read_bytes())
-                if metadata["workshop_slug"] != slug or metadata["sha256"] != checksum:
-                    raise Blocked("community_cover_digest")
-                covers[slug] = {"workshop_uuid": metadata["workshop_uuid"], "sha256": checksum}
+        for slug in cover_ids:
+            assets = scratch / "r-community/workshop-artwork" / slug
+            metadata = json.loads((assets / "cover.json").read_bytes())
+            image = (assets / "cover.webp").read_bytes()
+            checksum = digest(image)
+            if ((metadata.get("workshop_slug") or metadata.get("occurrence_key")) != slug
+                    or metadata["sha256"] != checksum
+                    or image[:4] != b"RIFF" or image[8:12] != b"WEBP"):
+                raise Blocked("community_cover_digest")
+            covers[slug] = {"workshop_uuid": metadata["workshop_uuid"], "sha256": checksum}
     review = name.read_bytes()
     files = {"r-community-review.json": review}
     if selection is not None:
         files["community-test-selection.json"] = canonical(selection)
+    if cover_ids or selection is not None:
         files["community-cover-digests.json"] = canonical(covers)
     return files, {"controller_commit": approval["tools_commit"]}
 
@@ -653,10 +671,9 @@ def verify_community(request, approval, artifact):
     repo, rev = Path(approval["repository_path"]), request["commit_sha"]
     with TemporaryDirectory() as temp:
         scratch = Path(temp)
-        materialize(repo, rev, "r-community", scratch)
-        tools = scratch / "r-community/tools"
-        for name in ("verify_testgo.py", "inventory.py", "prepare.py"):
-            (tools / name).write_bytes(source_file(repo, approval["tools_commit"], f"r-community/tools/{name}"))
+        tools = community_review_inputs(repo, rev, approval["tools_commit"], scratch,
+                                        ("verify_testgo.py", "inventory.py", "prepare.py"),
+                                        selection["existing_workshop_cover_ids"])
         path = scratch / "selection.json"
         path.write_bytes(canonical(selection))
         try:
