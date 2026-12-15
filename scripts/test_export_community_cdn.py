@@ -32,6 +32,42 @@ from export_community_cdn import (
 
 
 class CommunityCDNExportTest(unittest.TestCase):
+    def test_editorial_handoff_uses_the_exact_current_parent_and_component_bytes(self) -> None:
+        from community_editorial_handoff import SCHEMA, read_handoff
+        from owned_publication import Blocked
+
+        original = {"locales": {"test_job_id": "a" * 64}, "covers": {"test_job_id": "b" * 64}}
+        current = "c" * 64
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            components = {}
+            for kind, settings in original.items():
+                path = root / (kind + ".json")
+                path.write_text(json.dumps(settings))
+                path.chmod(0o600)
+                components[kind] = {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            manifest = {"schema": SCHEMA, "expected_community_authority": current, "inputs": components}
+            candidate = root / "editorial-handoff.json"
+            candidate.write_text(json.dumps(manifest))
+            candidate.chmod(0o600)
+
+            settings, report = read_handoff(candidate, current)
+            self.assertEqual(settings, original)
+            self.assertEqual(report["editorial_handoff_status"], "selected")
+            self.assertEqual(report["editorial_handoff_sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
+
+            (root / "covers.json").write_text("{}")
+            with self.assertRaisesRegex(Blocked, "handoff_digest"):
+                read_handoff(candidate, current)
+            held, report = read_handoff(candidate, "d" * 64)
+            self.assertEqual(held, {})
+            self.assertEqual(report["editorial_handoff_status"], "parent_changed")
+
+            manifest["inputs"]["covers"]["file"] = "../covers.json"
+            candidate.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(Blocked, "handoff_selection"):
+                read_handoff(candidate, current)
+
     def test_workshop_covers_stage_and_survive_subsequent_exports(self) -> None:
         from community_workshop_cdn import workshop_cover_documents
         from owned_publication import Blocked

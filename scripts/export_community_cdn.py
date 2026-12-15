@@ -127,6 +127,7 @@ def main() -> int:
     parser.add_argument("--locale-input", type=Path, help="owner-only input for signed and verified Community translations")
     parser.add_argument("--locale-parent", type=Path, help="owner-only current native authority for retaining Community locales")
     parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
+    parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified locale and cover inputs")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -148,10 +149,27 @@ def main() -> int:
         candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
     else:
         if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
-                or args.require_editorial_workshop or args.locale_input or args.locale_parent or args.workshop_cover_input):
+                or args.require_editorial_workshop or args.locale_input or args.locale_parent or args.workshop_cover_input
+                or args.editorial_handoff):
             raise SystemExit("candidate evidence requires --generation")
         candidate_receipt = None
         candidate_projection = None
+
+    authority = load_candidate_json(args.locale_parent, 64 * 1024, owner_only=True) if args.locale_parent else None
+    authority_hash = hashlib.sha256(go_canonical_json_bytes(authority)).hexdigest() if authority is not None else ""
+    editorial, editorial_result = {}, {}
+    if args.editorial_handoff:
+        if authority is None or args.locale_input or args.workshop_cover_input:
+            raise SystemExit("--editorial-handoff requires --locale-parent and a single input path")
+        from community_editorial_handoff import read_handoff
+        from owned_publication import Blocked
+
+        try:
+            editorial, editorial_result = read_handoff(args.editorial_handoff, authority_hash)
+        except Blocked as exc:
+            raise SystemExit(f"Community editorial handoff blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Community editorial handoff is unavailable or invalid") from None
 
     try:
         if generation:
@@ -323,7 +341,8 @@ def main() -> int:
     add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
 
     cover_documents, cover_result = {}, {}
-    if args.workshop_cover_input or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
+    cover_settings = editorial.get("covers")
+    if args.workshop_cover_input or cover_settings is not None or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
         from community_workshop_cdn import workshop_cover_documents
         from owned_publication import Blocked
         from qualify_webr_workshop_covers import qualify as qualify_workshop_covers
@@ -331,8 +350,9 @@ def main() -> int:
         try:
             approved_covers = {}
             if args.workshop_cover_input:
-                settings = load_candidate_json(args.workshop_cover_input, 64 * 1024, owner_only=True)
-                approved_covers, cover_result = qualify_workshop_covers(settings)
+                cover_settings = load_candidate_json(args.workshop_cover_input, 64 * 1024, owner_only=True)
+            if cover_settings is not None:
+                approved_covers, cover_result = qualify_workshop_covers(cover_settings)
             cover_documents = workshop_cover_documents(cdn_root, workshop_manifest_items, approved_covers,
                                                        cover_result.get("workshop_cover_public_parent"))
             if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
@@ -382,21 +402,21 @@ def main() -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "items": manifest_items,
         }
-    locale_documents, locale_result = {}, {}
-    if args.locale_input or args.locale_parent or generation and (cdn_root / "community/locales").is_dir():
+    locale_documents, locale_result = {}, dict(editorial_result)
+    locale_settings = editorial.get("locales")
+    if args.locale_input or locale_settings is not None or authority is not None or generation and (cdn_root / "community/locales").is_dir():
         from community_locale_cdn import index_path, qualified_documents, retained_locale_documents
         from owned_publication import Blocked
 
         try:
             indexes, proof = {}, {}
             if args.locale_input:
-                settings = load_candidate_json(args.locale_input, 64 * 1024, owner_only=True)
-                indexes, locale_documents, proof = qualified_documents(settings, manifest)
+                locale_settings = load_candidate_json(args.locale_input, 64 * 1024, owner_only=True)
+            if locale_settings is not None:
+                indexes, locale_documents, proof = qualified_documents(locale_settings, manifest)
                 locale_result.update(locale_test_job_id=proof["test_job_id"],
                                      locale_candidate_sha256=proof["candidate_sha256"])
-            if args.locale_parent:
-                authority = load_candidate_json(args.locale_parent, 64 * 1024, owner_only=True)
-                authority_hash = hashlib.sha256(go_canonical_json_bytes(authority)).hexdigest()
+            if authority is not None:
                 parent_matches = not proof or proof["public_parent"] == authority_hash
                 cover_matches = cover_result.get("workshop_cover_public_parent", authority_hash) == authority_hash
                 if not parent_matches or not cover_matches:

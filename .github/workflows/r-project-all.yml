@@ -1547,7 +1547,12 @@ jobs:
             editorial_gate+=(--require-editorial-workshop)
           fi
           locale_parent=()
-          if [[ -d web-r_CDN2_community/community/locales ]]; then
+          editorial_handoff=()
+          owner_handoff="/var/lib/webr-community-publication-inputs/editorial-handoff.json"
+          if [[ -e "$owner_handoff" || -L "$owner_handoff" ]]; then
+            editorial_handoff+=(--editorial-handoff "$owner_handoff")
+          fi
+          if [[ -d web-r_CDN2_community/community/locales ]] || (( ${#editorial_handoff[@]} )); then
             parent="$COMMUNITY_RUNTIME_DIR/locale-parent.json"
             (umask 077; python scripts/webr_community_publication_fallback.py locale-parent \
               --runtime-dir "$COMMUNITY_RUNTIME_DIR" --sql-source statground-sql > "$parent")
@@ -1577,7 +1582,7 @@ jobs:
             --candidate-receipt "$COMMUNITY_RUNTIME_DIR/loader-receipt.json" \
             --candidate-projection "$COMMUNITY_RUNTIME_DIR/candidate-cdn-projection.json" \
             --generation-rows-file "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl" \
-            "${editorial_gate[@]}" "${locale_parent[@]}" \
+            "${editorial_gate[@]}" "${locale_parent[@]}" "${editorial_handoff[@]}" \
             > "$COMMUNITY_RUNTIME_DIR/community-export.json"
           python - <<'PY'
           import json
@@ -1591,6 +1596,11 @@ jobs:
           hashes = re.compile(r"[0-9a-f]{64}")
           if report.get("export_deferred") or report.get("generation") != generation or report.get("generation_complete") is not True:
               raise SystemExit("community export did not complete the exact loader generation")
+          if "editorial_handoff_status" in report:
+              status = report["editorial_handoff_status"]
+              if status not in {"selected", "parent_changed"}:
+                  raise SystemExit("community editorial handoff state is invalid")
+              print("Community editorial handoff " + status)
           if (
               report.get("workshop_complete") is not True
               or int(report.get("workshop_item_count") or 0) <= 0
