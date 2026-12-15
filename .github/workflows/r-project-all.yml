@@ -1684,6 +1684,7 @@ jobs:
         if: steps.publication_admission.outputs.publish == 'true'
         id: community_preflight
         run: |
+          umask 077
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
           publisher="statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py"
           endpoints=(
@@ -1713,6 +1714,9 @@ jobs:
           if parent.exists() and receipt["current_generation"] != json.loads(parent.read_bytes())["generation"]:
               raise SystemExit("the active Community locale parent changed during staging")
           PY
+          python scripts/verify_community_editorial_release.py bind-workflow-preflight \
+            --runtime-dir "$COMMUNITY_RUNTIME_DIR" --source-sha "$GITHUB_SHA" \
+            --cdn-proof web-r_CDN2_community/community/ko/generation-proof.json
 
       - name: Publish and reopen exact application readers
         if: steps.publication_admission.outputs.publish == 'true'

@@ -17,6 +17,9 @@ import verify_community_editorial_release as postflight
 TRANSITION = "9085370d-490a-2b4e-da0e-81d7dd2fc836"
 ACK = "b494a6e0-2428-241f-060a-d1bb814646d3"
 GENERATION = "2026-12-16 00:00:00.000001"
+PARENT = "2026-12-15 00:00:00.000001"
+SOURCE = "a" * 40
+BUNDLE = "e" * 64
 BATCH = {"source_commit": "a" * 40, "locale_hashes": {}}
 READER = {"community_authority": "c" * 64, "verified_cover_ids": ["rconf-user-2004"]}
 PROOF = {"readers": dict.fromkeys(postflight.PUBLIC_ORIGINS, READER)}
@@ -54,6 +57,8 @@ class EditorialReleaseTests(unittest.TestCase):
         self.record("community-export.json", {"editorial_handoff_status": "parent_changed"})
         with patch.object(postflight, "read_handoff") as handoff:
             self.assertEqual(postflight.prepare(self.runtime, self.handoff), {"status": "not_selected"})
+            self.assertEqual(postflight.bind_workflow_prelease(self.runtime, SOURCE, self.runtime / "irrelevant"),
+                             {"status": "not_selected"})
         handoff.assert_not_called()
         self.assertEqual(postflight.released(self.runtime, self.journal), {"status": "not_selected"})
         self.assertFalse(self.journal.exists())
@@ -68,7 +73,7 @@ class EditorialReleaseTests(unittest.TestCase):
         provenance = {"editorial_handoff_status": "selected", "editorial_handoff_sha256": "b" * 64,
                       "editorial_transfer_receipt_sha256": "4" * 64,
                       "editorial_packet_candidate_sha256": {"covers": "2" * 64}}
-        parent = {"generation": "2026-12-15 00:00:00.000001"}
+        parent = {"generation": PARENT}
         parent_authority = digest(postflight.go_canonical_json_bytes(parent))
         self.record("locale-parent.json", parent)
         proof = {"generation": GENERATION, "complete": True, "item_count": 3,
@@ -98,7 +103,7 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(plan["batches"]["covers"], {**BATCH, "repo": str(signed.repo), "selection": signed.selection})
 
     def native_prelease(self):
-        return postflight.prelease(self.runtime, "a" * 40, self.runtime, self.runtime / "generation-proof.json",
+        return postflight.prelease(self.runtime, SOURCE, self.runtime, self.runtime / "generation-proof.json",
                                    self.runtime / "client-package.tgz")
 
     def test_native_preflight_binds_staging_plan_and_reuses_identical_receipt(self):
@@ -146,8 +151,83 @@ class EditorialReleaseTests(unittest.TestCase):
                 "--reader-inventory", str(self.runtime / "reader-inventory.json"),
                 "--reader-timeout-seconds", "90", "--clickhouse-client", str(self.runtime / "clickhouse-client")]
 
-    def test_protected_release_receipt_survives_runtime_loss_and_readback_resumes_without_publishing(self):
+    def run_candidate(self, publish, argv=None):
+        return postflight.run_signed_publication(
+            self.runtime, argv if argv is not None else self.publish_args(), publish,
+            source_sha=SOURCE, bundle_sha256=BUNDLE,
+        )
+
+    def ready_for_publication(self):
         self.signed_prepared()
+
+        def native_report(args):
+            return {"status": "preflight_pass", "generation": args.generation, "current_generation": PARENT,
+                    "reader_count": 3, "source_sha": SOURCE, "bundle_sha256": BUNDLE, "sql_sha": postflight.SQL_SHA,
+                    "cdn_commit": args.cdn_commit, "cdn_proof_sha256": args.cdn_proof_sha256}
+
+        with (patch.object(postflight, "native_preflight", side_effect=native_report),
+              patch.object(postflight, "require_live_locale_parent")):
+            return self.native_prelease()
+
+    def test_missing_preflight_blocks_the_publisher_without_consuming_the_intent(self):
+        self.signed_prepared()
+        publish = Mock()
+        with self.assertRaisesRegex(Blocked, "prelease_receipt_missing"):
+            self.run_candidate(publish)
+        self.assertEqual(list(self.journal.glob("publication-intents/*/intent.json")), [])
+        publish.assert_not_called()
+
+    def test_mismatched_preflight_blocks_the_publisher_without_consuming_the_intent(self):
+        original = self.ready_for_publication()
+        publish = Mock()
+        for field, value in (("postflight_plan_sha256", "1" * 64), ("current_generation", GENERATION),
+                             ("cdn_proof_sha256", "2" * 64), ("source_sha", "3" * 40),
+                             ("bundle_sha256", "4" * 64)):
+            with self.subTest(field=field):
+                (self.runtime / postflight.PRELEASE).write_bytes(canonical({**original, field: value}))
+                with self.assertRaisesRegex(Blocked, "prelease_receipt_changed"):
+                    self.run_candidate(publish)
+        self.assertEqual(list(self.journal.glob("publication-intents/*/intent.json")), [])
+        publish.assert_not_called()
+
+    def test_missing_signed_export_marker_does_not_fall_back_to_ordinary_publishing(self):
+        _, export = self.signed_prepared()
+        export.pop("editorial_transfer_receipt_sha256")
+        (self.runtime / "community-export.json").write_bytes(canonical(export))
+        publish = Mock()
+        with self.assertRaisesRegex(Blocked, "prelease_stage_changed"):
+            self.run_candidate(publish)
+        publish.assert_not_called()
+
+    def test_workflow_preflight_is_bound_and_accepted_by_the_same_publish_gate(self):
+        self.signed_prepared()
+        raw = {"status": "preflight_pass", "generation": GENERATION, "current_generation": PARENT,
+               "orphan_bootstrap_ready": False, "reader_count": 3}
+        self.record(postflight.WORKFLOW_PREFLIGHT, raw)
+        with patch.object(postflight, "prelease_source_selection", return_value={"bundle_sha256": BUNDLE}):
+            bound = postflight.bind_workflow_prelease(self.runtime, SOURCE, self.runtime / "generation-proof.json")
+        self.assertEqual(bound["workflow_preflight_sha256"], digest(canonical(raw)))
+
+        def publisher_receipt():
+            print(json.dumps(self.receipt))
+            return 0
+
+        publish = Mock(side_effect=publisher_receipt)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.run_candidate(publish), 0)
+        publish.assert_called_once_with()
+
+    def test_workflow_receipt_for_a_different_parent_cannot_be_bound(self):
+        self.signed_prepared()
+        self.record(postflight.WORKFLOW_PREFLIGHT,
+                    {"status": "preflight_pass", "generation": GENERATION, "current_generation": GENERATION,
+                     "orphan_bootstrap_ready": False, "reader_count": 3})
+        with self.assertRaisesRegex(Blocked, "prelease_reader_receipt_changed"):
+            postflight.bind_workflow_prelease(self.runtime, SOURCE, self.runtime / "generation-proof.json")
+        self.assertFalse((self.runtime / postflight.PRELEASE).exists())
+
+    def test_protected_release_receipt_survives_runtime_loss_and_readback_resumes_without_publishing(self):
+        self.ready_for_publication()
 
         def publisher_receipt():
             print(json.dumps(self.receipt))
@@ -155,11 +235,13 @@ class EditorialReleaseTests(unittest.TestCase):
 
         publish = Mock(side_effect=publisher_receipt)
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(postflight.run_signed_publication(self.runtime, self.publish_args(), publish), 0)
-            self.assertEqual(postflight.run_signed_publication(self.runtime, self.publish_args(), publish), 0)
+            self.assertEqual(self.run_candidate(publish), 0)
+            (self.runtime / postflight.PRELEASE).unlink()
+            self.assertEqual(self.run_candidate(publish), 0)
         self.assertEqual(list(map(json.loads, output.getvalue().splitlines())), [self.receipt] * 2)
         publish.assert_called_once_with()
         intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
+        self.assertIn("prelease_sha256", postflight.read_record(intent / "intent.json")[0])
         self.runtime.rename(self.runtime.with_name("lost-runtime"))
         with patch.object(postflight, "readback", return_value=PROOF) as readback:
             result = postflight.resume_publication_readback(intent)
@@ -170,12 +252,12 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(result["native_receipt_sha256"], digest(canonical(self.receipt)))
 
     def test_unknown_native_outcome_blocks_a_second_publisher_invocation(self):
-        self.signed_prepared()
+        self.ready_for_publication()
         publish = Mock(side_effect=RuntimeError("fixture process interrupted"))
         with self.assertRaisesRegex(RuntimeError, "process interrupted"):
-            postflight.run_signed_publication(self.runtime, self.publish_args(), publish)
+            self.run_candidate(publish)
         with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
-            postflight.run_signed_publication(self.runtime, self.publish_args(), publish)
+            self.run_candidate(publish)
         intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
         with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
             postflight.resume_publication_readback(intent)
@@ -185,12 +267,12 @@ class EditorialReleaseTests(unittest.TestCase):
         self.signed_prepared()
         publish = Mock()
         with self.assertRaisesRegex(Blocked, "publication_operands"):
-            postflight.run_signed_publication(self.runtime, self.publish_args() + ["--generation", "different"], publish)
+            self.run_candidate(publish, self.publish_args() + ["--generation", "different"])
         self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
         publish.assert_not_called()
 
     def test_rebuilding_generation_for_same_signed_inputs_cannot_publish_twice(self):
-        self.signed_prepared()
+        self.ready_for_publication()
 
         def publisher_receipt():
             print(json.dumps(self.receipt))
@@ -198,7 +280,7 @@ class EditorialReleaseTests(unittest.TestCase):
 
         publish = Mock(side_effect=publisher_receipt)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(postflight.run_signed_publication(self.runtime, self.publish_args(), publish), 0)
+            self.assertEqual(self.run_candidate(publish), 0)
         next_generation = "2026-12-16 00:00:00.000002"
         proof_path = self.runtime / "generation-proof.json"
         export_path = self.runtime / "community-export.json"
@@ -215,7 +297,7 @@ class EditorialReleaseTests(unittest.TestCase):
         for path, record in ((proof_path, proof), (export_path, export), (cdn_path, cdn), (plan_path, plan)):
             path.write_bytes(canonical(record))
         with self.assertRaisesRegex(Blocked, "publication_intent_changed"):
-            postflight.run_signed_publication(self.runtime, self.publish_args(next_generation), publish)
+            self.run_candidate(publish, self.publish_args(next_generation))
         publish.assert_called_once_with()
 
     def test_selected_release_requires_immutable_cdn_verification_before_a_plan(self):
@@ -322,12 +404,15 @@ class EditorialReleaseTests(unittest.TestCase):
         names = [step["name"] for step in steps]
         immutable = names.index("Verify immutable jsDelivr generation and complete Workshop")
         prepared = names.index("Prepare public readback of the selected editorial release")
+        preflight = names.index("Preflight exact application reader transition")
         published = names.index("Publish and reopen exact application readers")
         verified = names.index("Verify released editorial content on both public hosts")
         self.assertLess(immutable, prepared)
-        self.assertLess(prepared, published)
+        self.assertLess(prepared, preflight)
+        self.assertLess(preflight, published)
         self.assertLess(published, verified)
         self.assertIn('$COMMUNITY_EDITORIAL_STATE_DIR/editorial-handoff.json', steps[prepared]["run"])
+        self.assertIn("verify_community_editorial_release.py bind-workflow-preflight", steps[preflight]["run"])
         self.assertIn('$COMMUNITY_EDITORIAL_STATE_DIR/editorial-readbacks', steps[verified]["run"])
         self.assertIn("verify_community_editorial_release.py released", steps[verified]["run"])
         self.assertNotIn("invoke_source_selected_publisher", steps[verified]["run"])

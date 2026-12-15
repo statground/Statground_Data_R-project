@@ -279,7 +279,8 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
             any(arg == "--prelease-runtime-proof-bundle" or arg.startswith("--prelease-runtime-proof-bundle=") for arg in argv)):
         raise RuntimeInputError("source-qualified publisher arguments differ")
     environment = dict(os.environ)
-    owned = input_bundles(environment, OWNER_INPUT_DIR, environment.get("GITHUB_SHA", ""), SQL_SHA,
+    source_sha = environment.get("GITHUB_SHA", "")
+    owned = input_bundles(environment, OWNER_INPUT_DIR, source_sha, SQL_SHA,
                           prelease_runtime_proof_bundle=OWNER_INPUT_DIR / PRELEASE_BUNDLE_FILE)
     try:
         inventory_index = argv.index("--reader-inventory")
@@ -303,7 +304,8 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
             recheck=lambda: prelease_source_selection() == selected, prelease_selection=selected,
         )
 
-    return run_signed_publication(runtime, argv, publish)
+    return run_signed_publication(runtime, argv, publish, source_sha=source_sha,
+                                  bundle_sha256=selected["bundle_sha256"])
 
 
 def invoke_checked_sql_publisher(

@@ -17,7 +17,9 @@ from zipfile import BadZipFile
 
 from community_editorial_handoff import SignedEditorialInput, editorial_path, read_handoff, read_settings
 from export_community_cdn import go_canonical_json_bytes
-from materialize_community_publication_runtime import RuntimeInputError, native_preflight, private_owner_bytes, write_owner_only
+from materialize_community_publication_runtime import (
+    RuntimeInputError, SQL_SHA, native_preflight, prelease_source_selection, private_owner_bytes, write_owner_only,
+)
 from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import command, exact_repo, materialize, source_file
 from qualify_webr_community_locales import COMMIT, LOCALES, PUBLIC_ORIGINS, REPOSITORY, SELECTION, receipt_artifact
@@ -29,7 +31,8 @@ TOOLS = ("verify_testgo.py", "inventory.py", "prepare.py")
 PLAN = "editorial-readback-plan.json"
 SCHEMA = "webr.r-community.editorial-postflight.v1"
 PRELEASE_SCHEMA = "webr.r-community.editorial-prelease.v1"
-PRELEASE = "publisher-preflight.json"
+WORKFLOW_PREFLIGHT = "publisher-preflight.json"
+PRELEASE = "editorial-publisher-preflight.json"
 PUBLICATION_INTENT_SCHEMA = "webr.r-community.editorial-publication-intent.v1"
 PUBLICATION_INTENTS = "publication-intents"
 NATIVE_RECEIPT = "native-receipt.json"
@@ -170,6 +173,39 @@ def prelease(runtime, source_sha, runner_temp, proof_path, client_archive):
                            ("community-cdn-verified.json", cdn_sha), ("locale-parent.json", parent_sha)):
         if read_record(runtime / name)[1] != expected:
             raise Blocked("community_prelease_stage_changed")
+    return persist_prelease(runtime, report, plan_sha, binding)
+
+
+def bind_workflow_prelease(runtime, source_sha, proof_path):
+    export, export_sha = read_settings(runtime / "community-export.json")
+    if export.get("editorial_handoff_status") != "selected" or "editorial_transfer_receipt_sha256" not in export:
+        return {"status": "not_selected"}
+    plan, plan_sha = read_record(runtime / PLAN)
+    cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
+    binding = check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
+    parent, _ = read_record(runtime / "locale-parent.json")
+    if (digest(go_canonical_json_bytes(parent)) != binding["parent_authority"]
+            or parent.get("generation") != export["locale_parent_generation"]):
+        raise Blocked("community_prelease_parent_changed")
+    proof, proof_sha = read_settings(proof_path)
+    if proof_sha != binding["proof_sha256"] or proof["generation"] != plan["generation"]:
+        raise Blocked("community_prelease_proof_changed")
+    report, report_sha = read_record(runtime / WORKFLOW_PREFLIGHT)
+    readers = report.get("reader_count") if isinstance(report, dict) else None
+    if (type(readers) is not int or readers <= 0 or report.get("status") != "preflight_pass"
+            or report.get("generation") != plan["generation"]
+            or report.get("current_generation") != parent["generation"]
+            or report.get("orphan_bootstrap_ready") is not False):
+        raise Blocked("community_prelease_reader_receipt_changed")
+    selected = prelease_source_selection(source_sha)
+    result = {"status": "preflight_pass", "source_sha": source_sha, "sql_sha": SQL_SHA,
+              "bundle_sha256": selected["bundle_sha256"], "generation": plan["generation"],
+              "current_generation": parent["generation"], "cdn_commit": plan["cdn_commit"],
+              "cdn_proof_sha256": proof_sha, "reader_count": readers, "workflow_preflight_sha256": report_sha}
+    return persist_prelease(runtime, result, plan_sha, binding)
+
+
+def persist_prelease(runtime, report, plan_sha, binding):
     result = {**report, "schema": PRELEASE_SCHEMA, "postflight_plan_sha256": plan_sha, "staging": binding}
     path = runtime / PRELEASE
     try:
@@ -218,15 +254,37 @@ def signed_publication_operands(argv, plan):
         raise Blocked("community_prelease_proof_changed")
 
 
-def run_signed_publication(runtime, argv, publish):
+def required_prelease(runtime, plan, plan_sha, parent_generation, source_sha, bundle_sha256):
+    if not matches(COMMIT, source_sha) or not matches(HEX, bundle_sha256):
+        raise Blocked("community_prelease_source_unbound")
+    try:
+        receipt, receipt_sha = read_record(runtime / PRELEASE)
+    except FileNotFoundError:
+        raise Blocked("community_prelease_receipt_missing") from None
+    expected = {"schema": PRELEASE_SCHEMA, "status": "preflight_pass", "source_sha": source_sha, "sql_sha": SQL_SHA,
+                "bundle_sha256": bundle_sha256, "generation": plan["generation"], "current_generation": parent_generation,
+                "cdn_commit": plan["cdn_commit"], "cdn_proof_sha256": plan["staging"]["proof_sha256"],
+                "postflight_plan_sha256": plan_sha, "staging": plan["staging"]}
+    readers = receipt.get("reader_count") if isinstance(receipt, dict) else None
+    if type(readers) is not int or readers <= 0 or any(receipt.get(key) != value for key, value in expected.items()):
+        raise Blocked("community_prelease_receipt_changed")
+    return receipt_sha
+
+
+def run_signed_publication(runtime, argv, publish, *, source_sha, bundle_sha256):
     """Retain one native release receipt across transient publisher runtimes."""
     export_path = runtime / "community-export.json"
+    plan_path = runtime / PLAN
     if not export_path.exists():
+        if plan_path.exists():
+            raise Blocked("community_prelease_stage_changed")
         return publish()
     export, export_sha = read_settings(export_path)
     if export.get("editorial_handoff_status") != "selected" or "editorial_transfer_receipt_sha256" not in export:
+        if plan_path.exists() and "staging" in read_record(plan_path)[0]:
+            raise Blocked("community_prelease_stage_changed")
         return publish()
-    plan, _ = read_record(runtime / PLAN)
+    plan, plan_sha = read_record(plan_path)
     cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
     binding = check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     signed_publication_operands(argv, plan)
@@ -252,7 +310,9 @@ def run_signed_publication(runtime, argv, publish):
             raise Blocked("community_publication_intent_busy") from None
         intent_path, receipt_path = root / "intent.json", root / NATIVE_RECEIPT
         if intent_path.exists():
-            if read_record(intent_path)[0] != intent:
+            previous, _ = read_record(intent_path)
+            prelease_sha = previous.pop("prelease_sha256", None)
+            if previous != intent or (prelease_sha is not None and not matches(HEX, prelease_sha)):
                 raise Blocked("community_publication_intent_changed")
             if not receipt_path.exists():
                 raise Blocked("community_publication_outcome_unknown")
@@ -260,7 +320,9 @@ def run_signed_publication(runtime, argv, publish):
         else:
             if receipt_path.exists():
                 raise Blocked("community_publication_intent_changed")
-            save_atomic(intent_path, intent)
+            prelease_sha = required_prelease(runtime, plan, plan_sha, export["locale_parent_generation"],
+                                             source_sha, bundle_sha256)
+            save_atomic(intent_path, {**intent, "prelease_sha256": prelease_sha})
             for directory in (requests, journal, journal.parent):
                 sync_directory(directory)
             with contextlib.redirect_stdout(io.StringIO()) as output:
@@ -431,6 +493,10 @@ def main():
     check.add_argument("--runner-temp", type=Path, required=True)
     check.add_argument("--cdn-proof", type=Path, required=True)
     check.add_argument("--client-archive", type=Path, required=True)
+    workflow_check = sub.add_parser("bind-workflow-preflight")
+    workflow_check.add_argument("--runtime-dir", type=Path, required=True)
+    workflow_check.add_argument("--source-sha", required=True)
+    workflow_check.add_argument("--cdn-proof", type=Path, required=True)
     after = sub.add_parser("released")
     after.add_argument("--runtime-dir", type=Path, required=True)
     after.add_argument("--journal", type=Path, required=True)
@@ -445,6 +511,9 @@ def main():
         elif args.mode == "native-preflight":
             result = prelease(private_path(args.runtime_dir, directory=True), args.source_sha, args.runner_temp,
                               args.cdn_proof, args.client_archive)
+        elif args.mode == "bind-workflow-preflight":
+            result = bind_workflow_prelease(private_path(args.runtime_dir, directory=True), args.source_sha,
+                                            args.cdn_proof)
         elif args.mode == "released":
             result = released(private_path(args.runtime_dir, directory=True), args.journal)
         elif args.mode == "retry-publication":
