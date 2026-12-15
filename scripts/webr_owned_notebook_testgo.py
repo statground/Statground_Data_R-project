@@ -22,6 +22,11 @@ CONFIG = Path("/etc/webr-owned-notebook-testgo.json")
 ORIGIN = "https://testgo.web-r.org"
 TARGET = Path("/home/.webr-testgo-hdd/operations/notebook-native-overlay-retirement-20261213/catalog.json")
 SCHEMA = "webr.test-editorial-catalog.v1"
+STAGE = "webr.owned-notebook-testgo-stage.v1"
+RETIRE = "webr.owned-notebook-testgo-retire.v1"
+PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
+READER_FIELDS = ("title", "description", "data_markdown", "data_rcode", "data_rcode_result",
+                 "data_rpackage", "data_meta")
 TARGET_MOUNT = "/app/test-editorial-notebook.json"
 MAX_BYTES = 2 << 20
 
@@ -71,25 +76,44 @@ def installed_sha(config):
     return docker("exec", config["container"], "sha256sum", TARGET_MOUNT).decode().split()[0]
 
 
-def verify_reader(config, started, expected, record):
+def post(origin, name, fields):
+    request = Request(origin + name, data=urlencode(fields).encode(),
+                      headers={"Origin": origin, "X-Statground-Synthetic-Probe": "true",
+                               "Cache-Control": "no-cache"})
+    with urlopen(request, timeout=5) as response:
+        if response.geturl() != request.full_url:
+            raise ValueError("Notebook reader redirected")
+        return json.loads(response.read((8 << 20) + 1))
+
+
+def reader_has_notebook(origin, record, *, exact_title=False):
     identity = str(uuid5(NAMESPACE_URL, "https://github.com/statground/web-r_contents/notebooks/" + record["id"]))
     path = f"/webr/notebook/view/{identity}/"
-    request = Request(ORIGIN + "/blank/ajax_board/get_article_list/",
-                      data=urlencode({"tag": "notebook", "page": 1, "page_size": 20}).encode(),
-                      headers={"Origin": ORIGIN, "X-Statground-Synthetic-Probe": "true"})
+    fields = {"tag": "notebook", "page": 1, "page_size": 20}
+    if exact_title:
+        fields.update(search_scope="title", txt_search=record["title"])
+    listing = post(origin, "/blank/ajax_board/get_article_list/", fields)
+    if (listing.get("ok") is False or any(listing.get(field) for field in ("pending", "partial", "partial_sections"))
+            or sum(item.get("url") == path and item.get("title") == record["title"]
+                   for item in listing["list"].values()) != 1):
+        return False
+    if not exact_title:
+        return True
+    document = post(origin, "/webr/ajax_get_notebook_data/", {"notebook_id": identity})
+    return (document.get("ok") is True and document.get("can_edit") is False
+            and all(document["item"].get(field) == record[field] for field in READER_FIELDS))
+
+
+def verify_reader(config, started, expected, record, *, native=False):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         try:
             state = inspect(config)
             if state["StartedAt"] != started:
                 raise RuntimeError("testgo reader restarted during catalog verification")
-            if state["Health"]["Status"] == "healthy" and installed_sha(config) == expected:
-                with urlopen(request, timeout=5) as response:
-                    listing = json.load(response)
-                if (not any(listing.get(field) for field in ("pending", "partial", "partial_sections"))
-                        and sum(item.get("url") == path and item.get("title") == record["title"]
-                                for item in listing["list"].values()) == 1):
-                    return
+            if (state["Health"]["Status"] == "healthy" and installed_sha(config) == expected
+                    and reader_has_notebook(ORIGIN, record, exact_title=native)):
+                return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             pass
         time.sleep(1)
@@ -103,7 +127,7 @@ def candidate(config, envelope):
     slug, = request["content_ids"]
     catalog = envelope["catalog"]
     record, = catalog["entries"]
-    if (envelope["schema"] != "webr.owned-notebook-testgo-stage.v1" or digest(canonical(request)) != envelope["job_id"]
+    if (envelope["schema"] not in {STAGE, RETIRE} or digest(canonical(request)) != envelope["job_id"]
             or not re.fullmatch("[a-f0-9]{64}", envelope["artifact_sha256"])
             or request["app"] != "webr" or request["job_type"] != "notebook.preview"
             or request["target_environment"] != "testgo" or request["repository"] != "statground/web-r_contents"
@@ -114,7 +138,34 @@ def candidate(config, envelope):
     return slug, record
 
 
+def retire(config, before, catalog, record, existing, started, retired):
+    slug = record["id"]
+    if not all(reader_has_notebook(origin, record, exact_title=True) for origin in PUBLIC_ORIGINS):
+        raise RuntimeError("both public readers must confirm the exact Notebook")
+    fingerprint = (digest(canonical(record)) + "\n").encode()
+    if retired.exists() and retired.read_bytes() != fingerprint:
+        raise ValueError("retired Notebook differs from signed request")
+    if existing:
+        updated = canonical({**catalog, "entries": [row for row in catalog["entries"] if row["id"] != slug]})
+        write_catalog(updated, before)
+        try:
+            verify_reader(config, started, digest(updated), record, native=True)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            write_catalog(before, updated)
+            raise
+    else:
+        updated = before
+        verify_reader(config, started, digest(updated), record, native=True)
+    if not retired.exists():
+        with retired.open("xb") as receipt:
+            receipt.write(fingerprint)
+            receipt.flush()
+            os.fsync(receipt.fileno())
+    return {"state": "retired" if existing else "already_native", "id": slug, "sha256": digest(updated)}
+
+
 def apply(config, envelope):
+    action = envelope["schema"]
     slug, record = candidate(config, envelope)
     with (TARGET.parent / "owned-test-editorial.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -129,8 +180,16 @@ def apply(config, envelope):
             raise ValueError("invalid installed testgo catalog")
         existing = [row for row in catalog["entries"] if row["id"] == slug]
         backup = TARGET.parent / (slug + ".owned-testgo-before.json")
+        retired = TARGET.parent / (slug + ".owned-testgo-retired.sha256")
         if existing and existing != [record]:
             raise ValueError("testgo candidate requires reconciliation")
+        if action == RETIRE:
+            return retire(config, before, catalog, record, existing, state["StartedAt"], retired)
+        if retired.exists():
+            if retired.read_text().strip() != digest(canonical(record)) or existing:
+                raise ValueError("retired Notebook requires reconciliation")
+            verify_reader(config, state["StartedAt"], digest(before), record, native=True)
+            return {"state": "already_native", "id": slug, "sha256": digest(before)}
         if existing:
             verify_reader(config, state["StartedAt"], digest(before), record)
             return {"state": "already_present", "id": slug, "sha256": digest(before)}

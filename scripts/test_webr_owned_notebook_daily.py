@@ -63,6 +63,45 @@ class DailyNotebookTest(unittest.TestCase):
                 self.assertEqual(verify_reader.call_count, 2)
                 docker.assert_not_called()
 
+    def test_retire_exact_native_notebook_only_after_both_readers_pass(self):
+        key = Ed25519PrivateKey.generate()
+        config = {"public_key": key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()}
+        request = {"app": "webr", "job_type": "notebook.preview", "repository": daily.SOURCE,
+                   "target_environment": "testgo", "content_ids": [SLUG], "run_key": SLOT}
+        record = {"id": SLUG, "created_at": SLOT, "title": "Verified Notebook"}
+        other = {"id": "another-existing-notebook"}
+        original = canonical({"schema": testgo.SCHEMA, "entries": [other, record]})
+        envelope = {"request": request, "job_id": digest(canonical(request)),
+                    "catalog": {"schema": testgo.SCHEMA, "entries": [record]}, "artifact_sha256": "d" * 64}
+
+        def input_for(action):
+            body = {**envelope, "schema": action}
+            return {**body, "signature": key.sign(canonical(body)).hex()}
+
+        with TemporaryDirectory() as work:
+            catalog = Path(work) / "catalog.json"
+            catalog.write_bytes(original)
+            with (patch.object(testgo, "TARGET", catalog),
+                  patch.object(testgo, "inspect", return_value={
+                      "Health": {"Status": "healthy"}, "StartedAt": "same-process",
+                  }),
+                  patch.object(testgo, "reader_has_notebook", side_effect=[True, False]) as readers,
+                  patch.object(testgo, "verify_reader") as verify_reader):
+                with self.assertRaisesRegex(RuntimeError, "both public readers"):
+                    testgo.apply(config, input_for(testgo.RETIRE))
+                self.assertEqual(catalog.read_bytes(), original)
+                readers.side_effect = None
+                readers.return_value = True
+                verify_reader.side_effect = RuntimeError("testgo reader did not reload")
+                with self.assertRaisesRegex(RuntimeError, "did not reload"):
+                    testgo.apply(config, input_for(testgo.RETIRE))
+                self.assertEqual(catalog.read_bytes(), original)
+                verify_reader.side_effect = None
+                self.assertEqual(testgo.apply(config, input_for(testgo.RETIRE))["state"], "retired")
+                self.assertEqual(testgo.apply(config, input_for(testgo.RETIRE))["state"], "already_native")
+                self.assertEqual(testgo.apply(config, input_for(testgo.STAGE))["state"], "already_native")
+                self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other])
+
     def test_pending_day_recovers_without_reopening_the_next_slot(self):
         config = {"repository_path": "/owner/source"}
         now = datetime.fromisoformat(SLOT)
