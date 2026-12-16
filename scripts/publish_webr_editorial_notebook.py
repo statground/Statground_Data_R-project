@@ -381,14 +381,59 @@ def public_search_contains(origin, row, path, language=None):
 
 
 def public_list_contains(origin, row, path, **fields):
+    result = public_notebook_list(origin, page=1, **fields)
+    if result is None:
+        return False
+    matches = [entry for entry in result["list"].values() if entry.get("url") == path]
+    return len(matches) == 1 and matches[0].get("title") == row["title"]
+
+
+def public_notebook_list(origin, **fields):
     result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", {
-        "tag": "notebook", "page": 1, **fields,
+        "tag": "notebook", **fields,
     }))
     if (result.get("pending") or result.get("partial") or result.get("partial_sections")
-            or result.get("ok") is False):
+            or result.get("ok") is False or result.get("complete") is False):
+        return None
+    return result
+
+
+def localized_notebook_list_matches(origin, row, path):
+    page_size = 50
+    source = public_notebook_list(origin, page=1, page_size=page_size, source_only="true")
+    if source is None:
         return False
-    entries = result["list"].values()
-    return sum(entry.get("url") == path and entry.get("title") == row["title"] for entry in entries) == 1
+    total = source["count"]["cnt"]
+    if type(total) is not int or total <= 0:
+        return False
+    pages = (total + page_size - 1) // page_size
+    found = []
+    for page in range(1, pages + 1):
+        if page > 1:
+            source = public_notebook_list(origin, page=page, page_size=page_size, source_only="true")
+        if source is None or source["count"]["cnt"] != total:
+            return False
+        entries = source["list"].values()
+        if len(entries) != min(page_size, total - (page - 1) * page_size):
+            return False
+        found.extend(page for entry in entries if entry.get("url") == path)
+    if len(found) != 1:
+        return False
+    variants = json.loads(row["data_meta"])["editorial_locales"]["variants"]
+    if set(variants) != set(SUPPORTED_LANGUAGES):
+        return False
+    expected_page_size = min(page_size, total - (found[0] - 1) * page_size)
+    for language in SUPPORTED_LANGUAGES:
+        localized = public_notebook_list(origin, page=found[0], page_size=page_size, lang=language)
+        if localized is None or localized["count"]["cnt"] != total:
+            return False
+        entries = localized["list"].values()
+        if len(entries) != expected_page_size:
+            return False
+        matches = [entry for entry in entries if entry.get("url") == path]
+        if len(matches) != 1 or matches[0].get("title") != variants[language]["title"]:
+            return False
+    return True
 
 
 def public_sitemap_contains(origin, path, languages=()):
@@ -474,6 +519,8 @@ def require_testgo(row):
         ("sitemap", lambda: public_sitemap_contains(TESTGO, path, notebook_sitemap_languages(row))),
         ("localized_reader_output", lambda: localized_notebook_reader_matches(TESTGO, row)),
         ("localized_title_search", lambda: localized_notebook_search_matches(TESTGO, row, path)),
+        ("localized_list", lambda: (not notebook_sitemap_languages(row)
+                                    or localized_notebook_list_matches(TESTGO, row, path))),
     )
     for name, verify in checks:
         try:
@@ -491,7 +538,7 @@ def public_visibility(row):
     for origin in PUBLIC_ORIGINS:
         checks = {}
         for name, verify in (
-            ("list", lambda: (bool(public_response(origin + "/community/notebook/")) if languages
+            ("list", lambda: (localized_notebook_list_matches(origin, row, path) if languages
                               else public_list_contains(origin, row, path, page_size=20))),
             ("detail", lambda: (bool(public_response(origin + path)) and notebook_reader_matches(origin, row)
                                 and localized_notebook_reader_matches(origin, row))),

@@ -333,6 +333,57 @@ class EditorialPublicationTest(unittest.TestCase):
         with patch.object(publisher, "public_response", return_value=json.dumps(response)):
             self.assertFalse(publisher.public_search_contains(publisher.PUBLIC_CANONICAL, row, path))
 
+    def test_localized_notebook_list_checks_the_existing_page_and_every_edition(self):
+        _, row = self.native_fixture()
+        path = f"/webr/notebook/view/{row['uuid_share']}/"
+        variants = json.loads(row["data_meta"])["editorial_locales"]["variants"]
+        ordinary = {"url": "/other/", "title": "Other Notebook"}
+
+        def response(_url, fields, issue=None):
+            language = fields.get("lang")
+            if fields["page"] == 1:
+                items = [{"url": f"/other/{index}/"} for index in range(50)]
+                if issue == "duplicate":
+                    items[0] = {"url": path, "title": row["title"]}
+            else:
+                title = variants[language]["title"] if language else row["title"]
+                items = [{"url": path, "title": title}, ordinary]
+                if issue == "changed_title" and language == "uk":
+                    items[0] = {"url": path, "title": row["title"]}
+            return json.dumps({
+                "count": {"cnt": 52},
+                "list": dict(enumerate(items)),
+                "partial": issue == "partial" and language == "uk",
+            })
+
+        origin = publisher.TESTGO
+        with patch.object(publisher, "public_response", side_effect=response) as read:
+            self.assertTrue(publisher.localized_notebook_list_matches(origin, row, path))
+            observed = [call.args[1] for call in read.call_args_list]
+            self.assertEqual([fields["page"] for fields in observed if fields.get("source_only")], [1, 2])
+            self.assertEqual({(fields["lang"], fields["page"]) for fields in observed if "lang" in fields},
+                             {(code, 2) for code in publisher.SUPPORTED_LANGUAGES})
+
+        for issue in ("duplicate", "changed_title", "partial"):
+            with self.subTest(issue=issue), patch.object(
+                    publisher, "public_response", side_effect=lambda url, fields: response(url, fields, issue)):
+                self.assertFalse(publisher.localized_notebook_list_matches(origin, row, path))
+
+    def test_locale_registration_halts_when_testgo_list_is_missing(self):
+        existing, candidate = self.native_fixture()
+        with (patch.object(publisher, "current_revision", return_value=existing),
+              patch.object(publisher, "public_response", return_value=b"ready"),
+              patch.object(publisher, "notebook_reader_matches", return_value=True),
+              patch.object(publisher, "public_search_contains", return_value=True),
+              patch.object(publisher, "public_sitemap_contains", return_value=True),
+              patch.object(publisher, "localized_notebook_reader_matches", return_value=True),
+              patch.object(publisher, "localized_notebook_search_matches", return_value=True),
+              patch.object(publisher, "localized_notebook_list_matches", return_value=False),
+              patch.object(publisher, "append_locale_revision") as append):
+            with self.assertRaisesRegex(ValueError, "before registration: localized_list"):
+                publisher.register({}, candidate, True)
+            append.assert_not_called()
+
     def test_localized_title_search_uses_same_detail_url_in_all_languages(self):
         _, row = self.native_fixture()
         path = f"/webr/notebook/view/{row['uuid_share']}/"
