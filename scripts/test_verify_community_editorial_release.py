@@ -247,6 +247,10 @@ class EditorialReleaseTests(unittest.TestCase):
         intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
         self.assertIn("prelease_sha256", postflight.read_record(intent / "intent.json")[0])
         self.runtime.rename(self.runtime.with_name("lost-runtime"))
+        pending = postflight.publication_status(self.journal, intent.name)
+        self.assertEqual(pending["status"], "applied")
+        self.assertEqual(pending["transition_id"], TRANSITION)
+        self.assertFalse((self.journal / TRANSITION).exists())
         with patch.object(postflight, "readback", return_value=PROOF) as readback:
             recovered = postflight.retry_latest_publication(self.journal)
             result = postflight.resume_publication_readback(intent)
@@ -256,15 +260,53 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(result["transition_id"], TRANSITION)
         self.assertEqual(result["status"], "verified")
         self.assertEqual(result["native_receipt_sha256"], digest(canonical(self.receipt)))
+        verified = postflight.publication_status(self.journal, intent.name)
+        self.assertEqual(verified["status"], "live_verified")
+        self.assertEqual(verified["native_receipt_sha256"], pending["native_receipt_sha256"])
+        self.assertEqual(verified["readback_receipt_sha256"],
+                         postflight.read_record(self.journal / TRANSITION / postflight.RESULT)[1])
+        cli = subprocess.run(
+            [sys.executable, "-EsB", postflight.__file__, "publication-status", "--journal", str(self.journal),
+             "--intent-sha256", intent.name], env={"PATH": os.defpath}, capture_output=True, check=True, timeout=8,
+        )
+        self.assertEqual(json.loads(cli.stdout), verified)
+        (intent / postflight.NATIVE_RECEIPT).write_bytes(canonical({**self.receipt, "fence_token": 10}))
+        with self.assertRaisesRegex(Blocked, "postflight_checkpoint"):
+            postflight.publication_status(self.journal, intent.name)
+
+    def test_publication_status_does_not_create_a_missing_intent(self):
+        postflight.journal_identity(self.journal, create=True)
+        result = postflight.publication_status(self.journal, "b" * 64)
+        self.assertEqual(result["status"], "not_submitted")
+        self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
+
+    def test_publication_status_observes_a_receipt_written_during_the_query(self):
+        intent = self.journal_candidate("a")
+
+        def publisher_finished(_root):
+            write_owner_only(intent / postflight.NATIVE_RECEIPT, canonical(self.receipt))
+            return False
+
+        with patch.object(postflight, "publisher_is_running", side_effect=publisher_finished):
+            status = postflight.publication_status(self.journal, intent.name)
+        self.assertEqual((status["status"], status["transition_id"]), ("applied", TRANSITION))
+        self.assertFalse((self.journal / TRANSITION).exists())
 
     def test_unknown_native_outcome_blocks_a_second_publisher_invocation(self):
         self.ready_for_publication()
-        publish = Mock(side_effect=RuntimeError("fixture process interrupted"))
+        def abort_publication():
+            intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
+            self.assertEqual(postflight.publication_status(self.journal, intent.name)["status"], "running")
+            raise RuntimeError("fixture process interrupted")
+
+        publish = Mock(side_effect=abort_publication)
         with self.assertRaisesRegex(RuntimeError, "process interrupted"):
             self.run_candidate(publish)
         with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
             self.run_candidate(publish)
         intent, = (self.journal / postflight.PUBLICATION_INTENTS).iterdir()
+        status = postflight.publication_status(self.journal, intent.name)
+        self.assertEqual((status["status"], status["reason"]), ("blocked", "community_publication_outcome_unknown"))
         with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
             postflight.resume_publication_readback(intent)
         self.assertEqual(postflight.retry_latest_publication(self.journal),
