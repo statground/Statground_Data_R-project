@@ -6,17 +6,20 @@
     "rconf-dsc-2005": {
       "source_id": "official:r:conferences",
       "canonical_url": "https://www.r-project.org/conferences/DSC-2005/",
-      "sha256": "d4a9774b7886b51310c85bfd88b355305641782857265d1ba4091927a47ebce1"
+      "sha256": "d4a9774b7886b51310c85bfd88b355305641782857265d1ba4091927a47ebce1",
+      "alt_ko": "책상 위 브라운관 모니터의 산점도와 케이블로 연결된 서버 뒤로 시애틀 물가가 보인다."
     },
     "rconf-r-summit-2015": {
       "source_id": "official:r:conferences",
       "canonical_url": "https://www.r-project.org/conferences/rsummit-2015/rsummit2015/",
-      "sha256": "e6a0fabc78ff614dea6753e1a76ceacb4f4b14c20770d1d34518e5b764dacd1f"
+      "sha256": "e6a0fabc78ff614dea6753e1a76ceacb4f4b14c20770d1d34518e5b764dacd1f",
+      "alt_ko": "원탁에 둘러앉은 사람들이 톱니바퀴, 패키지 상자, 여러 겹의 그림으로 표현한 세 가지 자료를 가리킨다."
     },
     "rconf-user-2027": {
       "source_id": "editorial:webr:user2027-latinr",
       "canonical_url": "https://user2027.r-project.org/",
-      "sha256": "1868b8a6fef6bbe024dc249e4ac43a2c42987eee2183b10bc74e269f3cb12fbb"
+      "sha256": "1868b8a6fef6bbe024dc249e4ac43a2c42987eee2183b10bc74e269f3cb12fbb",
+      "alt_ko": "산티아고 알라메다를 배경으로 사람들이 신고전주의풍 건물 입구로 걸어가고, 멀리 산이 보인다."
     }
   }
 }
