@@ -281,20 +281,22 @@ def signed_intent_path(journal, plan, export):
     return journal / PUBLICATION_INTENTS / digest(canonical(identity)), identity
 
 
-def run_signed_publication(runtime, argv, publish, *, source_sha, bundle_sha256):
+def run_signed_publication(runtime, argv, publish, *, source_sha, bundle_sha256, expected_plan_sha=None):
     """Retain one native release receipt across transient publisher runtimes."""
     export_path = runtime / "community-export.json"
     plan_path = runtime / PLAN
     if not export_path.exists():
-        if plan_path.exists():
+        if expected_plan_sha is not None or plan_path.exists():
             raise Blocked("community_prelease_stage_changed")
         return publish()
     export, export_sha = read_settings(export_path)
     if export.get("editorial_handoff_status") != "selected" or "editorial_transfer_receipt_sha256" not in export:
-        if plan_path.exists() and "staging" in read_record(plan_path)[0]:
+        if expected_plan_sha is not None or (plan_path.exists() and "staging" in read_record(plan_path)[0]):
             raise Blocked("community_prelease_stage_changed")
         return publish()
     plan, plan_sha = read_record(plan_path)
+    if expected_plan_sha is not None and plan_sha != expected_plan_sha:
+        raise Blocked("community_prelease_stage_changed")
     cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
     check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     signed_publication_operands(argv, plan)
@@ -332,7 +334,7 @@ def run_signed_publication(runtime, argv, publish, *, source_sha, bundle_sha256)
             for directory in (requests, journal, journal.parent):
                 sync_directory(directory)
             with contextlib.redirect_stdout(io.StringIO()) as output:
-                status = publish()
+                status = publish(expected_parent_authority_sha256=plan["staging"]["parent_authority"])
             if status != 0:
                 return status
             receipt = strict_json(output.getvalue().encode("utf-8"))

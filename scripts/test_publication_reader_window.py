@@ -28,8 +28,8 @@ import uuid
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-SQL_SHA = "c7e3c96d9417a00a18457dbd7ea62aee5938f581"
-PUBLISHER_SHA256 = "782e306d14a2c7f0d53d4eddfc450b087de2c794e58071ca711e82276904c886"
+SQL_SHA = "81509259747cd13567827676ded4d7df544a4a70"
+PUBLISHER_SHA256 = "ab5bda406f9db8a5be2e958b06ad302e49b1d87b2dd916735e32d9ebe045b1ab"
 
 
 def scheduled_arguments():
@@ -80,14 +80,14 @@ def checked(path, size, digest):
 
 
 def pinned_fixtures(path):
-    raw = checked(path, 200654, PUBLISHER_SHA256)
+    raw = checked(path, 202050, PUBLISHER_SHA256)
     module = types.ModuleType("natural_reader95_pinned_sql")
     module.__file__ = str(path)
     sys.modules[module.__name__] = module
     exec(compile(raw, str(path), "exec"), vars(module))
     source = Path(path).parent / "tests/test_webr_community_generation_publisher.py"
-    raw = checked(source, 119241,
-                  "050b2b5cfc8215c5568e67f2285d7a08ce169c83ffe652e02d4576fa72e88adb")
+    raw = checked(source, 121329,
+                  "921084a06ec50f4dcec46a2e0d0dd15e0ba3e0200abac96ca4c2fa0f48bdea8a")
     constants = {"GENERATION", "OLD_GENERATION", "CDN_BASE_URL", "OLD_CDN_BASE_URL",
                  "INVENTORY_UUID", "EPOCH_UUID", "RESTARTED_EPOCH_UUID", "READER_ENDPOINT",
                  "TRANSITION_ENDPOINT", "ACK_PRIVILEGE_SQL"}

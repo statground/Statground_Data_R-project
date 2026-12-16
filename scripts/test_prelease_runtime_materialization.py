@@ -509,12 +509,12 @@ class SourceSelectedDispatch(unittest.TestCase):
                         return source_selection(**kwargs)
                     namespace["source_selection"] = trace_selection
                 if namespace.get("__name__") == names[2]:
-                    def inert_publish(publisher, *arguments):
+                    def inert_publish(publisher, *arguments, **authority):
                         preparation = publisher._prelease_artifacts
                         self.assertIsInstance(preparation, sys.modules[names[1]].PreleasePreparation)
                         self.assertEqual(P.canonical_bytes(bundle), preparation._bundle_bytes)
                         self.assertEqual(preparation.stage_attempts, 0)
-                        observed.append(arguments)
+                        observed.append((arguments, authority))
                         return {"status": "synthetic_inert_publish_boundary"}
                     namespace["Publisher"].publish = inert_publish
                     namespace["Publisher"].preflight = lambda publisher, *arguments: (
@@ -545,12 +545,19 @@ class SourceSelectedDispatch(unittest.TestCase):
                 self.assertFalse(preflight_receipt["orphan_bootstrap_ready"])
                 self.assertEqual(reader_probes, [2])
                 self.assertEqual(len(observed), 1)
+                self.assertEqual(observed[0][1], {})
+                parent = "b" * 64
+                self.assertEqual(M.invoke_checked_sql_publisher(
+                    [*args, "--prelease-runtime-proof-bundle", str(runtime / M.PRELEASE_BUNDLE_FILE)],
+                    recheck=lambda: True, prelease_selection=selected, expected_parent_authority_sha256=parent,
+                ), 0)
+                self.assertEqual(observed[1][1], {"expected_parent_authority_sha256": parent})
                 self.assertEqual({name: sys.modules.get(name) for name in names}, previous)
                 parser_path = sql_directory / (names[0] + ".py")
                 parser_path.write_bytes(sources[names[0]] + b"\n# uncommitted fixture mutation\n")
                 with self.assertRaisesRegex(M.RuntimeInputError, "SQL source changed"):
                     M.invoke_source_selected_publisher(args)
-                self.assertEqual(len(observed), 1)
+                self.assertEqual(len(observed), 2)
 
     @unittest.skipUnless(os.environ.get("STATGROUND_OWNER_CENSUS_SOURCE"), "original owner source fixture unavailable")
     def test_fixed_inline_entry_remains_visible_to_the_original_owner_census(self):

@@ -35,7 +35,7 @@ OWNER_INPUT_DIR = Path("/var/lib/webr-community-publication-inputs")
 RUNNER_NAME = "webr-community-publisher-local"
 DATA_REPOSITORY = "statground/Statground_Data_R-project"
 PUBLISHER_USER = "webr_community_generation_publisher"
-SQL_SHA = "c7e3c96d9417a00a18457dbd7ea62aee5938f581"
+SQL_SHA = "81509259747cd13567827676ded4d7df544a4a70"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA64 = re.compile(r"^[0-9a-f]{64}$")
 OWNER_FILES = ("clickhouse-configs.json", "reader-inventory.json", "reader-tokens.json")
@@ -298,10 +298,11 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
         raise RuntimeInputError("source-qualified publisher bundle changed")
     from verify_community_editorial_release import run_signed_publication
 
-    def publish():
+    def publish(*, expected_parent_authority_sha256=None):
         return invoke_checked_sql_publisher(
             [*argv, "--prelease-runtime-proof-bundle", str(public_path)],
             recheck=lambda: prelease_source_selection() == selected, prelease_selection=selected,
+            expected_parent_authority_sha256=expected_parent_authority_sha256,
         )
 
     return run_signed_publication(runtime, argv, publish, source_sha=source_sha,
@@ -310,6 +311,7 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
 
 def invoke_checked_sql_publisher(
     argv: list[str], *, recheck: Callable[[], bool], prelease_selection: dict | None = None,
+    expected_parent_authority_sha256: str | None = None,
 ) -> int:
     source_root = Path(__file__).resolve().parents[1]
     sql_root = source_root / "statground-sql"
@@ -350,7 +352,10 @@ def invoke_checked_sql_publisher(
             module.__file__ = str(directory / (name + ".py"))
             sys.modules[name] = module
             exec(compile(bodies[name], module.__file__, "exec", dont_inherit=True), vars(module))
-        result = sys.modules[names[-1]].main(argv, prelease_source_selection=prelease_selection)
+        options = {"prelease_source_selection": prelease_selection}
+        if expected_parent_authority_sha256 is not None:
+            options["expected_parent_authority_sha256"] = expected_parent_authority_sha256
+        result = sys.modules[names[-1]].main(argv, **options)
         if (not recheck() or any(
                 stable_fields((directory / (name + ".py")).lstat()) != metadata[name] for name in names)):
             raise RuntimeInputError("source-qualified publisher source custody changed")

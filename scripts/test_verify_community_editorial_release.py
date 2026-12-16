@@ -15,6 +15,7 @@ import yaml
 import community_editorial_handoff as handoffs
 from materialize_community_publication_runtime import write_owner_only
 from owned_publication import Blocked, canonical, digest
+import publish_webr_community_editorial_native as native_owner
 import verify_community_editorial_release as postflight
 
 
@@ -157,7 +158,7 @@ class EditorialReleaseTests(unittest.TestCase):
 
     def run_candidate(self, publish, argv=None):
         return postflight.run_signed_publication(
-            self.runtime, argv if argv is not None else self.publish_args(), publish,
+            self.runtime, argv if argv is not None else self.publish_args(), lambda **_parent: publish(),
             source_sha=SOURCE, bundle_sha256=BUNDLE,
         )
 
@@ -316,6 +317,67 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(postflight.retry_latest_publication(self.journal),
                          {"status": "no_released_publication", "unknown_outcomes": 1})
         publish.assert_called_once_with()
+
+    def test_native_owner_apply_uses_qualified_parent_and_publishes_twice_requested_intent_once(self):
+        self.ready_for_publication()
+        plan, _ = postflight.read_record(self.runtime / postflight.PLAN)
+        allocation = {"bundle_sha256": BUNDLE}
+
+        def publisher_receipt(argv, **options):
+            self.assertEqual(argv[0], "publish")
+            self.assertEqual(options["prelease_selection"], allocation)
+            self.assertEqual(options["expected_parent_authority_sha256"], plan["staging"]["parent_authority"])
+            self.assertTrue(options["recheck"]())
+            print(json.dumps(self.receipt))
+            return 0
+
+        def materialized(inputs, _root, *_owner_inputs, **options):
+            self.assertEqual(options["native_source_sha"], SOURCE)
+            inputs.mkdir(mode=0o700)
+
+        def apply():
+            return native_owner.apply_prepared(self.runtime, self.runtime.parent, Path("/pinned/archive"), SOURCE)
+
+        publish = Mock(side_effect=publisher_receipt)
+        owner_inputs = Mock(return_value=({}, {}, {}, b"sealed bundle"))
+        with (patch.dict(os.environ, {}, clear=True),
+              patch.object(native_owner.subprocess, "check_output", return_value=b""),
+              patch.object(native_owner, "prelease_source_selection", return_value=allocation),
+              patch.object(native_owner, "native_owner_input_bundles", owner_inputs),
+              patch.object(native_owner, "native_runtime_parent", return_value=self.runtime.parent),
+              patch.object(native_owner, "materialize", side_effect=materialized),
+              patch.object(native_owner, "install_native_preflight_client"),
+              patch.object(native_owner, "require_live_locale_parent") as parent,
+              patch.object(native_owner, "invoke_checked_sql_publisher", publish),
+              patch.object(postflight, "readback", return_value=PROOF) as readback):
+            result = apply()
+            self.assertEqual(apply(), result)
+        self.assertEqual((result["status"], result["transition_id"]), ("live_verified", TRANSITION))
+        owner_inputs.assert_called_once_with(SOURCE, postflight.SQL_SHA)
+        parent.assert_called_once_with(plan["staging"]["parent_authority"])
+        publish.assert_called_once()
+        readback.assert_called_once()
+        self.assertEqual(list(self.runtime.parent.glob("community-native-publish-*")), [])
+
+    def test_native_owner_apply_refuses_missing_preflight_before_loading_credentials(self):
+        self.ready_for_publication()
+        (self.runtime / postflight.PRELEASE).unlink()
+        with (patch.object(native_owner, "prelease_source_selection", return_value={"bundle_sha256": BUNDLE}),
+              patch.object(native_owner.subprocess, "check_output", return_value=b""),
+              patch.object(native_owner, "native_owner_input_bundles") as owner_inputs,
+              patch.object(native_owner, "invoke_checked_sql_publisher") as publish):
+            with self.assertRaisesRegex(Blocked, "community_prelease_receipt_missing"):
+                native_owner.apply_prepared(self.runtime, self.runtime.parent, Path("/pinned/archive"), SOURCE)
+        owner_inputs.assert_not_called()
+        publish.assert_not_called()
+        self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
+
+    def test_native_plan_pin_prevents_falling_back_to_unqualified_publish(self):
+        publish = Mock()
+        with self.assertRaisesRegex(Blocked, "community_prelease_stage_changed"):
+            postflight.run_signed_publication(self.runtime, self.publish_args(), publish, source_sha=SOURCE,
+                                              bundle_sha256=BUNDLE, expected_plan_sha="f" * 64)
+        publish.assert_not_called()
 
     def test_signed_workflow_readback_binds_the_same_durable_receipt_as_recovery(self):
         self.ready_for_publication()

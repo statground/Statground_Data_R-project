@@ -31,7 +31,7 @@ BOOTSTRAP_WORKFLOW = (
 RECONCILE_WORKFLOW = (
     ROOT / ".github" / "workflows" / "r-project-community-publication.yml"
 ).read_text(encoding="utf-8")
-SQL_SHA = "c7e3c96d9417a00a18457dbd7ea62aee5938f581"
+SQL_SHA = "81509259747cd13567827676ded4d7df544a4a70"
 BOOTSTRAP_SQL_SHA = "488f88ffe3370f71430162a60b47fc075a68b7db"
 
 
