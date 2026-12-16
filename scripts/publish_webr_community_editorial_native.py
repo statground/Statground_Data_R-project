@@ -1,4 +1,4 @@
-"""Prepare or apply one signed Community editorial release on its protected owner."""
+"""Check, prepare, or apply a signed Community editorial release on its protected owner."""
 
 import argparse
 import contextlib
@@ -18,7 +18,7 @@ from materialize_community_publication_runtime import (
 )
 from community_editorial_handoff import SignedEditorialInput, editorial_path, read_handoff, read_settings
 from export_community_cdn import content_secret, derive_key
-from owned_publication import Blocked, canonical, digest, matches, private_path, strict_json
+from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import exact_repo, git, source_file
 from qualify_webr_community_locales import COMMIT
 from verify_community_editorial_release import (
@@ -37,9 +37,59 @@ INDEXES = ("community/ko/index.json", "community/ko/workshop/index.json")
 def qualified_source(source_sha):
     selected = prelease_source_selection(source_sha)
     root = Path(__file__).resolve().parents[1]
-    if subprocess.check_output(["git", "-C", str(root), "status", "--porcelain=v1", "-uno"], timeout=10):
+    if subprocess.check_output(["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain=v1", "-uno"],
+                               timeout=10):
         raise Blocked("community_native_checkout_changed")
     return selected
+
+
+def signed_handoff(path, authority):
+    inputs, provenance = read_handoff(path, authority)
+    if (not inputs or any(not isinstance(item, SignedEditorialInput) for item in inputs.values())
+            or "editorial_transfer_receipt_sha256" not in provenance):
+        raise Blocked("community_native_signed_handoff_required")
+    return inputs, provenance
+
+
+def check_editorial_inputs(source_sha, handoff, expected_parent_authority):
+    """Read owner custody and serving evidence without staging a release."""
+    if not matches(HEX, expected_parent_authority):
+        raise Blocked("community_native_public_parent_invalid")
+    try:
+        selected = qualified_source(source_sha)
+    except (OSError, RuntimeInputError, subprocess.SubprocessError):
+        raise Blocked("community_native_source_qualification_unavailable") from None
+    try:
+        native_owner_input_bundles(source_sha, SQL_SHA)
+    except (OSError, RuntimeInputError, ValueError):
+        raise Blocked("community_native_owner_inputs_unavailable") from None
+    try:
+        inputs, provenance = signed_handoff(handoff, expected_parent_authority)
+    except (OSError, ValueError):
+        raise Blocked("community_native_receiver_custody_unavailable") from None
+
+    def check_public_parent():
+        try:
+            require_live_locale_parent(expected_parent_authority)
+        except (FallbackError, OSError):
+            raise Blocked("community_native_public_parent_unverified") from None
+
+    check_public_parent()
+    try:
+        for editorial in inputs.values():
+            editorial.verify_testgo()
+    except OSError:
+        raise Blocked("community_native_testgo_readback_unavailable") from None
+    check_public_parent()
+
+    if (qualified_source(source_sha) != selected
+            or signed_handoff(handoff, expected_parent_authority)[1] != provenance):
+        raise Blocked("community_native_editorial_inputs_changed")
+    return {"status": "owner_inputs_verified", "source_sha": source_sha,
+            "qualification_bundle_sha256": selected["bundle_sha256"],
+            "parent_authority_sha256": expected_parent_authority,
+            "transfer_receipt_sha256": provenance["editorial_transfer_receipt_sha256"],
+            "input_types": sorted(inputs)}
 
 
 def check_cdn_checkout(repo, commit):
@@ -77,10 +127,8 @@ def prepare_in_lock(runtime, runner_temp, client_archive, source_sha, cdn_root, 
     selected = qualified_source(source_sha)
     export, export_sha = read_settings(runtime / "community-export.json")
     staged_parent = export["locale_parent_authority"]
-    inputs, provenance = read_handoff(handoff, staged_parent)
-    if (not inputs or any(not isinstance(item, SignedEditorialInput) for item in inputs.values())
-            or "editorial_transfer_receipt_sha256" not in provenance
-            or provenance != {key: export[key] for key in provenance}):
+    inputs, provenance = signed_handoff(handoff, staged_parent)
+    if provenance != {key: export[key] for key in provenance}:
         raise Blocked("community_native_signed_handoff_required")
     cdn_root = private_path(editorial_path(cdn_root), directory=True)
     check_cdn_checkout(cdn_root, cdn_commit)
@@ -210,24 +258,38 @@ def apply_prepared(runtime, runner_temp, client_archive, source_sha):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--check-inputs", action="store_true",
+                       help="read the sealed inputs, receiver trust, TEST selection and current public parent")
     modes.add_argument("--prepare", action="store_true")
     modes.add_argument("--apply", action="store_true")
-    parser.add_argument("--runtime-dir", required=True, type=Path)
-    parser.add_argument("--runner-temp", required=True, type=Path)
-    parser.add_argument("--client-archive", required=True, type=Path)
+    parser.add_argument("--runtime-dir", type=Path)
+    parser.add_argument("--runner-temp", type=Path)
+    parser.add_argument("--client-archive", type=Path)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--cdn-root", type=Path)
     parser.add_argument("--cdn-commit")
     parser.add_argument("--handoff", type=Path)
+    parser.add_argument("--expected-parent-authority", help="reviewed Community parent for --check-inputs")
     args = parser.parse_args()
+    runtime_args = (args.runtime_dir, args.runner_temp, args.client_archive)
     prepare_args = (args.cdn_root, args.cdn_commit, args.handoff)
+    if args.check_inputs:
+        if not args.handoff or not args.expected_parent_authority or any((*runtime_args, *prepare_args[:2])):
+            parser.error("--check-inputs requires --handoff and --expected-parent-authority without staging arguments")
+    elif not all(runtime_args) or args.expected_parent_authority:
+        parser.error("--prepare and --apply require --runtime-dir, --runner-temp and --client-archive")
     if args.prepare and not all(prepare_args):
         parser.error("--prepare requires --cdn-root, --cdn-commit and --handoff")
     if args.apply and any(prepare_args):
         parser.error("CDN checkout and handoff arguments are for --prepare")
-    common_args = (args.runtime_dir, args.runner_temp, args.client_archive, args.source_sha)
+    common_args = (*runtime_args, args.source_sha)
     try:
-        result = prepare_release(*common_args, *prepare_args) if args.prepare else apply_prepared(*common_args)
+        if args.check_inputs:
+            result = check_editorial_inputs(args.source_sha, args.handoff, args.expected_parent_authority)
+        elif args.prepare:
+            result = prepare_release(*common_args, *prepare_args)
+        else:
+            result = apply_prepared(*common_args)
         if args.prepare and result["status"] == "preflight_pass":
             result = {key: result[key] for key in ("status", "source_sha", "generation", "cdn_commit", "cdn_proof_sha256")}
     except Blocked as exc:
