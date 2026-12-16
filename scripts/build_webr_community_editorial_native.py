@@ -250,12 +250,29 @@ def cdn_main(repo):
     return fields[0]
 
 
+def remote_cdn_contains(repo, head, candidate):
+    if head == candidate:
+        return True
+    try:
+        try:
+            git(repo, "cat-file", "-e", f"{head}^{{commit}}")
+        except Blocked:
+            # Fetch the observed tip without moving the checkout or any local ref.
+            git(repo, "-c", SSH, "fetch", "--no-tags", "--no-write-fetch-head",
+                "--no-auto-maintenance", "--no-recurse-submodules", "origin", head)
+        base = git(repo, "--no-replace-objects", "merge-base", head, candidate).decode().strip()
+    except Blocked:
+        raise Blocked("community_native_cdn_ancestry_unavailable") from None
+    return base == candidate
+
+
 def upload_candidate(runtime, repo, request, candidate, signed_inputs):
     commit, parent = candidate["cdn_commit"], request["cdn_parent_commit"]
     check_cdn_checkout(repo, commit)
     observed = cdn_main(repo)
-    if observed != commit:
-        if observed != parent or (runtime / UPLOAD_RECEIPT).exists():
+    upload_receipt = runtime / UPLOAD_RECEIPT
+    if observed == parent:
+        if upload_receipt.exists():
             raise Blocked("community_native_cdn_remote_parent_changed")
         origin = git(repo, "remote", "get-url", "origin").decode().strip()
         if git(repo, "remote", "get-url", "--all", "--push", "origin").decode().splitlines() != [origin]:
@@ -265,18 +282,28 @@ def upload_candidate(runtime, repo, request, candidate, signed_inputs):
             editorial.verify_testgo()
         require_live_locale_parent(request["parent_authority"])
         check_cdn_checkout(repo, commit)
-        if cdn_main(repo) != parent:
-            raise Blocked("community_native_cdn_remote_parent_changed")
-        try:
-            git(repo, "-c", SSH, "-c", "remote.origin.mirror=false", "push", "--porcelain", "--no-follow-tags",
-                "--recurse-submodules=no", "origin", f"{commit}:{CDN_MAIN}")
-        except Blocked:
-            # The remote may already have accepted the update before the connection failed.
-            pass
-        if cdn_main(repo) != commit:
-            raise Blocked("community_native_cdn_upload_unconfirmed")
+        observed = cdn_main(repo)
+        if observed == parent:
+            try:
+                git(repo, "-c", SSH, "-c", "remote.origin.mirror=false", "push", "--porcelain", "--no-follow-tags",
+                    "--recurse-submodules=no", "origin", f"{commit}:{CDN_MAIN}")
+            except Blocked:
+                # An interrupted push may already have reached the remote.
+                pass
+            observed = cdn_main(repo)
+            if observed == parent:
+                raise Blocked("community_native_cdn_upload_unconfirmed")
+    if not remote_cdn_contains(repo, observed, commit):
+        raise Blocked("community_native_cdn_remote_parent_changed")
     receipt = {**candidate, "status": "cdn_commit_confirmed", "ref": CDN_MAIN, "remote_sha": commit}
-    write_stage_bytes(runtime / UPLOAD_RECEIPT, canonical(receipt))
+    if upload_receipt.exists():
+        recorded, _ = read_settings(upload_receipt)
+        recorded_head = recorded.pop("main_at_confirmation", commit)
+        if recorded != receipt or not matches(COMMIT, recorded_head):
+            raise Blocked("community_native_cdn_upload_receipt_changed")
+        return {**recorded, "main_at_confirmation": recorded_head}
+    receipt["main_at_confirmation"] = observed
+    write_stage_bytes(upload_receipt, canonical(receipt))
     sync_directory(runtime)
     return receipt
 

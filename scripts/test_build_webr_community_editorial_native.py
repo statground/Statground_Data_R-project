@@ -176,11 +176,58 @@ class CandidateTests(unittest.TestCase):
         with (patch.object(native, "check_cdn_checkout"),
               patch.object(native, "git", return_value=b"git@github.com:statground/web-r_CDN2_community.git\n") as git,
               patch.object(native, "native_owner_input_bundles"), patch.object(native, "require_live_locale_parent"),
-              patch.object(native, "cdn_main", side_effect=(parent, "4" * 40))):
+              patch.object(native, "cdn_main", side_effect=(parent, "4" * 40)),
+              patch.object(native, "remote_cdn_contains", return_value=False) as contains):
             with self.assertRaisesRegex(Blocked, "cdn_remote_parent_changed"):
                 native.upload_candidate(self.runtime, self.root, request, candidate, {})
+        contains.assert_called_once_with(self.root, "4" * 40, commit)
         self.assertFalse(any("push" in call.args for call in git.call_args_list))
         self.assertFalse((self.runtime / native.UPLOAD_RECEIPT).exists())
+
+    def test_reuses_uploaded_candidate_when_remote_main_advances(self):
+        repo, remote, checkout = (self.root / name for name in ("source", "remote", "checkout"))
+        for path in (repo, remote, checkout):
+            path.mkdir(mode=0o700)
+        native.git(remote, "init", "--bare", "--quiet")
+        native.git(repo, "init", "--quiet", "-b", "main")
+        native.git(repo, "config", "user.name", "Fixture")
+        native.git(repo, "config", "user.email", "fixture@invalid")
+        native.git(repo, "remote", "add", "origin", str(remote))
+
+        def new_commit(title):
+            native.git(repo, "commit", "-qm", title, "--allow-empty")
+            return native.git(repo, "rev-parse", "HEAD").decode().strip()
+
+        parent = new_commit("Parent")
+        commit = new_commit("Signed CDN candidate")
+        descendant = new_commit("Later CDN commit")
+        native.git(repo, "push", "--quiet", "origin", "main")
+        native.git(checkout, "init", "--quiet")
+        native.git(checkout, "remote", "add", "origin", str(remote))
+        native.git(checkout, "fetch", "--quiet", "--no-tags", "origin", commit)
+        native.git(checkout, "checkout", "--quiet", "--detach", commit)
+        refs = native.git(checkout, "for-each-ref")
+        request = {**self.request, "cdn_parent_commit": parent, "source_sha": "3" * 40}
+        candidate = {"cdn_commit": commit, "generation": GENERATION}
+
+        with (patch.object(native, "check_cdn_checkout"),
+              patch.object(native, "native_owner_input_bundles") as prepare_for_push):
+            first_receipt = native.upload_candidate(self.runtime, checkout, request, candidate, {})
+            next_head = new_commit("Another later commit")
+            native.git(repo, "push", "--quiet", "origin", "main")
+            second_receipt = native.upload_candidate(self.runtime, checkout, request, candidate, {})
+
+        prepare_for_push.assert_not_called()
+        self.assertEqual(first_receipt, second_receipt)
+        self.assertEqual(first_receipt["main_at_confirmation"], descendant)
+        self.assertEqual(first_receipt["remote_sha"], commit)
+        self.assertEqual(native.cdn_main(checkout), next_head)
+        self.assertEqual(native.git(checkout, "rev-parse", "HEAD").decode().strip(), commit)
+        native.git(repo, "checkout", "--quiet", "--detach", parent)
+        unrelated = new_commit("Different candidate from same parent")
+        native.git(repo, "push", "--quiet", "origin", "HEAD:refs/heads/other-candidate")
+        self.assertFalse(native.remote_cdn_contains(checkout, unrelated, commit))
+        self.assertEqual(native.git(checkout, "for-each-ref"), refs)
 
     def test_staging_uses_remote_git_parent_and_certified_serving_generation(self):
         handoff, export_env = self.root / "handoff.json", self.root / "export.env"
