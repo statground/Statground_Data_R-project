@@ -368,11 +368,13 @@ class SourceSelectedDispatch(unittest.TestCase):
                            "--cdn-commit", "a" * 40, "--cdn-proof", str(candidate),
                            "--cdn-proof-sha256", candidate_hash, "--client-archive", str(archive)]
             served_parent = parent
+            stale_epoch = False
 
-            def run_preflight(argv, *, recheck):
+            def run_preflight(argv, *, recheck, prelease_selection):
                 self.assertEqual(argv[0], "preflight")
                 self.assertNotIn("--recover-orphan-lease", argv)
-                self.assertNotIn("--prelease-runtime-proof-bundle", argv)
+                self.assertEqual(prelease_selection, selected)
+                self.assertEqual(Path(argv[argv.index("--prelease-runtime-proof-bundle") + 1]).read_bytes(), proof)
                 self.assertTrue(recheck())
                 local_proof = Path(argv[argv.index("--cdn-proof") + 1])
                 self.assertEqual(local_proof.read_bytes(), candidate_body)
@@ -383,8 +385,14 @@ class SourceSelectedDispatch(unittest.TestCase):
                                  "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + "a" * 40)
                 self.assertEqual([argv[index + 1].split("=", 1)[0] for index, flag in enumerate(argv) if flag == "--endpoint"],
                                  list(M.ENDPOINTS))
+                if stale_epoch:
+                    print("synthetic private output", file=sys.stderr)
+                    print(json.dumps({"status": "blocked", "error": "qualified reader epochs differ during preflight"},
+                                     sort_keys=True), file=sys.stderr)
+                    return 2
                 print(json.dumps({"status": "preflight_pass", "generation": generation, "current_generation": served_parent,
-                                  "reader_count": len(inventory["readers"]), "orphan_bootstrap_ready": False}))
+                                  "reader_count": len(inventory["readers"]), "orphan_bootstrap_ready": False,
+                                  "prelease_runtime_bundle_sha256": proof_sha}))
                 return 0
 
             with (mock.patch.object(M, "__file__", str(materializer)), mock.patch.object(M, "OWNER_INPUT_DIR", owner),
@@ -397,6 +405,11 @@ class SourceSelectedDispatch(unittest.TestCase):
                   contextlib.redirect_stderr(io.StringIO()) as errors):
                 self.assertEqual(M.main(args), 0)
                 self.assertEqual(M.main(native_args), 0, errors.getvalue())
+                stale_epoch = True
+                self.assertEqual(M.main(native_args), 2)
+                self.assertIn("qualified reader epochs differ during preflight", errors.getvalue())
+                self.assertNotIn("synthetic private output", errors.getvalue())
+                stale_epoch = False
                 served_parent = generation
                 self.assertEqual(M.main(native_args), 2)
                 self.assertIn("serving parent differs", errors.getvalue())
@@ -407,7 +420,7 @@ class SourceSelectedDispatch(unittest.TestCase):
                 archive.write_bytes(b"different archive")
                 self.assertEqual(M.main(native_args), 2)
                 self.assertIn("client package differs", errors.getvalue())
-                self.assertEqual(publisher.call_count, 2)
+                self.assertEqual(publisher.call_count, 3)
             validated, receipt = map(json.loads, output.getvalue().splitlines())
             self.assertEqual(validated, {"status": "validated", "endpoint_count": 4, "reader_count": 2})
             self.assertEqual(receipt, {"status": "preflight_pass", "source_sha": child, "sql_sha": M.SQL_SHA,
@@ -500,6 +513,7 @@ class SourceSelectedDispatch(unittest.TestCase):
                     "--reader-inventory", str(runtime / "reader-inventory.json"), "--reader-timeout-seconds", "90"]
             for endpoint in M.ENDPOINTS: args.extend(("--endpoint", endpoint + "=" + str(runtime / "endpoints" / (endpoint + ".xml"))))
             observed, selections, reader_probes = [], [], []
+            epoch_overrides = {}
             def execute(code, namespace):
                 builtins.exec(code, namespace)
                 if namespace.get("__name__") == names[1]:
@@ -525,7 +539,10 @@ class SourceSelectedDispatch(unittest.TestCase):
 
                     def inert_readers(publisher, inventory):
                         reader_probes.append(len(inventory.readers))
-                        return [types.SimpleNamespace(phase="steady") for _ in inventory.readers]
+                        return [types.SimpleNamespace(phase="steady", reader=reader,
+                                    reader_epoch_uuid=epoch_overrides.get(reader.instance_id,
+                                        bundle["readers"][reader.instance_id]["reader_epoch_uuid"]))
+                                for reader in inventory.readers]
 
                     namespace["Publisher"].discover_readers = inert_readers
             previous = {name: sys.modules.get(name) for name in names}
@@ -543,7 +560,21 @@ class SourceSelectedDispatch(unittest.TestCase):
                 preflight_receipt = json.loads(preflight_output.getvalue())
                 self.assertEqual(preflight_receipt["status"], "preflight_pass")
                 self.assertFalse(preflight_receipt["orphan_bootstrap_ready"])
+                self.assertNotIn("prelease_runtime_bundle_sha256", preflight_receipt)
                 self.assertEqual(reader_probes, [2])
+                self.assertEqual(len(observed), 1)
+                with contextlib.redirect_stdout(io.StringIO()) as qualified_output:
+                    self.assertEqual(M.invoke_source_selected_preflight(["preflight", *args[1:]]), 0)
+                qualified_receipt = json.loads(qualified_output.getvalue())
+                self.assertEqual(qualified_receipt["prelease_runtime_bundle_sha256"], selected["bundle_sha256"])
+                epoch_overrides[inventory["readers"][0]["instance_id"]] = "12345678-1111-4111-8111-111111111111"
+                with contextlib.redirect_stdout(io.StringIO()) as rejected_output, \
+                        contextlib.redirect_stderr(io.StringIO()) as rejected_errors:
+                    self.assertEqual(M.invoke_source_selected_preflight(["preflight", *args[1:]]), 2)
+                self.assertEqual(rejected_output.getvalue(), "")
+                self.assertEqual(json.loads(rejected_errors.getvalue()),
+                                 {"status": "blocked", "error": "qualified reader epochs differ during preflight"})
+                self.assertEqual(reader_probes, [2, 2, 2])
                 self.assertEqual(len(observed), 1)
                 self.assertEqual(observed[0][1], {})
                 parent = "b" * 64

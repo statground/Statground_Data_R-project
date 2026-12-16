@@ -35,7 +35,7 @@ OWNER_INPUT_DIR = Path("/var/lib/webr-community-publication-inputs")
 RUNNER_NAME = "webr-community-publisher-local"
 DATA_REPOSITORY = "statground/Statground_Data_R-project"
 PUBLISHER_USER = "webr_community_generation_publisher"
-SQL_SHA = "2fcaa5f35106147f44d9e64ae33dd28edb29d30e"
+SQL_SHA = "6b3a70d95ab92e183762566818cf88cac5a08b2b"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA64 = re.compile(r"^[0-9a-f]{64}$")
 OWNER_FILES = ("clickhouse-configs.json", "reader-inventory.json", "reader-tokens.json")
@@ -274,7 +274,7 @@ def committed_source_selection(source_sha: str) -> dict | None:
 def invoke_prelease_publisher(argv: list[str]) -> int:
     """Fixed Data-owned entry; expected operands are source trust, not caller authentication."""
     selected = prelease_source_selection()  # Refuse None before owner/bundle/SQL IO.
-    if (type(argv) is not list or not argv or argv[0] != "publish" or
+    if (type(argv) is not list or not argv or argv[0] not in {"preflight", "publish"} or
             not all(type(arg) is str and len(arg) <= 8192 for arg in argv) or len(argv) > 128 or
             any(arg == "--prelease-runtime-proof-bundle" or arg.startswith("--prelease-runtime-proof-bundle=") for arg in argv)):
         raise RuntimeInputError("source-qualified publisher arguments differ")
@@ -296,14 +296,16 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
     public_path = runtime / PRELEASE_BUNDLE_FILE
     if public_owner_bytes(public_path) != owned[3] or prelease_source_selection() != selected:
         raise RuntimeInputError("source-qualified publisher bundle changed")
-    from verify_community_editorial_release import run_signed_publication
-
     def publish(*, expected_parent_authority_sha256=None):
         return invoke_checked_sql_publisher(
             [*argv, "--prelease-runtime-proof-bundle", str(public_path)],
             recheck=lambda: prelease_source_selection() == selected, prelease_selection=selected,
             expected_parent_authority_sha256=expected_parent_authority_sha256,
         )
+
+    if argv[0] == "preflight":
+        return publish()
+    from verify_community_editorial_release import run_signed_publication
 
     return run_signed_publication(runtime, argv, publish, source_sha=source_sha,
                                   bundle_sha256=selected["bundle_sha256"])
@@ -378,6 +380,12 @@ def invoke_source_selected_publisher(argv: list[str]) -> int:
     raise RuntimeInputError("legacy publisher did not execute")
 
 
+def invoke_source_selected_preflight(argv: list[str]) -> int:
+    if argv[:1] != ["preflight"]:
+        raise RuntimeInputError("source-qualified preflight arguments differ")
+    return invoke_source_selected_publisher(argv)
+
+
 def install_native_preflight_client(archive: Path, target: Path) -> None:
     """Extract just the verified workflow client into the private runtime."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -442,16 +450,25 @@ def native_preflight(args: argparse.Namespace) -> dict:
         cdn_base = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{args.cdn_commit}"
         argv = ["preflight", "--generation", args.generation, "--cdn-proof", str(proof_path),
                 "--cdn-base-url", cdn_base, "--reader-inventory", str(runtime / "reader-inventory.json"),
+                "--prelease-runtime-proof-bundle", str(runtime / PRELEASE_BUNDLE_FILE),
                 "--clickhouse-client", str(client)]
         for name in ENDPOINTS:
             argv.extend(("--endpoint", f"{name}={runtime / 'endpoints' / (name + '.xml')}"))
-        with contextlib.redirect_stdout(io.StringIO()) as response, contextlib.redirect_stderr(io.StringIO()):
-            status = invoke_checked_sql_publisher(argv, recheck=lambda: prelease_source_selection(args.source_sha) == selected)
+        with contextlib.redirect_stdout(io.StringIO()) as response, contextlib.redirect_stderr(io.StringIO()) as errors:
+            status = invoke_checked_sql_publisher(argv, recheck=lambda: prelease_source_selection(args.source_sha) == selected,
+                                                  prelease_selection=selected)
         if status != 0:
+            # The native CLI reports only a known public diagnostic from its
+            # bound publisher. Other subprocess output stays on the inside.
+            epoch_error = "qualified reader epochs differ during preflight"
+            diagnostic = json.dumps({"error": epoch_error, "status": "blocked"}, sort_keys=True)
+            if diagnostic in errors.getvalue().splitlines():
+                raise RuntimeInputError(epoch_error)
             raise RuntimeInputError("native preflight candidate or reader verification failed")
         report = private_json(response.getvalue().encode("utf-8"))
         if (not isinstance(report, dict) or report.get("status") != "preflight_pass" or
                 report.get("generation") != args.generation or report.get("current_generation") != args.expected_parent_generation or
+                report.get("prelease_runtime_bundle_sha256") != selected["bundle_sha256"] or
                 report.get("orphan_bootstrap_ready") is not False or
                 type(report.get("reader_count")) is not int or report["reader_count"] != len(inventory["readers"])):
             raise RuntimeInputError("native preflight receipt or serving parent differs")

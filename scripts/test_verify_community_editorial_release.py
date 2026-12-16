@@ -207,7 +207,7 @@ class EditorialReleaseTests(unittest.TestCase):
     def test_workflow_preflight_is_bound_and_accepted_by_the_same_publish_gate(self):
         self.signed_prepared()
         raw = {"status": "preflight_pass", "generation": GENERATION, "current_generation": PARENT,
-               "orphan_bootstrap_ready": False, "reader_count": 3}
+               "orphan_bootstrap_ready": False, "reader_count": 3, "prelease_runtime_bundle_sha256": BUNDLE}
         self.record(postflight.WORKFLOW_PREFLIGHT, raw)
         with patch.object(postflight, "prelease_source_selection", return_value={"bundle_sha256": BUNDLE}):
             bound = postflight.bind_workflow_prelease(self.runtime, SOURCE, self.runtime / "generation-proof.json")
@@ -226,9 +226,22 @@ class EditorialReleaseTests(unittest.TestCase):
         self.signed_prepared()
         self.record(postflight.WORKFLOW_PREFLIGHT,
                     {"status": "preflight_pass", "generation": GENERATION, "current_generation": GENERATION,
-                     "orphan_bootstrap_ready": False, "reader_count": 3})
-        with self.assertRaisesRegex(Blocked, "prelease_reader_receipt_changed"):
+                     "orphan_bootstrap_ready": False, "reader_count": 3, "prelease_runtime_bundle_sha256": BUNDLE})
+        with (patch.object(postflight, "prelease_source_selection", return_value={"bundle_sha256": BUNDLE}),
+              self.assertRaisesRegex(Blocked, "prelease_reader_receipt_changed")):
             postflight.bind_workflow_prelease(self.runtime, SOURCE, self.runtime / "generation-proof.json")
+        self.assertFalse((self.runtime / postflight.PRELEASE).exists())
+
+    def test_workflow_receipt_requires_the_current_bundle_to_have_passed_epoch_checks(self):
+        self.signed_prepared()
+        raw = {"status": "preflight_pass", "generation": GENERATION, "current_generation": PARENT,
+               "orphan_bootstrap_ready": False, "reader_count": 3}
+        self.record(postflight.WORKFLOW_PREFLIGHT, raw)
+        for report in (raw, {**raw, "prelease_runtime_bundle_sha256": "f" * 64}):
+            (self.runtime / postflight.WORKFLOW_PREFLIGHT).write_bytes(canonical(report))
+            with (patch.object(postflight, "prelease_source_selection", return_value={"bundle_sha256": BUNDLE}),
+                  self.assertRaisesRegex(Blocked, "prelease_reader_receipt_changed")):
+                postflight.bind_workflow_prelease(self.runtime, SOURCE, self.runtime / "generation-proof.json")
         self.assertFalse((self.runtime / postflight.PRELEASE).exists())
 
     def test_protected_release_receipt_survives_runtime_loss_and_readback_resumes_without_publishing(self):
@@ -674,6 +687,7 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertLess(preflight, published)
         self.assertLess(published, verified)
         self.assertIn('$COMMUNITY_EDITORIAL_STATE_DIR/editorial-handoff.json', steps[prepared]["run"])
+        self.assertIn("m.invoke_source_selected_preflight(sys.argv[1:])", steps[preflight]["run"])
         self.assertIn("verify_community_editorial_release.py bind-workflow-preflight", steps[preflight]["run"])
         self.assertIn('$COMMUNITY_EDITORIAL_STATE_DIR/editorial-readbacks', steps[verified]["run"])
         self.assertIn("verify_community_editorial_release.py released", steps[verified]["run"])

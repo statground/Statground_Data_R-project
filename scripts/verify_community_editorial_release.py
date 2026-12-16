@@ -200,12 +200,13 @@ def bind_workflow_prelease(runtime, source_sha, proof_path):
         raise Blocked("community_prelease_proof_changed")
     report, report_sha = read_record(runtime / WORKFLOW_PREFLIGHT)
     readers = report.get("reader_count") if isinstance(report, dict) else None
+    selected = prelease_source_selection(source_sha)
     if (type(readers) is not int or readers <= 0 or report.get("status") != "preflight_pass"
             or report.get("generation") != plan["generation"]
             or report.get("current_generation") != parent["generation"]
+            or report.get("prelease_runtime_bundle_sha256") != selected["bundle_sha256"]
             or report.get("orphan_bootstrap_ready") is not False):
         raise Blocked("community_prelease_reader_receipt_changed")
-    selected = prelease_source_selection(source_sha)
     result = {"status": "preflight_pass", "source_sha": source_sha, "sql_sha": SQL_SHA,
               "bundle_sha256": selected["bundle_sha256"], "generation": plan["generation"],
               "current_generation": parent["generation"], "cdn_commit": plan["cdn_commit"],
