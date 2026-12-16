@@ -222,6 +222,40 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'WebP content address'):
             self.run_verify(opener)
 
+    def test_notebook_display_checks_all_23_committed_objects(self) -> None:
+        from export_community_cdn import (
+            NOTEBOOK_BOT_UUID, NOTEBOOK_LIST_LOCALE_SCHEMA, community_document_bytes,
+        )
+        from owned_publication import digest
+        from r_ecosystem_locales import SUPPORTED_LANGUAGES
+
+        uid = "00000000-0000-0000-0000-000000000003"
+        proof = json.loads(self.proof.read_bytes())
+        item = {"uuid": uid, "source": "notebook", "user_uuid": NOTEBOOK_BOT_UUID}
+        manifest = {**proof, "schema": GENERATION_MANIFEST_SCHEMA, "items": {uid: item}, "notebook_display": {}}
+        for lang in SUPPORTED_LANGUAGES:
+            document = {
+                "schema": NOTEBOOK_LIST_LOCALE_SCHEMA, "language": lang, "generation": proof["generation"],
+                "content_hash": proof["content_hash"],
+                "items": {uid: {"title": f"{lang} title", "summary": f"{lang} summary", "source_sha256": "a" * 64}},
+            }
+            manifest["notebook_display"][lang] = digest(community_document_bytes(document))
+            path = f"community/notebook-display/{lang}.json"
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(encrypt_document(document, self.key, path, lang, "")))
+        self.write_document("community/ko/index.json", manifest)
+        self.refresh_remote()
+        receipt = self.run_verify()
+        self.assertEqual(receipt["notebook_display_verified_objects"], 23)
+        self.assertNotIn("locale_complete", receipt)
+
+        remote_path = self.base + "/community/notebook-display/ru.json"
+        original = self.remote[remote_path]
+        self.remote[remote_path] = original + b"\n"
+        with self.assertRaisesRegex(ValueError, "Notebook display locales complete immutable inventory is unavailable"):
+            self.run_verify()
+
     def test_locale_generation_requires_each_exact_index_and_body_shard(self) -> None:
         from community_locale_cdn import LOCALES, bodies_path, build_documents
         from owned_publication import Blocked, canonical, digest

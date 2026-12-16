@@ -130,6 +130,7 @@ def prepare_in_lock(runtime, runner_temp, client_archive, source_sha, cdn_root, 
     if (receipt.get("status") != "verified" or receipt.get("commit_sha") != cdn_commit
             or receipt.get("generation") != export["generation"] or receipt.get("proof_sha256") != digest(proof)
             or receipt.get("item_count") != raw["item_count"] or receipt.get("workshop_complete") is not True
+            or receipt.get("notebook_display_verified_objects", 0) != export.get("notebook_display_locales", 0)
             or ("locales" in inputs and receipt.get("locale_complete") is not True)):
         raise Blocked("community_native_cdn_receipt_invalid")
     if read_settings(runtime / "community-export.json")[1] != export_sha:

@@ -171,6 +171,7 @@ def public_response(url, fields=None, *, limit=MAX_BYTES):
 def public_search_contains(origin, row, path):
     result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", {
         "tag": "notebook", "page": 1, "txt_search": row["title"], "search_scope": "title",
+        "source_only": "true",
     }))
     if (result.get("pending") or result.get("partial") or result.get("partial_sections")
             or result.get("ok") is False):

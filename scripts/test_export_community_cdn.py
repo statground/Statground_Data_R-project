@@ -23,6 +23,10 @@ from export_community_cdn import (
     load_candidate_json,
     load_generation_rows_file,
     main,
+    NOTEBOOK_BOT_UUID,
+    NOTEBOOK_LIST_LOCALE_SCHEMA,
+    notebook_display_documents,
+    notebook_sql,
     normalize_generation,
     verify_candidate_evidence,
     workshop_event_item,
@@ -32,6 +36,38 @@ from export_community_cdn import (
 
 
 class CommunityCDNExportTest(unittest.TestCase):
+    def test_notebook_display_is_complete_and_bound_to_the_admitted_source(self) -> None:
+        from r_ecosystem_locales import SUPPORTED_LANGUAGES
+
+        uid = "00000000-0000-0000-0000-000000000003"
+        item = {
+            "uuid": uid, "source": "notebook", "user_uuid": NOTEBOOK_BOT_UUID,
+            "title": "제목", "description": "요약", "content": "요약",
+            "published_at": "2026-12-16 03:00:00", "updated_at": "2026-12-16 03:05:00",
+            "url": f"/webr/notebook/view/{uid}/",
+        }
+        manifest = {"generation": "2026-12-15 18:10:00.000000", "content_hash": "b" * 64, "items": {uid: item}}
+        source = {
+            **item, "editorial_schema": "webr.editorial-notebook-locales.v1", "editorial_source_sha256": "a" * 64,
+            "editorial_display": [[lang, f"{lang} 제목", f"{lang} 요약"] for lang in SUPPORTED_LANGUAGES],
+        }
+        docs = notebook_display_documents(manifest, [source])
+        self.assertEqual(tuple(docs), SUPPORTED_LANGUAGES)
+        self.assertEqual(docs["ru"], {
+            "schema": NOTEBOOK_LIST_LOCALE_SCHEMA, "language": "ru", "generation": manifest["generation"],
+            "content_hash": manifest["content_hash"],
+            "items": {uid: {"source_sha256": "a" * 64, "title": "ru 제목", "summary": "ru 요약"}},
+        })
+        self.assertEqual(notebook_display_documents(manifest, [{**source, "updated_at": "different"}]), {})
+        self.assertEqual(notebook_display_documents({**manifest, "items": {}}, [source]), {})
+        with self.assertRaisesRegex(SystemExit, "complete locale"):
+            notebook_display_documents(manifest, [{**source, "editorial_display": source["editorial_display"][:-1]}])
+        query = notebook_sql(0, display_ids=[uid])
+        self.assertIn(f"AND uuid IN (toUUID('{uid}'))", query)
+        self.assertIn("JSONExtractKeysAndValuesRaw", query)
+        self.assertIn("AND coalesce(n.share, 0) = 1", query)
+        self.assertNotIn("editorial_locales", notebook_sql(0))
+
     def test_editorial_handoff_uses_the_exact_current_parent_and_component_bytes(self) -> None:
         from community_editorial_handoff import SCHEMA, read_handoff
         from owned_publication import Blocked
