@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 from owned_publication import (Blocked, Credentials, HEX, ID, Jobs, REQUEST_SCHEMA, SOURCE_JOB,
                                canonical, digest, matches, normalize, private_path,
-                               signed_receipt, verify_receipt)
+                               signed_receipt, strict_json, verify_receipt)
 import publish_webr_editorial_notebook as notebook
 
 
@@ -33,6 +33,9 @@ NODE_VERSION = "v22.24.0"
 WEBR_VERSION = "0.6.1"
 MAX_TREE = 160 * 1024 * 1024
 MIRTYPE_TEST_CONFIG = Path("/etc/mirtype-publication-test/job.json")
+MIRTYPE_REPOSITORY = "statground/mirtype_contents"
+MIRTYPE_SELECTION = "publication/test.json"
+GIT_SHA1 = re.compile(r"[a-f0-9]{40}")
 NO_ACTIONS = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
               "GIT_TERMINAL_PROMPT": "0"}
@@ -224,7 +227,7 @@ def build_notebook(request, approval, output):
 def load_mirtype(approval):
     root = Path(approval["controller"])
     controller = approval["tools_commit"]
-    exact_repo(root, "statground/mirtype_contents", controller)
+    exact_repo(root, MIRTYPE_REPOSITORY, controller)
     if (git(root, "rev-parse", "HEAD").decode().strip() != controller
             or git(root, "status", "--porcelain", "--untracked-files=all", "--", "tools")):
         raise Blocked("mirtype_controller_pin")
@@ -238,7 +241,7 @@ def mirtype_selection(request, approval):
     module = load_mirtype(approval)
     repo, source = approval["repository_path"], request["commit_sha"]
     selector = approval["selector_commit"]
-    descriptor = module.document(repo, selector, "publication/test.json")
+    descriptor = module.document(repo, selector, MIRTYPE_SELECTION)
     if (descriptor.get("source") != source or descriptor.get("schema") != "mirtype.test-publication.v1"
             or descriptor.get("reviewed_scope") not in {module.DAILY_SCOPE, module.ARTICLE_SCOPE}):
         raise Blocked("mirtype_current_review")
@@ -1014,6 +1017,56 @@ def scheduled_requests(path, now=None):
             yield req
 
 
+def discover_mirtype(approvals, now):
+    """Discover the native TEST selection at its original, owner-approved KST slot."""
+    if not isinstance(approvals, list) or not all(isinstance(entry, dict) for entry in approvals):
+        raise Blocked("mirtype_owner_approval_invalid")
+    eligible = [entry for entry in approvals if (entry.get("app"), entry.get("job_type")) ==
+                ("mirtype", "editorial.prepare")]
+    if not eligible:
+        return None
+    if not all(isinstance(entry.get("repository_path"), str) and entry["repository_path"]
+               and entry.get("repository") == MIRTYPE_REPOSITORY for entry in eligible):
+        raise Blocked("mirtype_owner_approval_invalid")
+    repos = {entry["repository_path"] for entry in eligible}
+    if len(repos) != 1:
+        raise Blocked("mirtype_owner_repository_ambiguous")
+    repo, = repos
+    exact_repo_origin(repo, MIRTYPE_REPOSITORY)
+    main_ref = "refs/heads/main"
+    remote = git(repo, "-c", "core.sshCommand=/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+                 "ls-remote", "--refs", "origin", main_ref).split()
+    if (len(remote) != 2 or remote[1] != main_ref.encode()
+            or not matches(GIT_SHA1, remote[0].decode("ascii", errors="replace"))):
+        raise Blocked("mirtype_main_unavailable")
+    main = remote[0].decode("ascii")
+    exact_repo(repo, MIRTYPE_REPOSITORY, main)
+    current = strict_json(source_file(repo, main, MIRTYPE_SELECTION))
+    if (not isinstance(current, dict) or current.get("schema") != "mirtype.test-publication.v1"
+            or not matches(GIT_SHA1, current.get("source"))):
+        raise Blocked("mirtype_current_review")
+    selected = [entry for entry in eligible if entry.get("commit_sha") == current["source"]]
+    if len(selected) != 1:
+        raise Blocked("mirtype_current_owner_selection_missing_or_ambiguous")
+    approved, = selected
+    selector = approved.get("selector_commit")
+    if not matches(GIT_SHA1, selector):
+        raise Blocked("mirtype_selector_invalid")
+    exact_repo(repo, MIRTYPE_REPOSITORY, selector)
+    git(repo, "merge-base", "--is-ancestor", selector, main)
+    git(repo, "merge-base", "--is-ancestor", current["source"], selector)
+    if strict_json(source_file(repo, selector, MIRTYPE_SELECTION)) != current:
+        raise Blocked("mirtype_selector_changed")
+    request = normalize({
+        "schema": REQUEST_SCHEMA, "app": "mirtype", "job_type": "editorial.prepare",
+        "target_environment": "test", "repository": MIRTYPE_REPOSITORY, "commit_sha": current["source"],
+        "run_key": approved.get("run_key"), "content_ids": approved.get("content_ids"),
+        "idempotency_key": f"mirtype-editorial:{current['source']}",
+    })
+    approval_for(approvals, request)
+    return request if datetime.fromisoformat(request["run_key"]) <= now else None
+
+
 def discover_community_digest(approvals, now):
     if not isinstance(approvals, list) or not all(isinstance(a, dict) for a in approvals):
         raise Blocked("community_digest_owner_approval_invalid")
@@ -1145,6 +1198,7 @@ def main():
     mode.add_argument("--stage-notebook", metavar="JOB")
     mode.add_argument("--discover-notebook", action="store_true")
     mode.add_argument("--discover-community-digest", action="store_true")
+    mode.add_argument("--discover-mirtype", action="store_true")
     parser.add_argument("--github-token-file", type=Path)
     args = parser.parse_args()
     if args.github_token_file and not args.discover_notebook:
@@ -1162,6 +1216,23 @@ def main():
         for request in scheduled_requests(args.submit_due):
             job, _created = jobs.submit(request)
             print(canonical({"job_id": job["job_id"], "state": job["state"]}).decode())
+        return
+    if args.discover_mirtype:
+        try:
+            if "mirtype" not in creds.keys:
+                raise Blocked("mirtype_credentials_missing")
+            approvals = strict_json(private_path(args.approvals).read_bytes())
+            request = discover_mirtype(approvals, datetime.now(timezone.utc))
+            if request is None:
+                print(canonical({"state": "nothing_due"}).decode())
+                return
+            job, created = jobs.submit(request)
+        except (Blocked, ValueError, KeyError, OSError) as error:
+            print(canonical({"state": "blocked", "reason": str(error) if isinstance(error, Blocked)
+                             else "mirtype_owner_approval_invalid"}).decode())
+            raise SystemExit(1) from None
+        print(canonical({"job_id": job["job_id"], "job_type": job["request"]["job_type"],
+                         "state": job["state"], "created": created}).decode())
         return
     if args.discover_community_digest:
         approvals = json.loads(private_path(args.approvals).read_bytes())

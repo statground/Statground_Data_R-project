@@ -18,7 +18,8 @@ from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Conflict, Cred
                                canonical, digest, handler, signed_receipt, verify_receipt)
 from owned_publication_workers import (Worker, build_community_digest, discover_community_digest,
                                        discover_community_digest_application,
-                                       discover_notebook, scheduled_requests, stage_mirtype_test, verify_community, verify_community_digest,
+                                       discover_mirtype, discover_notebook, scheduled_requests, stage_mirtype_test,
+                                       verify_community, verify_community_digest,
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
 
@@ -254,6 +255,40 @@ class OwnedPublicationTests(unittest.TestCase):
             validate.assert_called_with("/reviewed", approval["repository"], approval["commit_sha"])
             with self.assertRaisesRegex(Blocked, "community_digest_selection_ambiguous"):
                 discover_community_digest([approval, {**approval, "commit_sha": "b" * 40}], slot)
+
+    def test_mirtype_discovery_keeps_the_approved_slot_and_single_job(self):
+        main = "b" * 40
+        owner = request(app="mirtype", job_type="editorial.prepare", target_environment="test",
+                        repository="statground/mirtype_contents", run_key="2026-12-13T09:00:00+09:00",
+                        content_ids=["existing-mirtype-source"], repository_path="/reviewed-mirtype",
+                        selector_commit="c" * 40)
+        marker = {"schema": "mirtype.test-publication.v1", "source": owner["commit_sha"],
+                  "reviewed_scope": "original-exercises-and-source-metadata"}
+        slot = datetime.fromisoformat(owner["run_key"])
+        with (
+            patch("owned_publication_workers.exact_repo_origin"),
+            patch("owned_publication_workers.exact_repo"),
+            patch("owned_publication_workers.git", return_value=f"{main}\trefs/heads/main\n".encode()) as git,
+            patch("owned_publication_workers.source_file", return_value=canonical(marker)) as selection,
+        ):
+            self.assertIsNone(discover_mirtype([owner], slot - timedelta(seconds=1)))
+            first = discover_mirtype([owner], slot)
+            repeated = discover_mirtype([owner], slot + timedelta(days=5))
+            self.assertEqual(first, repeated)
+            self.assertEqual(first["run_key"], owner["run_key"])
+            self.assertEqual(first["idempotency_key"], f"mirtype-editorial:{owner['commit_sha']}")
+            job, created = self.jobs.submit(first)
+            same, reused = self.jobs.submit(repeated)
+            self.assertTrue(created)
+            self.assertFalse(reused)
+            self.assertEqual(job["job_id"], same["job_id"])
+            git.assert_any_call(owner["repository_path"], "merge-base", "--is-ancestor", owner["selector_commit"], main)
+
+            with self.assertRaisesRegex(Blocked, "mirtype_current_owner_selection_missing_or_ambiguous"):
+                discover_mirtype([owner, owner], slot)
+            selection.side_effect = (canonical(marker), canonical({**marker, "reviewed_scope": "another-scope"}))
+            with self.assertRaisesRegex(Blocked, "mirtype_selector_changed"):
+                discover_mirtype([owner], slot)
 
     def test_digest_apply_requires_isolated_writer_and_signed_parent(self):
         worker = Worker(self.jobs, self.credentials.keys, [])
