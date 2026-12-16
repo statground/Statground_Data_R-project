@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from generate_webr_notebook_daily import (
     NOTEBOOK_BOT_UUID, clickhouse_json_each_row, insert_json_each_row, load_env,
 )
+from r_ecosystem_locales import SUPPORTED_LANGUAGES
 
 
 SOURCE = "statground/web-r_contents"
@@ -197,14 +198,29 @@ def public_sitemap_contains(origin, path):
     return matches == 1
 
 
-def notebook_reader_matches(origin, row):
-    response = json.loads(public_response(origin + "/webr/ajax_get_notebook_data/", {
-        "notebook_id": row["uuid_share"],
-    }))
+def notebook_reader_matches(origin, row, language=None):
+    fields = {"notebook_id": row["uuid_share"]}
     expected = {"title": row["title"], "description": row["description"],
                 **{key: json.loads(row[key]) for key in FIELDS}}
+    if language is None:
+        fields["source_only"] = "true"
+    else:
+        fields["lang"] = language
+        metadata = expected["data_meta"]
+        variant = metadata.pop("editorial_locales")["variants"][language]
+        expected.update(title=variant["title"], description=variant["description"], data_markdown=variant["markdown"])
+        metadata.update(editorial_locale=language, editorial_chart_alt=variant["chart_alt"])
+    response = json.loads(public_response(origin + "/webr/ajax_get_notebook_data/", fields))
     return (response.get("ok") is True and response.get("can_edit") is False
             and all(response["item"].get(key) == value for key, value in expected.items()))
+
+
+def localized_notebook_reader_matches(origin, row):
+    locales = json.loads(row["data_meta"]).get("editorial_locales")
+    if locales is None:
+        return True
+    return (set(locales["variants"]) == set(SUPPORTED_LANGUAGES)
+            and all(notebook_reader_matches(origin, row, code) for code in SUPPORTED_LANGUAGES))
 
 
 def require_testgo(row):
@@ -214,6 +230,7 @@ def require_testgo(row):
         ("reader_output", lambda: notebook_reader_matches(TESTGO, row)),
         ("title_search", lambda: public_search_contains(TESTGO, row, path)),
         ("sitemap", lambda: public_sitemap_contains(TESTGO, path)),
+        ("localized_reader_output", lambda: localized_notebook_reader_matches(TESTGO, row)),
     )
     for name, verify in checks:
         try:
@@ -230,7 +247,8 @@ def public_visibility(row):
     for origin in PUBLIC_ORIGINS:
         checks = {}
         for name, verify in (
-            ("detail", lambda: bool(public_response(origin + path)) and notebook_reader_matches(origin, row)),
+            ("detail", lambda: (bool(public_response(origin + path)) and notebook_reader_matches(origin, row)
+                                and localized_notebook_reader_matches(origin, row))),
             ("search", lambda: public_search_contains(origin, row, path)),
             ("sitemap", lambda: public_sitemap_contains(origin, path)),
         ):
