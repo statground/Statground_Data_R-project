@@ -1,8 +1,16 @@
-from datetime import date
+from datetime import date, datetime, timedelta
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
-from webr_owned_community_review import discover, remote_revisions, review_ids
+from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, canonical, signed_receipt
+from webr_owned_community_review import discover, remote_revisions, review_ids, run
 
 
 class CommunityReviewTest(unittest.TestCase):
@@ -29,6 +37,52 @@ class CommunityReviewTest(unittest.TestCase):
                          [(date(2026, 12, 15), current, [8, 9]), (date(2026, 12, 14), older, [7])])
         self.assertIn("refs/heads/dot/r-community/*", git.call_args.args)
         self.assertIn("refs/heads/dot/r-community-*", git.call_args.args)
+
+    def test_discovers_one_slot_for_same_commit_under_different_dates(self):
+        head = "a" * 40
+        refs = {"refs/heads/dot/r-community-2026-12-15": head,
+                "refs/heads/dot/r-community-2026-12-16": head,
+                "refs/pull/7/head": head}
+        self.assertEqual(list(discover(refs, date(2026, 12, 16))), [(date(2026, 12, 15), head, [7])])
+
+    def test_natural_review_reuses_signed_job_after_base_and_branch_date_change(self):
+        today = datetime.now(ZoneInfo("Asia/Seoul")).date()
+        first_slot = today - timedelta(days=1)
+        head, main, tools = ("a" * 40, "b" * 40, "c" * 40)
+        key = b"k" * 32
+        uid = "b494a6e0-2428-241f-060a-d1bb814646d3"
+        refs = {"refs/heads/main": main, f"refs/heads/dot/r-community-{today}": head,
+                "refs/pull/7/head": head}
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            key_path = state / "receipt.key"
+            key_path.write_bytes(key)
+            key_path.chmod(0o600)
+            jobs = Jobs(state)
+            request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
+                       "target_environment": "testgo", "run_key": f"{first_slot}T18:30:00+09:00",
+                       "repository": "statground/web-r_contents", "commit_sha": head, "content_ids": [uid],
+                       "idempotency_key": f"community-review:{first_slot}:{head}"}
+            original, _ = jobs.submit(request)
+            running = jobs.advance(original, "running")
+            receipt = signed_receipt(key, running, "validated", {"review_only": True})
+            jobs.advance(running, "validated", receipt)
+            options = SimpleNamespace(repo=state / "git", state=state, tools_commit=tools,
+                                      receipt_key=key_path, testgo_readback=False)
+            with (patch("webr_owned_community_review.remote_revisions", return_value=refs),
+                  patch("webr_owned_community_review.exact_repo"),
+                  patch("webr_owned_community_review.fetch") as fetch,
+                  patch("webr_owned_community_review.review_ids") as ids,
+                  patch("webr_owned_community_review.Worker") as worker,
+                  redirect_stdout(StringIO()) as output):
+                self.assertEqual(run(options), 0)
+            self.assertEqual(json.loads(output.getvalue()), {
+                "pull_requests": [7], "commit_sha": head, "created": False,
+                "job_id": original["job_id"], "state": "validated", "reason": None,
+            })
+            fetch.assert_not_called()
+            ids.assert_not_called()
+            worker.assert_not_called()
 
     def test_review_ids_are_unique_and_come_from_existing_data_paths(self):
         uid = "b494a6e0-2428-241f-060a-d1bb814646d3"

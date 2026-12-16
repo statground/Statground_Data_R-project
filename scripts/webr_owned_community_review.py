@@ -1,6 +1,7 @@
 """Discover Dot's R Community review requests and run the owner review worker."""
 
 import argparse
+from contextlib import closing
 from datetime import date, datetime
 import fcntl
 import json
@@ -11,7 +12,8 @@ import sys
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
-from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, private_path, verify_receipt
+from owned_publication import (Blocked, Jobs, REQUEST_SCHEMA, canonical, digest, normalize, private_path,
+                               verify_receipt)
 from owned_publication_workers import (Worker, command, community_review_inputs, exact_repo,
                                        exact_repo_origin, git, source_file)
 
@@ -48,7 +50,7 @@ def discover(refs, today):
         match = PULL.fullmatch(ref)
         if match:
             pulls.setdefault(revision, []).append(int(match[1]))
-    requests = set()
+    requests = {}
     for ref, revision in refs.items():
         match = BRANCH.fullmatch(ref)
         if not match or revision not in pulls:
@@ -58,8 +60,8 @@ def discover(refs, today):
         except ValueError:
             continue
         if slot <= today:
-            requests.add((slot, revision))
-    for slot, revision in sorted(requests, reverse=True):
+            requests[revision] = min(requests.get(revision, slot), slot)
+    for slot, revision in sorted(((slot, revision) for revision, slot in requests.items()), reverse=True):
         yield slot, revision, sorted(pulls[revision])
 
 
@@ -87,6 +89,36 @@ def review_ids(repo, base, revision):
         if cover:
             covers.add(cover[1])
     return sorted(articles | covers), sorted(covers)
+
+
+def saved_review_ids(jobs, revisions):
+    # Use the already admitted request and its original slot when the PR is
+    # re-listed under a different date or its merge base changes.
+    result = {}
+    with closing(jobs.connect()) as db:
+        for row in db.execute("SELECT key,job_id FROM request_keys WHERE key GLOB 'community-review:*'"):
+            revision = row["key"].rsplit(":", 1)[-1]
+            if revision in revisions:
+                result.setdefault(revision, set()).add(row["job_id"])
+    return result
+
+
+def saved_review(jobs, revision, job_ids):
+    if len(job_ids) > 1:
+        raise Blocked("community_review_receipt_conflict")
+    if not job_ids:
+        return None
+    job = jobs.get(next(iter(job_ids)))
+    request = job["request"] if job is not None else None
+    if (not isinstance(request, dict) or
+            (request.get("app"), request.get("job_type"), request.get("target_environment"),
+             request.get("repository"), request.get("commit_sha"))
+            != ("webr", "community.review", "testgo", REPOSITORY, revision)
+            or digest(canonical(request)) != job["job_id"]):
+        raise Blocked("community_review_saved_request_invalid")
+    key = f"community-review:{str(request.get('run_key', ''))[:10]}:{revision}"
+    normalize({**request, "idempotency_key": key})
+    return job
 
 
 def check_testgo(repo, base, tools_commit):
@@ -132,42 +164,59 @@ def run(options):
     with lock:
         refs = remote_revisions(options.repo)
         base = refs[MAIN]
-        fetch(options.repo, MAIN, base)
         exact_repo(options.repo, REPOSITORY, options.tools_commit)
+        base_fetched = False
         started = 0
         failed = False
-        for slot, revision, pulls in discover(refs, datetime.now(ZoneInfo("Asia/Seoul")).date()):
+        discovered = list(discover(refs, datetime.now(ZoneInfo("Asia/Seoul")).date()))
+        saved = saved_review_ids(jobs, {revision for _, revision, _ in discovered})
+        for slot, revision, pulls in discovered:
             try:
-                fetch(options.repo, f"refs/pull/{pulls[-1]}/head", revision)
-                ids, covers = review_ids(options.repo, base, revision)
-                if not ids:
-                    continue
-                run_key = f"{slot}T18:30:00+09:00"
-                request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
-                           "target_environment": "testgo", "run_key": run_key, "repository": REPOSITORY,
-                           "commit_sha": revision, "content_ids": ids,
-                           "idempotency_key": f"community-review:{slot}:{revision}"}
-                job, created = jobs.submit(request)
+                job = saved_review(jobs, revision, saved.get(revision, ()))
+                created = False
+                if job is None or job["state"] in {"queued", "running"}:
+                    if not base_fetched:
+                        fetch(options.repo, MAIN, base)
+                        base_fetched = True
+                    fetch(options.repo, f"refs/pull/{pulls[-1]}/head", revision)
+                    ids, covers = review_ids(options.repo, base, revision)
+                    if job is None:
+                        if not ids:
+                            continue
+                        request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
+                                   "target_environment": "testgo", "run_key": f"{slot}T18:30:00+09:00",
+                                   "repository": REPOSITORY, "commit_sha": revision, "content_ids": ids,
+                                   "idempotency_key": f"community-review:{slot}:{revision}"}
+                        job, created = jobs.submit(request)
+                    elif job["request"]["content_ids"] != ids:
+                        raise Blocked("community_review_membership_changed")
+                result = job
                 if job["state"] == "validated":
                     receipt = verify_receipt(key, job["receipt"])
-                    if receipt["job_id"] != job["job_id"] or receipt["evidence"].get("review_only") is not True:
+                    if (receipt["job_id"] != job["job_id"] or receipt["request"] != job["request"]
+                            or receipt["stage"] != "validated" or receipt["evidence"].get("review_only") is not True):
                         raise Blocked("community_review_receipt_mismatch")
-                    result = job
-                else:
-                    approval = {**request, "repository_path": str(options.repo),
+                elif job["state"] in {"queued", "running"}:
+                    approval = {**job["request"], "repository_path": str(options.repo),
                                 "tools_commit": options.tools_commit, "review_cover_ids": covers}
                     result = Worker(jobs, {"webr": key}, [approval]).run(job["job_id"])
                     if result is None:
                         continue
-                    started += job["state"] not in {"blocked", "failed"}
+                    started += 1
+                elif job["state"] not in {"blocked", "failed"}:
+                    raise Blocked("community_review_saved_request_invalid")
                 print(json.dumps({"pull_requests": pulls, "commit_sha": revision, "created": created,
                                   "job_id": job["job_id"], "state": result["state"], "reason": result["reason"]}))
                 failed |= result["state"] in {"failed", "blocked"}
                 if started >= 3:
                     break
-            except (Blocked, OSError, ValueError):
+            except (Blocked, OSError, ValueError) as error:
+                reason = str(error) if isinstance(error, Blocked) else ""
+                if reason not in {"community_review_receipt_conflict", "community_review_saved_request_invalid",
+                                   "community_review_membership_changed", "community_review_receipt_mismatch"}:
+                    reason = "community_review_source_or_receipt"
                 print(json.dumps({"pull_requests": pulls, "commit_sha": revision, "state": "blocked",
-                                  "reason": "community_review_source_or_receipt"}))
+                                  "reason": reason}))
                 failed = True
         return int(failed)
 
