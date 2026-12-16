@@ -35,6 +35,62 @@ class DailyNotebookTest(unittest.TestCase):
             remote.pop("refs/pull/7/merge")
             self.assertIsNone(daily.discover(Path("/private"), now))
 
+    def test_locale_backfill_reuses_original_slot_and_exact_commit(self):
+        repo = Path("/private")
+        pull = "refs/pull/7/head"
+        with (patch.object(daily, "refs", return_value={pull: SHA}),
+              patch.object(daily, "git"),
+              patch.object(daily, "exact_repo")):
+            request = daily.discover_locale_backfill(repo, 7, SLUG)
+            self.assertEqual(request["content_ids"], [SLUG])
+            self.assertEqual(request["run_key"], SLOT)
+            self.assertEqual(request["commit_sha"], SHA)
+            self.assertEqual(daily.discover_locale_backfill(repo, 7, SLUG), request)
+        with (patch.object(daily, "refs", side_effect=[{pull: SHA}, {pull: "c" * 40}]),
+              patch.object(daily, "git"),
+              patch.object(daily, "exact_repo")):
+            with self.assertRaisesRegex(Blocked, "head_changed"):
+                daily.discover_locale_backfill(repo, 7, SLUG)
+
+    def test_locale_queue_reuses_existing_feed_path_and_requires_its_previous_editions(self):
+        publisher = daily.publisher
+        original = {"title": "Notebook", "description": "Original", "data_markdown": [], "data_rcode": [],
+                    "data_rcode_result": [], "data_rpackage": [], "data_meta": {"version": "split-v1"}}
+        old = {"schema": "webr.testgo-notebook-request.v1", "id": SLUG}
+        new = {"schema": publisher.OWNED_SCHEMA, "id": SLUG, "pr": 7, "commit": SHA, "published_at": SLOT,
+               "operation": publisher.LOCALE_OPERATION, publisher.LOCALE_BASE: publisher.notebook_source_sha256(original),
+               publisher.PREVIOUS_LOCALES: publisher.notebook_locales_sha256(original)}
+        translated = {**original, "data_meta": {**original["data_meta"], "editorial_locales": {"variants": {"en": {}}}}}
+        main, feed = "refs/heads/main", "refs/heads/" + daily.FEED
+        current_main, current_feed = "b" * 40, "c" * 40
+        review = {main: current_main, feed: current_feed, "refs/pull/7/head": SHA}
+        writes = []
+
+        def git(_repo, *args):
+            if args[0] == "ls-tree":
+                return b"exists" if args[-1] == daily.READY + SLUG + ".zip" else b""
+            if args[0] == "show":
+                return b"prior bundle" if args[-1].startswith(current_feed) else canonical(old)
+            if args[0] == "push":
+                writes.append(args)
+            return b""
+
+        with (patch.object(daily, "refs", return_value=review),
+              patch.object(daily, "git", side_effect=git),
+              patch.object(daily, "commit_file", side_effect=["1" * 40, "2" * 40]) as commit,
+              patch.object(publisher, "load_bundle", side_effect=[(new, translated, None), (old, original, None)])):
+            self.assertEqual(daily.queue_publication(Path("/fixture"), new, b"new bundle"), "queued")
+        self.assertEqual([call.args[2] for call in commit.call_args_list],
+                         [daily.REQUESTS + SLUG + ".json", daily.READY + SLUG + ".zip"])
+        self.assertEqual(writes, [("push", "--atomic", "origin", "1" * 40 + ":" + main, "2" * 40 + ":" + feed)])
+        with (patch.object(daily, "refs", return_value=review),
+              patch.object(daily, "git", side_effect=git),
+              patch.object(daily, "commit_file") as commit,
+              patch.object(publisher, "load_bundle", side_effect=[(new, translated, None), (old, translated, None)])):
+            with self.assertRaisesRegex(Blocked, "locale_queue_source"):
+                daily.queue_publication(Path("/fixture"), new, b"new bundle")
+            commit.assert_not_called()
+
     def test_signed_testgo_replay_does_not_restart_or_replace_an_existing_record(self):
         key = Ed25519PrivateKey.generate()
         config = {"public_key": key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()}
@@ -101,6 +157,56 @@ class DailyNotebookTest(unittest.TestCase):
                 self.assertEqual(testgo.apply(config, input_for(testgo.RETIRE))["state"], "already_native")
                 self.assertEqual(testgo.apply(config, input_for(testgo.STAGE))["state"], "already_native")
                 self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other])
+
+    def test_signed_locale_backfill_updates_and_retires_one_existing_catalog_id(self):
+        key = Ed25519PrivateKey.generate()
+        config = {"public_key": key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()}
+        request = {"app": "webr", "job_type": "notebook.preview", "repository": daily.SOURCE,
+                   "target_environment": "testgo", "content_ids": [SLUG], "run_key": SLOT}
+        source = {"id": SLUG, "created_at": SLOT, "title": "Notebook", "description": "Original",
+                  "data_markdown": [], "data_rcode": [], "data_rcode_result": [], "data_rpackage": [],
+                  "data_meta": {"version": "split-v1"}}
+        localized = {**source, "data_meta": {**source["data_meta"], "editorial_locales": {
+            "schema": daily.publisher.LOCALE_SCHEMA,
+            "variants": {code: {"title": code} for code in daily.publisher.SUPPORTED_LANGUAGES},
+        }}}
+        other = {"id": "untouched-id"}
+
+        def signed(action):
+            envelope = {"schema": action, "request": request, "job_id": digest(canonical(request)),
+                        "artifact_sha256": "d" * 64, testgo.LOCALE_BASE: testgo.source_digest(source),
+                        testgo.PREVIOUS_LOCALES: testgo.locale_digest(source),
+                        "catalog": {"schema": testgo.SCHEMA, "entries": [localized]}}
+            return {**envelope, "signature": key.sign(canonical(envelope)).hex()}
+
+        with TemporaryDirectory() as work:
+            catalog = Path(work) / "catalog.json"
+            catalog.write_bytes(canonical({"schema": testgo.SCHEMA, "entries": [other, source]}))
+            legacy_retired = Path(work) / (SLUG + ".owned-testgo-retired.sha256")
+            legacy_retired.write_text(digest(canonical(source)))
+            with (patch.object(testgo, "TARGET", catalog),
+                  patch.object(testgo, "inspect", return_value={"Health": {"Status": "healthy"},
+                                                               "StartedAt": "same-process"}),
+                  patch.object(testgo, "source_document", return_value={**source, "title": "changed"}) as reader,
+                  patch.object(testgo, "reader_has_notebook", return_value=True),
+                  patch.object(testgo, "verify_reader")):
+                with self.assertRaisesRegex(ValueError, "public source differs"):
+                    testgo.apply(config, signed(testgo.STAGE_LOCALES))
+                self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other, source])
+                reader.return_value = source
+                self.assertEqual(testgo.apply(config, signed(testgo.STAGE_LOCALES))["state"], "applied")
+                self.assertEqual(testgo.apply(config, signed(testgo.STAGE_LOCALES))["state"], "already_present")
+                self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other, localized])
+                reader.return_value = localized
+                self.assertEqual(testgo.apply(config, signed(testgo.RETIRE_LOCALES))["state"], "retired")
+                self.assertEqual(testgo.apply(config, signed(testgo.STAGE_LOCALES))["state"], "already_native")
+                self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other])
+                self.assertEqual(legacy_retired.read_text(), digest(canonical(source)))
+                newer = json.loads(canonical(localized))
+                newer["data_meta"]["editorial_locales"]["variants"]["en"]["title"] = "Newer title"
+                reader.return_value = newer
+                with self.assertRaisesRegex(ValueError, "differs from the signed testgo parent"):
+                    testgo.apply(config, signed(testgo.STAGE_LOCALES))
 
     def test_pending_day_recovers_without_reopening_the_next_slot(self):
         config = {"repository_path": "/owner/source"}

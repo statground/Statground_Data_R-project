@@ -1,4 +1,5 @@
 import hashlib
+from datetime import datetime
 from io import BytesIO
 import json
 from pathlib import Path
@@ -7,10 +8,43 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
 import publish_webr_editorial_notebook as publisher
 
 
 class EditorialPublicationTest(unittest.TestCase):
+    def native_fixture(self):
+        slug = "2026-12-12-ozone-fixture"
+        meta = {"version": "split-v1", "cell_order": [1, 2]}
+        doc = {
+            "title": "Ozone", "description": "Missing days",
+            "data_markdown": [{"id": 1, "source": "Measured days"}],
+            "data_rcode": [{"id": 2, "source": "mean(x)"}],
+            "data_rcode_result": [{"id": 2, "output": {"type": "text", "text": "4"}}],
+            "data_rpackage": [], "data_meta": meta,
+        }
+        request = {"id": slug, "schema": "webr.testgo-notebook-request.v1", "commit": "a" * 40,
+                   "document_sha256": "c" * 64, "artifact": 9}
+        published = datetime.fromisoformat("2026-12-12T09:30:00+09:00")
+        existing = {**publisher.native_row(request, doc, published), "revision_sha256": "b" * 64}
+        variants = {
+            code: {"title": f"Ozone {code}", "description": f"Missing days {code}",
+                   "markdown": [{"id": 1, "source": f"Measured days {code}"}], "chart_alt": {}}
+            for code in publisher.SUPPORTED_LANGUAGES
+        }
+        editions = {"schema": publisher.LOCALE_SCHEMA, "source_sha256": "d" * 64,
+                    "source_language": "ko", "variants": variants}
+        candidate = publisher.native_row({**request, "commit": "9" * 40},
+                                        {**doc, "data_meta": {**meta, "editorial_locales": editions}}, published)
+        candidate["updated_log"] = publisher.encode({
+            **json.loads(candidate["updated_log"]),
+            publisher.LOCALE_BASE: publisher.notebook_source_sha256(existing),
+            publisher.PREVIOUS_LOCALES: publisher.notebook_locales_sha256(existing),
+        })
+        return existing, candidate
+
     def test_protected_preview_checks_locales_against_compiled_source(self):
         slug = "2026-12-16-localized-preview"
         locales = {"variants": {"en": {"title": "Verified title"}}}
@@ -40,24 +74,173 @@ class EditorialPublicationTest(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "localized text"):
                         publisher.check_preview(request, compiled, prepared, archive)
+    def test_signed_owned_proof_is_bound_to_the_exact_approved_request(self):
+        key = Ed25519PrivateKey.generate()
+        public_key = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        request = publisher.OWNED_REQUEST
+        slug = request["id"]
+        proof = {
+            "schema": "webr.owned-notebook-testgo-proof.v1",
+            "request": request,
+            "scope": "live-test",
+            "url": f"{publisher.TESTGO}/webr/notebook/view/{publisher.OWNED_UUID}/",
+            "checks": publisher.OWNED_CHECKS,
+            "test_receipt_sha256": "a" * 64,
+            "verified_at": "2026-12-14T22:00:00+09:00",
+        }
+
+        def signed(payload):
+            return {**payload, "signature": key.sign(publisher.encode(payload).encode("utf-8")).hex()}
+
+        with patch.object(publisher, "OWNED_PUBLIC_KEY", public_key):
+            publisher.check_owned_proof(request, slug, signed(proof))
+            with self.assertRaisesRegex(ValueError, "outside the approved"):
+                publisher.check_owned_proof({**request, "commit": "f" * 40}, slug, signed(proof))
+            with self.assertRaisesRegex(ValueError, "invalid signed"):
+                publisher.check_owned_proof(request, slug, {**signed(proof), "scope": "fixture"})
+            with self.assertRaisesRegex(ValueError, "differs from approved"):
+                publisher.check_owned_proof(request, slug, signed({**proof, "checks": ["detail"]}))
 
     def test_first_insert_requires_matching_testgo(self):
-        row = {"uuid": "same-id"}
-        with (patch.object(publisher, "readback", return_value=False),
+        row, _ = self.native_fixture()
+        with (patch.object(publisher, "current_revision", return_value=None),
               patch.object(publisher, "require_testgo", side_effect=ValueError("testgo failed")),
               patch.object(publisher, "insert_json_each_row") as insert):
             with self.assertRaisesRegex(ValueError, "testgo failed"):
                 publisher.register({}, row, True)
             insert.assert_not_called()
 
+    def test_standing_owned_authority_binds_job_and_manifest(self):
+        slug = "2026-12-16-reviewed-example"
+        key = Ed25519PrivateKey.generate()
+        public_key = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+        manifest = {
+            "schema": "owned-publication.artifact.v1", "repository": publisher.SOURCE,
+            "request_hash": "a" * 64, "commit_sha": "b" * 40, "archive_root": slug,
+            "artifact_sha256": "c" * 64, "files": {"notebook-document.json": "d" * 64},
+        }
+        encoded_manifest = publisher.encode(manifest).encode()
+        request = {
+            "schema": publisher.OWNED_SCHEMA, "id": slug, "pr": 7, "commit": "b" * 40,
+            "job_id": "a" * 64, "archive_sha256": "c" * 64, "document_sha256": "d" * 64,
+            "manifest_sha256": hashlib.sha256(encoded_manifest).hexdigest(),
+            "published_at": "2026-12-16T09:30:00+09:00",
+        }
+        payload = {
+            "schema": "webr.owned-notebook-testgo-proof.v1", "request": request, "scope": "live-test",
+            "url": f"{publisher.TESTGO}/webr/notebook/view/{publisher.notebook_identity(slug)}/",
+            "checks": publisher.OWNED_CHECKS, "test_receipt_sha256": "e" * 64,
+            "verified_at": "2026-12-16T09:31:00+09:00",
+        }
+        proof = {**payload, "signature": key.sign(publisher.encode(payload).encode()).hex()}
+        with patch.object(publisher, "OWNED_SERVER_PUBLIC_KEY", public_key):
+            publisher.check_owned_proof(request, slug, proof)
+            publisher.check_owned_manifest(request, encoded_manifest)
+            with self.assertRaisesRegex(ValueError, "differs from approved"):
+                publisher.check_owned_proof({**request, "pr": 8}, slug, proof)
+            with self.assertRaisesRegex(ValueError, "invalid owned Notebook request"):
+                publisher.check_owned_proof({**request, "published_at": "2026-12-16T09:29:00+09:00"}, slug, proof)
+            with self.assertRaisesRegex(ValueError, "manifest differs"):
+                publisher.check_owned_manifest({**request, "job_id": "f" * 64}, encoded_manifest)
+            original = "f" * 64
+            backfill = {**request, "operation": publisher.LOCALE_OPERATION, publisher.LOCALE_BASE: original,
+                        publisher.PREVIOUS_LOCALES: "0" * 64}
+            backfill_proof = {**payload, "request": backfill}
+            backfill_proof["signature"] = key.sign(publisher.encode(backfill_proof).encode()).hex()
+            publisher.check_owned_proof(backfill, slug, backfill_proof)
+            with self.assertRaisesRegex(ValueError, "differs from approved"):
+                publisher.check_owned_proof({**backfill, publisher.LOCALE_BASE: "0" * 64}, slug, backfill_proof)
+
     def test_first_insert_follows_matching_testgo(self):
-        row = {"uuid": "same-id"}
+        row, _ = self.native_fixture()
         events = []
-        with (patch.object(publisher, "readback", side_effect=[False, True]),
+        with (patch.object(publisher, "current_revision", side_effect=[None, row]),
               patch.object(publisher, "require_testgo", side_effect=lambda _: events.append("testgo")),
               patch.object(publisher, "insert_json_each_row", side_effect=lambda *_: events.append("insert"))):
             self.assertEqual(publisher.register({}, row, True), "registered")
         self.assertEqual(events, ["testgo", "insert"])
+
+    def test_existing_id_only_updates_locales_after_testgo_and_once_on_retry(self):
+        existing, row = self.native_fixture()
+        localized = {**existing, "data_meta": row["data_meta"]}
+        with (patch.object(publisher, "current_revision", side_effect=[existing, existing, localized, localized]),
+              patch.object(publisher, "require_testgo") as gate,
+              patch.object(publisher, "append_locale_revision") as append,
+              patch.object(publisher, "insert_json_each_row") as insert):
+            self.assertEqual(publisher.register({}, row, False), "ready_to_localize")
+            gate.assert_not_called()
+            append.assert_not_called()
+            self.assertEqual(publisher.register({}, row, True), "registered")
+            self.assertEqual(publisher.register({}, row, True), "already_registered")
+            gate.assert_called_once_with(row)
+            append.assert_called_once_with({}, row, existing)
+            insert.assert_not_called()
+
+    def test_existing_locale_revision_rejects_original_changes_or_failed_testgo(self):
+        existing, row = self.native_fixture()
+        candidates = (
+            {**row, "title": "changed manuscript"},
+            {**row, "data_rcode_result": "[]"},
+            {**row, "data_meta": publisher.encode({"version": "split-v1"})},
+        )
+        with (patch.object(publisher, "current_revision", return_value=existing),
+              patch.object(publisher, "require_testgo", side_effect=ValueError("testgo failed")) as gate,
+              patch.object(publisher, "append_locale_revision") as append):
+            for candidate in candidates:
+                with self.assertRaisesRegex(ValueError, "conflicting|only receive verified locales"):
+                    publisher.register({}, candidate, True)
+            gate.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "testgo failed"):
+                publisher.register({}, row, True)
+            append.assert_not_called()
+
+    def test_locale_backfill_never_creates_a_new_identity_or_uses_unsigned_revision(self):
+        existing, row = self.native_fixture()
+        unsigned = {**row, "updated_log": existing["updated_log"]}
+        with (patch.object(publisher, "current_revision", side_effect=[None, existing]),
+              patch.object(publisher, "insert_json_each_row") as insert,
+              patch.object(publisher, "append_locale_revision") as append):
+            with self.assertRaisesRegex(ValueError, "does not match the existing"):
+                publisher.register({}, row, True)
+            with self.assertRaisesRegex(ValueError, "require a signed"):
+                publisher.register({}, unsigned, True)
+        insert.assert_not_called()
+        append.assert_not_called()
+
+    def test_late_replay_cannot_overwrite_more_recent_locale_content(self):
+        existing, candidate = self.native_fixture()
+        newer_meta = json.loads(candidate["data_meta"])
+        newer_meta["editorial_locales"]["variants"]["en"]["title"] = "Newer approved title"
+        newer = {**existing, "data_meta": publisher.encode(newer_meta)}
+        with (patch.object(publisher, "current_revision", return_value=newer),
+              patch.object(publisher, "require_testgo") as testgo,
+              patch.object(publisher, "append_locale_revision") as append):
+            with self.assertRaisesRegex(ValueError, "older published language revision"):
+                publisher.register({}, candidate, True)
+        testgo.assert_not_called()
+        append.assert_not_called()
+
+    def test_locale_revision_refuses_withdrawn_rows_and_checks_ambiguous_insert(self):
+        existing, row = self.native_fixture()
+        withdrawn = {**existing, "updated_log": '{"action":"delete"}'}
+        with (patch.object(publisher, "current_revision", return_value=withdrawn),
+              patch.object(publisher, "append_locale_revision") as append):
+            with self.assertRaisesRegex(ValueError, "withdrawn"):
+                publisher.register({}, row, True)
+            append.assert_not_called()
+
+        updated = {**existing, "data_meta": row["data_meta"]}
+        with (patch.object(publisher, "current_revision", side_effect=[existing, updated]),
+              patch.object(publisher, "require_testgo"),
+              patch.object(publisher, "clickhouse_json_each_row", side_effect=SystemExit("transport")) as sql):
+            self.assertEqual(publisher.register({}, row, True), "registered")
+            sql.assert_called_once()
+            self.assertEqual(sql.call_args.args[0]["WEBR_NOTEBOOK_DAILY_READ_ATTEMPTS"], "1")
+            self.assertIn("current_count = 1 AND revision_sha256 =", sql.call_args.args[1])
+        with (patch.object(publisher, "current_revision", side_effect=[existing, existing]),
+              patch.object(publisher, "require_testgo"), patch.object(publisher, "append_locale_revision")):
+            with self.assertRaisesRegex(RuntimeError, "without matching native readback"):
+                publisher.register({}, row, True)
 
     def test_testgo_reader_rejects_different_r_output(self):
         row = {"uuid_share": "same-id", "title": "Notebook", "description": "Details",
@@ -107,7 +290,7 @@ class EditorialPublicationTest(unittest.TestCase):
         blob = "a" * 40
         filename = publisher.READY + slug + ".zip"
         request = {"id": slug}
-        row = {"uuid": "existing-notebook"}
+        row, _ = self.native_fixture()
         outputs = {
             ("remote", "get-url", "origin"): f"git@github.com:{publisher.SOURCE}.git".encode(),
             ("rev-parse", f"refs/remotes/origin/{publisher.BRANCH}"): b"feed",
@@ -131,7 +314,7 @@ class EditorialPublicationTest(unittest.TestCase):
             with (patch.object(publisher, "git", side_effect=repository),
                   patch.object(publisher, "load_bundle", return_value=(request, {}, None)),
                   patch.object(publisher, "native_row", return_value=row),
-                  patch.object(publisher, "readback", return_value=True),
+                  patch.object(publisher, "current_revision", return_value=row),
                   patch.object(publisher, "insert_json_each_row") as insert,
                   patch.object(publisher, "public_visibility", side_effect=[{"www": pending}, {"www": visible}]) as verify,
                   patch("builtins.print")):
@@ -149,6 +332,24 @@ class EditorialPublicationTest(unittest.TestCase):
         response = {"list": {"0": {"title": row["title"], "url": path}}, "partial_sections": ["notebook"]}
         with patch.object(publisher, "public_response", return_value=json.dumps(response)):
             self.assertFalse(publisher.public_search_contains(publisher.PUBLIC_CANONICAL, row, path))
+
+    def test_localized_title_search_uses_same_detail_url_in_all_languages(self):
+        _, row = self.native_fixture()
+        path = f"/webr/notebook/view/{row['uuid_share']}/"
+        calls = []
+        wrong = None
+
+        def response(_url, fields):
+            code = fields["lang"]
+            calls.append(code)
+            entry = {"title": fields["txt_search"], "url": path if code != wrong else "/different/"}
+            return json.dumps({"list": {"0": entry}})
+
+        with patch.object(publisher, "public_response", side_effect=response):
+            self.assertTrue(publisher.localized_notebook_search_matches(publisher.TESTGO, row, path))
+            self.assertEqual(set(calls), set(publisher.SUPPORTED_LANGUAGES))
+            wrong = "ru"
+            self.assertFalse(publisher.localized_notebook_search_matches(publisher.TESTGO, row, path))
 
     def test_canonical_sitemap_requires_exactly_one_detail_url(self):
         origin = publisher.PUBLIC_CANONICAL

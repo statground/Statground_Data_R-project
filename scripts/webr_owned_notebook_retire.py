@@ -10,7 +10,7 @@ import subprocess
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from webr_owned_notebook_testgo import RETIRE, SCHEMA, canonical
+from webr_owned_notebook_testgo import LOCALE_BASE, PREVIOUS_LOCALES, RETIRE, RETIRE_LOCALES, SCHEMA, canonical
 
 STATUSES = {"pending_public_visibility", "published"}
 WRITER = "/usr/local/sbin/webr-owned-notebook-testgo"
@@ -51,6 +51,9 @@ def retirement(repo, current, publisher, signer):
         raise ValueError("Notebook retirement job digest differs")
     envelope = {"schema": RETIRE, "request": request, "job_id": source["job_id"],
                 "artifact_sha256": source["archive_sha256"], "catalog": {"schema": SCHEMA, "entries": [record]}}
+    if source.get("operation") == "locale_backfill":
+        envelope.update({"schema": RETIRE_LOCALES, LOCALE_BASE: source[LOCALE_BASE],
+                         PREVIOUS_LOCALES: source[PREVIOUS_LOCALES]})
     checked = subprocess.run(["/usr/bin/sudo", "-n", WRITER],
                              input=canonical({**envelope, "signature": signer.sign(canonical(envelope)).hex()}),
                              capture_output=True, timeout=95, check=True)

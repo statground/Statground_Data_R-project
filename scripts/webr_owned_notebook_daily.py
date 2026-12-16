@@ -29,6 +29,7 @@ REQUESTS = "publication/owned-verified/notebooks/"
 READY = "publication/verified/notebooks/"
 MARKER = "publish-ready.json"
 TEST_WRITER = "/usr/local/sbin/webr-owned-notebook-testgo"
+TEST_LOCALE_STAGE = "webr.owned-notebook-testgo-stage-locales.v1"
 
 
 def git(repo, *args, data=None, index=None):
@@ -90,9 +91,51 @@ def discover(repo, now):
     return candidates[0] if candidates else None
 
 
-def testgo_stage(key, job, catalog, artifact):
+def discover_locale_backfill(repo, pr, slug):
+    if pr < 1 or not publisher.ID.fullmatch(slug):
+        raise Blocked("notebook_owner_locale_selection_invalid")
+    pull = f"refs/pull/{pr}/head"
+    commit = refs(repo, pull).get(pull)
+    if not commit or not publisher.SHA.fullmatch(commit):
+        raise Blocked("notebook_owner_head_changed")
+    git(repo, "fetch", "--no-tags", "--no-write-fetch-head", "origin", pull)
+    exact_repo(repo, SOURCE, commit)
+    if refs(repo, pull).get(pull) != commit:
+        raise Blocked("notebook_owner_head_changed")
+    return {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "notebook.preview",
+            "target_environment": "testgo", "run_key": slug[:10] + "T09:30:00+09:00",
+            "repository": SOURCE, "commit_sha": commit, "content_ids": [slug],
+            "idempotency_key": f"notebook-locales:{digest(canonical([slug, commit]))}"}
+
+
+def public_backfill_base(row):
+    if not publisher.notebook_sitemap_languages(row):
+        raise Blocked("notebook_owner_locale_editions_missing")
+    base = publisher.notebook_source_sha256(row)
+    expected_meta = json.loads(row["data_meta"])
+    expected_meta.pop("editorial_locales")
+    revisions = set()
+    for host in publisher.PUBLIC_ORIGINS:
+        response = json.loads(publisher.public_response(host + "/webr/ajax_get_notebook_data/", {
+            "notebook_id": row["uuid_share"], "source_only": "true",
+        }))
+        item = response.get("item", {})
+        metadata = {k: v for k, v in item.get("data_meta", {}).items() if k != "editorial_locales"}
+        if (response.get("ok") is not True or response.get("can_edit") is not False
+                or item.get("uuid_share") != row["uuid_share"] or metadata != expected_meta
+                or publisher.notebook_source_sha256(item) != base):
+            raise Blocked("notebook_owner_locale_original_changed")
+        revisions.add(publisher.notebook_locales_sha256(item))
+    if len(revisions) != 1:
+        raise Blocked("notebook_owner_locale_public_readers_disagree")
+    return {publisher.LOCALE_BASE: base, publisher.PREVIOUS_LOCALES: revisions.pop()}
+
+
+def testgo_stage(key, job, catalog, artifact, *, locale_base=None):
     body = {"schema": "webr.owned-notebook-testgo-stage.v1", "request": job["request"],
             "job_id": job["job_id"], "artifact_sha256": artifact.zip_sha256, "catalog": json.loads(catalog)}
+    if locale_base is not None:
+        body.update({"schema": TEST_LOCALE_STAGE, **locale_base})
     signature = key.sign(canonical(body)).hex()
     try:
         subprocess.run(["sudo", "-n", TEST_WRITER], input=canonical({**body, "signature": signature}),
@@ -101,7 +144,7 @@ def testgo_stage(key, job, catalog, artifact):
         raise Blocked("notebook_owner_testgo_stage_failed") from None
 
 
-def publication_input(key, pr, job, receipt, artifact):
+def publication_input(key, pr, job, receipt, artifact, *, locale_base=None):
     body = job["request"]
     proof = receipt["evidence"]["test_readback"]
     slug, = body["content_ids"]
@@ -109,6 +152,8 @@ def publication_input(key, pr, job, receipt, artifact):
                "archive_sha256": artifact.zip_sha256, "manifest_sha256": artifact.manifest_sha256,
                "document_sha256": artifact.evidence()["document_sha256"],
                "job_id": job["job_id"], "published_at": body["run_key"]}
+    if locale_base is not None:
+        request.update({"operation": publisher.LOCALE_OPERATION, **locale_base})
     signed = {"schema": "webr.owned-notebook-testgo-proof.v1", "request": request,
               "scope": proof["scope"], "url": proof["url"], "checks": proof["checks"],
               "test_receipt_sha256": digest(canonical(receipt)), "verified_at": receipt["observed_at"]}
@@ -144,25 +189,41 @@ def queue_publication(repo, request, bundle):
     git(repo, "fetch", "--no-tags", "origin", main, feed)
     slug = request["id"]
     request_path, feed_path = REQUESTS + slug + ".json", READY + slug + ".zip"
-    paths = [request_path, feed_path]
-    if any(git(repo, "ls-tree", "--name-only", upstream[ref], "--", path)
-           for ref, path in zip((main, feed), paths, strict=True)):
-        current = json.loads(git(repo, "show", f"{upstream[main]}:{request_path}"))
+    backfill = request.get("operation") == publisher.LOCALE_OPERATION
+    if backfill:
+        verified_request, candidate, _ = publisher.load_bundle(bundle, slug)
+        if verified_request != request or publisher.notebook_source_sha256(candidate) != request[publisher.LOCALE_BASE]:
+            raise Blocked("notebook_owner_locale_queue_source")
+    current_present = git(repo, "ls-tree", "--name-only", upstream[main], "--", request_path)
+    feed_present = git(repo, "ls-tree", "--name-only", upstream[feed], "--", feed_path)
+    if feed_present:
         published = git(repo, "show", f"{upstream[feed]}:{feed_path}")
-        with ZipFile(BytesIO(published)) as archive:
-            preview = archive.read(slug + "/preview.zip")
-        if current != request or digest(preview) != request["archive_sha256"]:
+        if current_present:
+            current = json.loads(git(repo, "show", f"{upstream[main]}:{request_path}"))
+            with ZipFile(BytesIO(published)) as archive:
+                preview = archive.read(slug + "/preview.zip")
+            if current == request and digest(preview) == request["archive_sha256"]:
+                return "already_queued"
+        if not backfill:
             raise Blocked("notebook_owner_queue_conflict")
-        return "already_queued"
+        previous, document, _ = publisher.load_bundle(published, slug)
+        previous_prefix = REQUESTS if previous["schema"] in publisher.OWNED_SCHEMAS else publisher.REQUESTS
+        approved = json.loads(git(repo, "show", f"{upstream[main]}:{previous_prefix}{slug}.json"))
+        if (approved != previous or (current_present and previous_prefix != REQUESTS)
+                or publisher.notebook_source_sha256(document) != request[publisher.LOCALE_BASE]
+                or publisher.notebook_locales_sha256(document) != request[publisher.PREVIOUS_LOCALES]):
+            raise Blocked("notebook_owner_locale_queue_source")
+    elif current_present:
+        raise Blocked("notebook_owner_queue_conflict")
     day_prefix = request["published_at"][:10] + "-"
-    if any(Path(p).name.startswith(day_prefix) for p in
-           git(repo, "ls-tree", "-r", "--name-only", upstream[main], "--", REQUESTS,
-               "publication/testgo/notebooks/").decode().splitlines()):
+    if not backfill and any(Path(p).name.startswith(day_prefix) for p in
+                            git(repo, "ls-tree", "-r", "--name-only", upstream[main], "--",
+                                REQUESTS, publisher.REQUESTS).decode().splitlines()):
         raise Blocked("notebook_owner_daily_slot_already_queued")
     with TemporaryDirectory() as directory:
         entries = [(main, request_path, canonical(request) + b"\n"), (feed, feed_path, bundle)]
-        commits = [commit_file(repo, upstream[ref], path, data, Path(directory) / str(i),
-                               f"Queue the verified Notebook for {day_prefix[:-1]}")
+        description = f"Queue the verified Notebook locales for {slug}" if backfill else f"Queue the verified Notebook for {day_prefix[:-1]}"
+        commits = [commit_file(repo, upstream[ref], path, data, Path(directory) / str(i), description)
                    for i, (ref, path, data) in enumerate(entries)]
         git(repo, "push", "--atomic", "origin",
             *(f"{commit}:{ref}" for (ref, _, _), commit in zip(entries, commits, strict=True)))
@@ -180,7 +241,7 @@ def save_intent(path, record):
         sync_dir(path.parent)
 
 
-def process(state, config, signer, pr, body):
+def process(state, config, signer, pr, body, *, locale_backfill=False):
     repo = Path(config["repository_path"])
     pull = f"refs/pull/{pr}/head"
     if refs(repo, pull).get(pull) != body["commit_sha"]:
@@ -202,14 +263,33 @@ def process(state, config, signer, pr, body):
         checked = verify_receipt(receipt_key, job["receipt"])
         if any(checked["evidence"].get(k) != evidence[k] for k in ("artifact_sha256", "manifest_sha256")):
             raise Blocked("notebook_owner_receipt_digest_changed")
+        locale_base = None
+        if locale_backfill:
+            if job["checkpoint"] == "validated":
+                bases = state / "locale-backfill"
+                bases.mkdir(mode=0o700, exist_ok=True)
+                base_path = bases / (job["job_id"] + ".json")
+                if not base_path.exists():
+                    row, _ = notebook_input(body, artifact)
+                    save_intent(base_path, public_backfill_base(row))
+                locale_base = json.loads(private_path(base_path).read_bytes())
+            else:
+                locale_base = checked["evidence"].get("locale_backfill")
+            if (not isinstance(locale_base, dict)
+                    or set(locale_base) != {publisher.LOCALE_BASE, publisher.PREVIOUS_LOCALES}
+                    or not all(isinstance(value, str) and publisher.SHA256.fullmatch(value) for value in locale_base.values())):
+                raise Blocked("notebook_owner_locale_parent_receipt_missing")
         if job["checkpoint"] == "validated":
             staged = stage_notebook(jobs, receipt_key, job)
-            testgo_stage(signer, job, private_path(Path(staged["catalog"])).read_bytes(), artifact)
-            readback = verify_notebook(body, config, artifact)
+            testgo_stage(signer, job, private_path(Path(staged["catalog"])).read_bytes(), artifact,
+                         locale_base=locale_base)
+            readback = verify_notebook(body, config, artifact, locale_backfill=locale_backfill)
             evidence["test_readback"] = {**readback, "scope": "live-test"}
+            if locale_base:
+                evidence["locale_backfill"] = locale_base
             job = jobs.advance(job, "test_verified", signed_receipt(receipt_key, job, "test_verified", evidence))
         verify_receipt(receipt_key, job["receipt"])
-        request, bundle = publication_input(signer, pr, job, job["receipt"], artifact)
+        request, bundle = publication_input(signer, pr, job, job["receipt"], artifact, locale_base=locale_base)
         result = queue_publication(repo, request, bundle)
         return {"state": result, "id": request["id"], "job_id": request["job_id"]}
 
@@ -242,7 +322,11 @@ def main():
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--signer", required=True, type=Path)
+    parser.add_argument("--locale-backfill-pr", type=int)
+    parser.add_argument("--notebook-id")
     args = parser.parse_args()
+    if (args.locale_backfill_pr is None) != (args.notebook_id is None):
+        parser.error("--locale-backfill-pr and --notebook-id must be used together")
     os.umask(0o077)
     args.state.mkdir(parents=True, mode=0o700, exist_ok=True)
     private_path(args.state, directory=True)
@@ -251,7 +335,13 @@ def main():
         signer = Ed25519PrivateKey.from_private_bytes(private_path(args.signer).read_bytes())
         with (args.state / "daily.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            print(publisher.encode(run(args.state, config, signer, datetime.now(KST))))
+            if args.locale_backfill_pr is None:
+                result = run(args.state, config, signer, datetime.now(KST))
+            else:
+                repo = Path(config["repository_path"])
+                body = discover_locale_backfill(repo, args.locale_backfill_pr, args.notebook_id)
+                result = process(args.state, config, signer, args.locale_backfill_pr, body, locale_backfill=True)
+            print(publisher.encode(result))
     except BlockingIOError:
         print('{"state":"busy"}')
     except (Blocked, OSError, KeyError, TypeError, ValueError, BadZipFile) as error:

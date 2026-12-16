@@ -604,18 +604,14 @@ def stage_notebook(jobs, key, job):
     return {"catalog": str(target), "sha256": digest(content), "scope": "testgo-only"}
 
 
-def verify_notebook(request, _approval, artifact):
+def verify_notebook(request, _approval, artifact, *, locale_backfill=False):
     row, _candidate = notebook_input(request, artifact)
     path = f"/webr/notebook/view/{row['uuid_share']}/"
     try:
         if not notebook.public_response(notebook.TESTGO + "/community/notebook/"):
             raise ValueError("missing list")
-        listing = json.loads(notebook.public_response(notebook.TESTGO + "/blank/ajax_board/get_article_list/", {
-            "tag": "notebook", "page": 1, "page_size": 20,
-        }))
-        if (listing.get("ok") is False or any(listing.get(k) for k in ("pending", "partial", "partial_sections"))
-                or sum(entry.get("url") == path and entry.get("title") == row["title"]
-                       for entry in listing.get("list", {}).values()) != 1):
+        if not locale_backfill and not notebook.public_list_contains(
+                notebook.TESTGO, row, path, page_size=20, source_only="true"):
             raise ValueError("missing or repeated Notebook in list")
         notebook.require_testgo(row)
     except (OSError, ValueError, KeyError, TypeError):
