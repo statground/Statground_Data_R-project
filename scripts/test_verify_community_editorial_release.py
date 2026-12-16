@@ -274,7 +274,11 @@ class EditorialReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "postflight_checkpoint"):
             postflight.publication_status(self.journal, intent.name)
 
-    def test_publication_status_does_not_create_a_missing_intent(self):
+    def test_publication_status_distinguishes_missing_journal_and_missing_intent(self):
+        blocked = postflight.publication_status(self.journal, "b" * 64)
+        self.assertEqual((blocked["status"], blocked["reason"]),
+                         ("blocked", "community_publication_journal_unavailable"))
+        self.assertFalse(self.journal.exists())
         postflight.journal_identity(self.journal, create=True)
         result = postflight.publication_status(self.journal, "b" * 64)
         self.assertEqual(result["status"], "not_submitted")

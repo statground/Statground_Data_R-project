@@ -378,9 +378,12 @@ def publication_status(journal, intent_sha256):
     """Project one previously prepared operation from its local journal only."""
     if not matches(HEX, intent_sha256):
         raise Blocked("community_publication_intent_identity")
-    binding = journal_identity(journal)
-    journal = Path(binding["path"])
     status = {"schema": STATUS_SCHEMA, "intent_sha256": intent_sha256}
+    try:
+        binding = journal_identity(journal)
+    except FileNotFoundError:
+        return {**status, "status": "blocked", "reason": "community_publication_journal_unavailable"}
+    journal = Path(binding["path"])
     try:
         intents = private_path(journal / PUBLICATION_INTENTS, directory=True)
         root = private_path(intents / intent_sha256, directory=True)
