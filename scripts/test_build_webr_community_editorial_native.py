@@ -1,7 +1,7 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import build_webr_community_editorial_native as native
 from owned_publication import Blocked, canonical, digest
@@ -113,6 +113,8 @@ class CandidateTests(unittest.TestCase):
         parent = git("rev-parse", "HEAD")
         git("checkout", "--quiet", "--detach", parent)
         self.request["cdn_parent_commit"] = parent
+        self.request["identity"]["candidates"]["covers"] = "d" * 64
+        self.request["cover_count"] = 1
 
         proof = {"generation": GENERATION, "complete": True, "item_count": 1,
                  "identity_hash": "c" * 64, "content_hash": "f" * 64}
@@ -120,7 +122,8 @@ class CandidateTests(unittest.TestCase):
                   "generation_complete": True, "workshop_complete": True, "generation_item_count": 1,
                   "generation_identity_hash": "c" * 64, "generation_content_hash": "f" * 64,
                   "locale_parent_generation": PARENT,
-                  "locale_parent_authority": "a" * 64, "locale_count": 23}
+                  "locale_parent_authority": "a" * 64, "locale_count": 23,
+                  "workshop_cover_selected_count": 1, "workshop_cover_asset_count": 4}
 
         def export(args, *, timeout):
             self.assertIn("--editorial-handoff", args)
@@ -135,6 +138,97 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(git("rev-list", "--count", "HEAD"), "2")
         self.assertEqual(first["cdn_proof_sha256"], digest(canonical(proof)))
+
+    def test_cdn_upload_confirms_same_commit_after_a_lost_push_response(self):
+        parent, commit = "1" * 40, "2" * 40
+        request = {**self.request, "cdn_parent_commit": parent, "source_sha": "3" * 40}
+        candidate = {"cdn_commit": commit, "generation": GENERATION}
+        input_ = Mock()
+        origin = "git@github.com:statground/web-r_CDN2_community.git"
+
+        def git(_repo, *args):
+            if args[0] == "remote":
+                return (origin + "\n").encode()
+            self.assertIn("push", args)
+            self.assertIn("--no-follow-tags", args)
+            self.assertEqual(args[-1], f"{commit}:refs/heads/main")
+            self.assertFalse(any(arg.startswith("--force") for arg in args))
+            raise Blocked("fixture_push_response_lost")
+
+        with (patch.object(native, "check_cdn_checkout"), patch.object(native, "git", side_effect=git) as git_call,
+              patch.object(native, "native_owner_input_bundles") as qualify,
+              patch.object(native, "require_live_locale_parent") as verify_parent,
+              patch.object(native, "cdn_main", side_effect=(parent, parent, commit, commit))):
+            first = native.upload_candidate(self.runtime, self.root, request, candidate, {"locales": input_})
+            duplicate = native.upload_candidate(self.runtime, self.root, request, candidate, {"locales": input_})
+        self.assertEqual(first, duplicate)
+        self.assertEqual(first["remote_sha"], commit)
+        self.assertEqual(first["status"], "cdn_commit_confirmed")
+        self.assertEqual(sum("push" in call.args for call in git_call.call_args_list), 1)
+        qualify.assert_called_once()
+        verify_parent.assert_called_once_with(request["parent_authority"])
+        input_.verify_testgo.assert_called_once()
+
+    def test_cdn_upload_stops_if_remote_moves_during_verification(self):
+        parent, commit = "1" * 40, "2" * 40
+        request = {**self.request, "cdn_parent_commit": parent, "source_sha": "3" * 40}
+        candidate = {"cdn_commit": commit, "generation": GENERATION}
+        with (patch.object(native, "check_cdn_checkout"),
+              patch.object(native, "git", return_value=b"git@github.com:statground/web-r_CDN2_community.git\n") as git,
+              patch.object(native, "native_owner_input_bundles"), patch.object(native, "require_live_locale_parent"),
+              patch.object(native, "cdn_main", side_effect=(parent, "4" * 40))):
+            with self.assertRaisesRegex(Blocked, "cdn_remote_parent_changed"):
+                native.upload_candidate(self.runtime, self.root, request, candidate, {})
+        self.assertFalse(any("push" in call.args for call in git.call_args_list))
+        self.assertFalse((self.runtime / native.UPLOAD_RECEIPT).exists())
+
+    def test_staging_uses_remote_git_parent_and_certified_serving_generation(self):
+        handoff, export_env = self.root / "handoff.json", self.root / "export.env"
+        serving, git_parent, commit, source = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+        authority_path = self.root / "authority.json"
+        authority = {"complete": True, "generation": PARENT,
+                     "cdn_base_url": f"https://cdn.jsdelivr.net/gh/{native.CDN_REPOSITORY}@{serving}"}
+        for path, body in ((handoff, b"{}"), (export_env, b""), (authority_path, canonical(authority))):
+            write_owner_only(path, body)
+        repo = self.root / "cdn"
+        repo.mkdir(mode=0o700)
+        editorial = Mock(spec=native.SignedEditorialInput)
+        editorial.selection = {"community_uuids": [ID], "existing_workshop_cover_ids": []}
+        provenance = {"editorial_packet_candidate_sha256": {"locales": "b" * 64},
+                      "editorial_transfer_receipt_sha256": "c" * 64}
+        sha = digest(native.go_canonical_json_bytes(authority))
+        candidate = {"cdn_commit": commit, "generation": GENERATION}
+        stage = {"status": "preflight_pass", "generation": GENERATION, "source_sha": source,
+                 "cdn_commit": commit, "cdn_proof_sha256": "d" * 64}
+
+        def git(_repo, *args):
+            if "--show-toplevel" in args:
+                return str(repo).encode()
+            if "--abbrev-ref" in args:
+                return b"HEAD\n"
+            self.assertEqual(args[0], "status")
+            return b""
+
+        with (patch.object(native, "qualified_source"), patch.object(native, "native_runtime_parent"),
+              patch.object(native, "read_handoff", return_value=({"locales": editorial}, provenance)),
+              patch.object(native, "exact_repo") as exact, patch.object(native, "git", side_effect=git),
+              patch.object(native, "cdn_main", return_value=git_parent), patch.object(native, "check_cdn_checkout") as checkout,
+              patch.object(native, "require_live_locale_parent"), patch.object(native, "sql_loader"),
+              patch.object(native, "native_owner_input_bundles", return_value=(None, None, None, None)),
+              patch.object(native, "materialize"), patch.object(native, "install_native_preflight_client"),
+              patch.object(native, "load_candidate", return_value=self.receipt) as loader,
+              patch.object(native, "local_cdn_candidate", return_value=candidate),
+              patch.object(native, "upload_candidate", return_value={"remote_sha": commit, "status": "cdn_commit_confirmed"}) as upload,
+              patch.object(native, "prepare_release", return_value=stage) as prepare):
+            result = native.build_candidate(handoff, authority_path, repo, export_env, self.root / "client.tgz", source,
+                                            runner_temp=self.runtime)
+        exact.assert_called_once_with(repo, native.CDN_REPOSITORY, serving)
+        checkout.assert_called_with(repo, git_parent)
+        self.assertEqual(loader.call_args.args[1]["parent_authority"], sha)
+        self.assertEqual(loader.call_args.args[1]["cdn_parent_commit"], git_parent)
+        self.assertEqual(upload.call_args.args[2], loader.call_args.args[1])
+        self.assertEqual(prepare.call_args.args[5], commit)
+        self.assertEqual(result["status"], "preflight_pass")
 
 
 if __name__ == "__main__":

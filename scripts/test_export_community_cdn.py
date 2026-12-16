@@ -105,6 +105,38 @@ class CommunityCDNExportTest(unittest.TestCase):
         self.assertIn("has(JSONExtract(tags_json, 'Array(String)'), 'Conferences & Events')", query)
         self.assertIn("FROM Data_R_Community_Service.v_r_community_latest_dedup", query)
 
+    def test_workshop_cover_is_read_from_certified_commit_when_cdn_main_diverges(self) -> None:
+        from community_workshop_cdn import workshop_cover_documents
+        from owned_publication_workers import git
+
+        slug, authority = "rconf-user-2004", "a" * 64
+        cover = b"RIFF0000WEBPpublished-cover"
+        path = f"community/ko/workshop/covers/{hashlib.sha256(cover).hexdigest()}.webp"
+        descriptor = {"uuid": slug, "path": path, "alt": "강연장 그림"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            git(root, "init", "--quiet")
+            git(root, "config", "user.name", "Fixture")
+            git(root, "config", "user.email", "fixture@invalid")
+            git(root, "remote", "add", "origin", "git@github.com:statground/web-r_CDN2_community.git")
+            git(root, "commit", "--allow-empty", "-qm", "Shared parent")
+            base = git(root, "rev-parse", "HEAD").decode().strip()
+            target = root / path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(cover)
+            git(root, "add", "community")
+            git(root, "commit", "-qm", "Certified public cover")
+            serving = git(root, "rev-parse", "HEAD").decode().strip()
+            git(root, "checkout", "--quiet", "--detach", base)
+            git(root, "commit", "--allow-empty", "-qm", "Divergent CDN main")
+            self.assertFalse(target.exists())
+            items = {slug: {"uuid": slug, "slug": slug, "active": True}}
+            with patch("community_workshop_cdn.live_covers", return_value=(authority, {slug: descriptor})) as parents:
+                documents = workshop_cover_documents(root, items, {}, authority, serving_revision=serving)
+            self.assertEqual(parents.call_count, 2)
+            self.assertEqual(documents, {path: cover})
+            self.assertEqual(items[slug]["cover_image_alt"], descriptor["alt"])
+
     def test_posit_tagged_event_keeps_stable_identity_and_ignores_unrelated_topics(self) -> None:
         row = {
             "external_id": "forum-topic-123",

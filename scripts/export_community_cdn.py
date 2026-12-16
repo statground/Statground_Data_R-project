@@ -343,23 +343,34 @@ def main() -> int:
 
     cover_documents, cover_result = {}, {}
     cover_settings = editorial.get("covers")
-    if args.workshop_cover_input or cover_settings is not None or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
+    if args.workshop_cover_input or cover_settings is not None or authority is not None or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
         from community_workshop_cdn import workshop_cover_documents
         from owned_publication import Blocked
         from qualify_webr_workshop_covers import qualify as qualify_workshop_covers
+        from verify_community_generation_cdn import BASE_RE
 
         try:
             approved_covers = {}
+            serving_revision = None
+            if authority is not None:
+                serving_base = BASE_RE.fullmatch(authority.get("cdn_base_url", ""))
+                if not serving_base or authority.get("complete") is not True:
+                    raise Blocked("workshop_cover_inheritance_authority")
+                serving_revision = serving_base.group(1)
             if args.workshop_cover_input:
                 cover_settings = load_candidate_json(args.workshop_cover_input, 64 * 1024, owner_only=True)
             if cover_settings is not None:
                 approved_covers, cover_result = qualify_workshop_covers(
                     cover_settings, expected_candidate_sha256=expected_candidates.get("covers"),
                 )
-            cover_documents = workshop_cover_documents(cdn_root, workshop_manifest_items, approved_covers,
-                                                       cover_result.get("workshop_cover_public_parent"))
+            cover_documents = workshop_cover_documents(
+                cdn_root, workshop_manifest_items, approved_covers,
+                authority_hash or cover_result.get("workshop_cover_public_parent"), serving_revision=serving_revision,
+            )
             if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
                 raise Blocked("workshop_cover_output_path")
+            if approved_covers:
+                cover_result["workshop_cover_selected_count"] = len(approved_covers)
         except Blocked as exc:
             raise SystemExit(f"Workshop cover export blocked: {exc}") from None
         except (OSError, ValueError, TypeError, KeyError):

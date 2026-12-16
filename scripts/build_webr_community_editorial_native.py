@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a signed Community candidate and commit its CDN tree in a private local checkout."""
+"""Build a signed Community candidate and optionally stage the immutable CDN commit for protected publication."""
 
 import argparse
 import fcntl
@@ -22,7 +22,7 @@ from materialize_community_publication_runtime import (
 from owned_publication import HEX, Blocked, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import command, exact_repo, git, source_file
 from publish_webr_community_editorial_native import (
-    CDN_REPOSITORY, PROOF_PATH, check_cdn_checkout, qualified_source, write_stage_bytes,
+    CDN_REPOSITORY, PROOF_PATH, check_cdn_checkout, prepare_release, qualified_source, write_stage_bytes,
 )
 from qualify_webr_community_locales import COMMIT, LOCALES
 from verify_community_editorial_release import sync_directory
@@ -47,6 +47,9 @@ ROWS = "candidate-public-rows.jsonl"
 EXPORT = "community-export.json"
 COMMIT_INTENT = "cdn-commit-intent.json"
 CDN_RECEIPT = "local-cdn-candidate.json"
+UPLOAD_RECEIPT = "cdn-upload.json"
+CDN_MAIN = "refs/heads/main"
+SSH = "core.sshCommand=/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"
 SCHEMA = "webr.r-community.native-candidate.v1"
 
 
@@ -193,7 +196,7 @@ def local_cdn_candidate(runtime, repo, request, receipt, handoff, export_path):
                 or report.get("locale_parent_authority") != request["parent_authority"]
                 or ("locales" in request["identity"]["candidates"] and report.get("locale_count") != len(LOCALES))
                 or ("covers" in request["identity"]["candidates"]
-                    and report.get("workshop_cover_asset_count") != request["cover_count"])
+                    and report.get("workshop_cover_selected_count") != request["cover_count"])
                 or any(report.get(key) != value for key, value in request["handoff"].items())):
             raise Blocked("community_native_export_incomplete")
         if git(repo, "rev-parse", "HEAD").decode().strip() != parent:
@@ -237,7 +240,48 @@ def local_cdn_candidate(runtime, repo, request, receipt, handoff, export_path):
     return result
 
 
-def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_archive, source_sha):
+def cdn_main(repo):
+    try:
+        fields = git(repo, "-c", SSH, "ls-remote", "--exit-code", "--refs", "origin", CDN_MAIN).decode().split()
+    except Blocked:
+        raise Blocked("community_native_cdn_remote_unavailable") from None
+    if len(fields) != 2 or not matches(COMMIT, fields[0]) or fields[1] != CDN_MAIN:
+        raise Blocked("community_native_cdn_remote_head_invalid")
+    return fields[0]
+
+
+def upload_candidate(runtime, repo, request, candidate, signed_inputs):
+    commit, parent = candidate["cdn_commit"], request["cdn_parent_commit"]
+    check_cdn_checkout(repo, commit)
+    observed = cdn_main(repo)
+    if observed != commit:
+        if observed != parent or (runtime / UPLOAD_RECEIPT).exists():
+            raise Blocked("community_native_cdn_remote_parent_changed")
+        origin = git(repo, "remote", "get-url", "origin").decode().strip()
+        if git(repo, "remote", "get-url", "--all", "--push", "origin").decode().splitlines() != [origin]:
+            raise Blocked("community_native_cdn_push_origin_changed")
+        native_owner_input_bundles(request["source_sha"], SQL_SHA)
+        for editorial in signed_inputs.values():
+            editorial.verify_testgo()
+        require_live_locale_parent(request["parent_authority"])
+        check_cdn_checkout(repo, commit)
+        if cdn_main(repo) != parent:
+            raise Blocked("community_native_cdn_remote_parent_changed")
+        try:
+            git(repo, "-c", SSH, "-c", "remote.origin.mirror=false", "push", "--porcelain", "--no-follow-tags",
+                "--recurse-submodules=no", "origin", f"{commit}:{CDN_MAIN}")
+        except Blocked:
+            # The remote may already have accepted the update before the connection failed.
+            pass
+        if cdn_main(repo) != commit:
+            raise Blocked("community_native_cdn_upload_unconfirmed")
+    receipt = {**candidate, "status": "cdn_commit_confirmed", "ref": CDN_MAIN, "remote_sha": commit}
+    write_stage_bytes(runtime / UPLOAD_RECEIPT, canonical(receipt))
+    sync_directory(runtime)
+    return receipt
+
+
+def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_archive, source_sha, *, runner_temp=None):
     qualified_source(source_sha)
     handoff = editorial_path(handoff)
     locale_parent = editorial_path(locale_parent)
@@ -252,10 +296,6 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
         raise Blocked("community_native_signed_handoff_required")
     articles = {uid for editorial in inputs.values() for uid in editorial.selection["community_uuids"]}
     identity = {"parent_authority": parent_sha, "candidates": provenance["editorial_packet_candidate_sha256"]}
-    request = {"identity": identity, "source_sha": source_sha, "handoff": provenance,
-               "parent_authority": parent_sha, "parent_generation": parent["generation"],
-               "cdn_parent_commit": cdn_parent.group(1),
-               "cover_count": sum(len(item.selection["existing_workshop_cover_ids"]) for item in inputs.values())}
     root = private_path(handoff.parent, directory=True) / "editorial-candidates"
     root.mkdir(mode=0o700, exist_ok=True)
     private_path(root, directory=True)
@@ -265,7 +305,8 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
     sync_directory(root)
     sync_directory(root.parent)
     cdn_root = private_path(editorial_path(cdn_root), directory=True)
-    exact_repo(cdn_root, CDN_REPOSITORY, request["cdn_parent_commit"])
+    serving_commit = cdn_parent.group(1)
+    exact_repo(cdn_root, CDN_REPOSITORY, serving_commit)
     # Never move a caller's branch or stage in a shared working directory.
     if git(cdn_root, "rev-parse", "--show-toplevel").decode().strip() != str(cdn_root):
         raise Blocked("community_native_cdn_checkout_changed")
@@ -281,47 +322,69 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"status": "running", "intent_sha256": runtime.name}
+        intent, _ = read_settings(runtime / LOAD_INTENT) if (runtime / LOAD_INTENT).exists() else ({}, None)
+        git_parent = intent["request"]["cdn_parent_commit"] if intent else serving_commit
+        if not intent and runner_temp is not None:
+            git_parent = cdn_main(cdn_root)
+            check_cdn_checkout(cdn_root, git_parent)
+        request = {"identity": identity, "source_sha": source_sha, "handoff": provenance,
+                   "parent_authority": parent_sha, "parent_generation": parent["generation"],
+                   "cdn_parent_commit": git_parent,
+                   "cover_count": sum(len(item.selection["existing_workshop_cover_ids"]) for item in inputs.values())}
         write_stage_bytes(runtime / "locale-parent.json", canonical(parent))
-        if (runtime / LOAD_INTENT).exists():
-            intent, _ = read_settings(runtime / LOAD_INTENT)
-            if intent.get("request") != request:
-                raise Blocked("community_native_generation_intent_changed")
-            if not (runtime / LOAD_RECEIPT).exists():
-                raise Blocked("community_native_generation_outcome_unknown")
+        if intent and intent.get("request") != request:
+            raise Blocked("community_native_generation_intent_changed")
+        if intent and not (runtime / LOAD_RECEIPT).exists():
+            raise Blocked("community_native_generation_outcome_unknown")
+        if intent and (runtime / ROWS).is_file():
             receipt, _ = read_settings(runtime / LOAD_RECEIPT)
             check_loader_receipt(receipt, intent, runtime / PROJECTION, articles)
-            if (runtime / ROWS).is_file():
-                return local_cdn_candidate(runtime, cdn_root, request, receipt, handoff, export_env_file)
-        check_cdn_checkout(cdn_root, request["cdn_parent_commit"])
-        if git(cdn_root, "status", "--porcelain=v1"):
-            raise Blocked("community_native_cdn_checkout_changed")
-        require_live_locale_parent(parent_sha)
-        for editorial in inputs.values():
-            editorial.verify_testgo()
-        source_root = Path(__file__).resolve().parents[1]
-        loader = sql_loader(source_root)
-        configs, inventory, tokens, bundle = native_owner_input_bundles(source_sha, SQL_SHA)
-        with TemporaryDirectory(dir=runtime, prefix="native-candidate-") as temporary:
-            temporary = Path(temporary)
-            inputs_dir = temporary / "inputs"
-            materialize(inputs_dir, temporary, configs, inventory, tokens, prelease_runtime_proof=bundle,
-                        native_source_sha=source_sha)
-            client = inputs_dir / "clickhouse-client"
-            install_native_preflight_client(client_archive, client)
-            receipt = load_candidate(runtime, request, loader, client, inputs_dir, load_env(export_env_file), articles)
-        return local_cdn_candidate(runtime, cdn_root, request, receipt, handoff, export_env_file)
+        else:
+            check_cdn_checkout(cdn_root, git_parent)
+            if git(cdn_root, "status", "--porcelain=v1"):
+                raise Blocked("community_native_cdn_checkout_changed")
+            require_live_locale_parent(parent_sha)
+            for editorial in inputs.values():
+                editorial.verify_testgo()
+            source_root = Path(__file__).resolve().parents[1]
+            loader = sql_loader(source_root)
+            configs, inventory, tokens, bundle = native_owner_input_bundles(source_sha, SQL_SHA)
+            with TemporaryDirectory(dir=runtime, prefix="native-candidate-") as temporary:
+                temporary = Path(temporary)
+                inputs_dir = temporary / "inputs"
+                materialize(inputs_dir, temporary, configs, inventory, tokens, prelease_runtime_proof=bundle,
+                            native_source_sha=source_sha)
+                client = inputs_dir / "clickhouse-client"
+                install_native_preflight_client(client_archive, client)
+                receipt = load_candidate(runtime, request, loader, client, inputs_dir, load_env(export_env_file), articles)
+        candidate = local_cdn_candidate(runtime, cdn_root, request, receipt, handoff, export_env_file)
+        if runner_temp is None:
+            return candidate
+        uploaded = upload_candidate(runtime, cdn_root, request, candidate, inputs)
+        result = prepare_release(runtime, runner_temp, client_archive, source_sha, cdn_root,
+                                 uploaded["remote_sha"], handoff)
+        if result["status"] == "preflight_pass":
+            result = {key: result[key] for key in ("status", "source_sha", "generation", "cdn_commit", "cdn_proof_sha256")}
+        return {**result, "intent_sha256": runtime.name, "cdn_status": uploaded["status"]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", action="store_true", required=True)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--build", action="store_true", help="commit in the private checkout")
+    modes.add_argument("--stage", action="store_true", help="upload the exact CDN commit and run protected preflight")
     for option in ("handoff", "locale-parent", "cdn-root", "export-env", "client-archive"):
         parser.add_argument("--" + option, type=Path, required=True)
     parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--runner-temp", type=Path)
     args = parser.parse_args()
+    if args.stage != (args.runner_temp is not None):
+        parser.error("--runner-temp is required with --stage")
     try:
+        if args.stage:
+            native_runtime_parent(args.runner_temp)
         report = build_candidate(args.handoff, args.locale_parent, args.cdn_root, args.export_env,
-                                 args.client_archive, args.source_sha)
+                                 args.client_archive, args.source_sha, runner_temp=args.runner_temp)
     except Blocked as exc:
         reason = str(exc)
         if not reason.isascii() or not reason.startswith("community_") or not reason.replace("_", "").isalnum():

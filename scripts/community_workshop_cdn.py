@@ -4,8 +4,9 @@ from pathlib import Path
 import re
 from urllib.request import Request, urlopen
 
-from community_workshop_cover_assets import WORKSHOP_COVER_DIR, WORKSHOP_COVER_PATH, read_cover
+from community_workshop_cover_assets import WORKSHOP_COVER_DIR, WORKSHOP_COVER_PATH, read_cover, validate_cover
 from owned_publication import Blocked, HEX, matches, strict_json
+from owned_publication_workers import exact_repo, git, source_file
 from qualify_webr_community_locales import PUBLIC_ORIGINS
 
 
@@ -45,9 +46,14 @@ def live_covers(origin):
     return authority, covers
 
 
-def workshop_cover_documents(root: Path, items, approved, expected_parent=None):
+def workshop_cover_documents(root: Path, items, approved, expected_parent=None, *, serving_revision=None):
     retained = {}
-    if (root / WORKSHOP_COVER_DIR).is_dir():
+    if serving_revision is None:
+        has_covers = (root / WORKSHOP_COVER_DIR).is_dir()
+    else:
+        exact_repo(root, "statground/web-r_CDN2_community", serving_revision)
+        has_covers = bool(git(root, "ls-tree", serving_revision, "--", WORKSHOP_COVER_DIR))
+    if has_covers:
         authority, retained = live_covers(PUBLIC_ORIGINS[0])
         if ((authority, retained) != live_covers(PUBLIC_ORIGINS[1])
                 or expected_parent is not None and authority != expected_parent):
@@ -69,6 +75,12 @@ def workshop_cover_documents(root: Path, items, approved, expected_parent=None):
         if slug in approved:
             documents[cover["path"]] = cover["bytes"]
         elif cover["path"] not in documents:
-            documents[cover["path"]] = read_cover(root, cover["path"])
+            path = cover["path"]
+            if serving_revision is None:
+                documents[path] = read_cover(root, path)
+            else:
+                body = source_file(root, serving_revision, path)
+                validate_cover(path, body)
+                documents[path] = body
         item["cover_image_path"], item["cover_image_alt"] = cover["path"], cover["alt"]
     return documents
