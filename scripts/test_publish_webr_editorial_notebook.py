@@ -1,13 +1,46 @@
+import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import publish_webr_editorial_notebook as publisher
 
 
 class EditorialPublicationTest(unittest.TestCase):
+    def test_protected_preview_checks_locales_against_compiled_source(self):
+        slug = "2026-12-16-localized-preview"
+        locales = {"variants": {"en": {"title": "Verified title"}}}
+        compiled = {"id": slug, "title": "제목", "description": "설명", "required_packages": [], "cells": [],
+                    "locales": locales}
+        timestamp = "2026-12-16T09:30:00+09:00"
+        for editorial_locales in (locales, {"variants": {}}, None):
+            with self.subTest(editorial_locales=editorial_locales):
+                meta = {"version": "split-v1"}
+                if editorial_locales is not None:
+                    meta["editorial_locales"] = editorial_locales
+                original = {"schema": "webr.editorial-preview.v1", "id": slug, "title": compiled["title"],
+                            "data_meta": meta, "data_markdown": [], "data_rcode": [], "data_rcode_result": [],
+                            "data_rpackage": []}
+                document = json.dumps(original).encode()
+                preview = BytesIO()
+                with ZipFile(preview, "w") as bundle:
+                    bundle.writestr(f"{slug}/input.json", json.dumps(compiled))
+                    bundle.writestr(f"{slug}/notebook-document.json", document)
+                    bundle.writestr(f"{slug}/result.json", '{"r_results":[]}')
+                archive = preview.getvalue()
+                request = {"id": slug, "published_at": timestamp, "archive_sha256": hashlib.sha256(archive).hexdigest(),
+                           "document_sha256": hashlib.sha256(document).hexdigest()}
+                prepared = {**original, "created_at": timestamp, "description": compiled["description"]}
+                if editorial_locales == locales:
+                    self.assertEqual(publisher.check_preview(request, compiled, prepared, archive)[1], prepared)
+                else:
+                    with self.assertRaisesRegex(ValueError, "localized text"):
+                        publisher.check_preview(request, compiled, prepared, archive)
+
     def test_first_insert_requires_matching_testgo(self):
         row = {"uuid": "same-id"}
         with (patch.object(publisher, "readback", return_value=False),

@@ -87,6 +87,8 @@ def check_preview(request, compiled, prepared, preview_bytes):
             or published.tzinfo is None or published.astimezone(KST).date() != date
             or original["data_meta"]["version"] != "split-v1"):
         raise ValueError("Notebook reader document differs from its approved source")
+    if original["data_meta"].get("editorial_locales") != compiled.get("locales"):
+        raise ValueError("Notebook localized text differs from the compiled manuscript")
     for mode, key in (("markdown", "data_markdown"), ("r", "data_rcode")):
         expected_cells = [{"id": cell["id"], "source": cell["source"]}
                           for cell in compiled["cells"] if cell["mode"] == mode]
