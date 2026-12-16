@@ -1,12 +1,15 @@
 from datetime import date
 from contextlib import redirect_stdout
 from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from owned_publication import Blocked, canonical
-from webr_owned_community_review import discover, record_testgo, remote_revisions, review_ids
+from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, canonical, signed_receipt, verify_receipt
+from webr_owned_community_review import discover, record_testgo, remote_revisions, review_ids, run
 
 
 class CommunityReviewTest(unittest.TestCase):
@@ -47,6 +50,54 @@ class CommunityReviewTest(unittest.TestCase):
         path = f"r-community/posts/{uid}/locales.json\0".encode()
         with patch("webr_owned_community_review.git", return_value=path):
             self.assertEqual(review_ids("repo", "base", "head"), ([uid], []))
+
+    def test_scheduled_readback_uses_existing_signed_jobs_for_the_live_authority(self):
+        base, tools = "a" * 40, "b" * 40
+        key = b"k" * 32
+        current, earlier = "1" * 64, "2" * 64
+        with TemporaryDirectory() as directory:
+            state = Path(directory)
+            key_path = state / "receipt.key"
+            key_path.write_bytes(key)
+            key_path.chmod(0o600)
+            jobs = Jobs(state)
+            receipts = {}
+            for item, generation, revision in [
+                ("b494a6e0-2428-241f-060a-d1bb814646d3", current, "c" * 40),
+                ("rconf-user-2004", current, "d" * 40),
+                ("rconf-user-2027", earlier, "e" * 40),
+            ]:
+                request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
+                           "target_environment": "testgo", "run_key": "2026-12-15T18:30:00+09:00",
+                           "repository": "statground/web-r_contents", "commit_sha": revision,
+                           "content_ids": [item], "idempotency_key": "community:testgo:" + revision}
+                job, _ = jobs.submit(request)
+                running = jobs.advance(job, "running")
+                validated = jobs.advance(running, "validated")
+                proof = signed_receipt(key, validated, "test_verified",
+                                       {"test_readback": {"generation": generation, "scope": "live-test"}})
+                jobs.advance(validated, "test_verified", proof)
+                receipts[job["job_id"]] = verify_receipt(key, proof)
+            artifact = SimpleNamespace(manifest={"runtime": {"controller_commit": tools}})
+            options = SimpleNamespace(repo=state / "git", state=state, tools_commit=tools,
+                                      receipt_key=key_path, archive_root=state / "archive", testgo_readback=True)
+            with (patch("webr_owned_community_review.remote_revisions", return_value={"refs/heads/main": base}),
+                  patch("webr_owned_community_review.fetch"),
+                  patch("webr_owned_community_review.exact_repo"),
+                  patch("webr_owned_community_review.latest_testgo_selection", return_value=("legacy", b"{}")),
+                  patch("webr_owned_community_review.current_testgo_authority", return_value=current),
+                  patch("webr_owned_community_review.receipt_artifact",
+                        side_effect=lambda _state, _key, job_id, _stages: (receipts[job_id], artifact)),
+                  patch("webr_owned_community_review.verify_community", return_value={"generation": current}) as verify,
+                  patch("webr_owned_community_review.check_testgo") as legacy,
+                  patch("webr_owned_community_review.Jobs") as write,
+                  redirect_stdout(StringIO()) as output):
+                self.assertEqual(run(options), 0)
+            self.assertEqual({json.loads(line)["source_commit"] for line in output.getvalue().splitlines()},
+                             {"c" * 40, "d" * 40})
+            self.assertEqual(verify.call_count, 2)
+            write.assert_not_called()
+            legacy.assert_not_called()
 
     def test_owner_selection_uses_one_stable_test_job_and_rechecks_readback(self):
         review, selection_commit, later_main, tools = (c * 40 for c in "abcd")
