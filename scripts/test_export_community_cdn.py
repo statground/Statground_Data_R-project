@@ -38,6 +38,7 @@ class CommunityCDNExportTest(unittest.TestCase):
         payloads = {}
         add_r_project_conference_fallbacks(items, payloads, {}, "ko")
         items["rconf-r-summit-2015"]["cover_image_url"] = "https://example.org/official.webp"
+        items["rconf-r-summit-2015"]["cover_image_alt"] = "공식 이미지"
         items["rconf-user-2027"] = {
             "source_id": "other:source",
             "canonical_url": "https://user2027.r-project.org/",
@@ -45,12 +46,20 @@ class CommunityCDNExportTest(unittest.TestCase):
         }
         original_ids = set(items)
         apply_reviewed_workshop_covers(items)
-        cover = items["rconf-dsc-2005"]["cover_image_url"]
+        row = items["rconf-dsc-2005"]
+        cover = row["cover_image_url"]
         self.assertTrue(cover.endswith("/rconf-dsc-2005-d4a9774b7886.webp"))
-        self.assertEqual(payloads["workshop:rconf-dsc-2005"][1]["workshop"]["cover_image_url"], cover)
+        self.assertEqual(row["cover_image_alt"], "책상 위 브라운관 모니터의 산점도와 케이블로 연결된 서버 뒤로 시애틀 물가가 보인다.")
+        self.assertEqual(payloads["workshop:rconf-dsc-2005"][1]["workshop"], row)
         self.assertEqual(items["rconf-r-summit-2015"]["cover_image_url"], "https://example.org/official.webp")
+        self.assertEqual(items["rconf-r-summit-2015"]["cover_image_alt"], "공식 이미지")
         self.assertEqual(items["rconf-user-2027"]["cover_image_url"], "")
+        self.assertNotIn("cover_image_alt", items["rconf-user-2027"])
         self.assertEqual(set(items), original_ids)
+        previously_exported = {**row}
+        del previously_exported["cover_image_alt"]
+        apply_reviewed_workshop_covers({"rconf-dsc-2005": previously_exported})
+        self.assertEqual(previously_exported, row)
 
     def test_workshop_source_query_includes_exact_posit_event_tag(self) -> None:
         query = workshop_event_sql(0)

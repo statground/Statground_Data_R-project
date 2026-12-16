@@ -1234,15 +1234,20 @@ def apply_reviewed_workshop_covers(items: dict[str, dict[str, Any]]) -> None:
         digest = cover["sha256"]
         if not re.fullmatch(r"rconf-[a-z0-9-]+", uuid) or not SHA256_RE.fullmatch(digest):
             raise ValueError("invalid workshop cover identity or digest")
+        alt = cover["alt_ko"]
+        if not isinstance(alt, str) or not alt.strip():
+            raise ValueError(f"missing reviewed workshop cover description for {uuid}")
+        reviewed_url = f"{base_url}/community/ko/workshop/cover/{uuid}-{digest[:12]}.webp"
         item = items.get(uuid)
         if (
             item
             and item["source_id"] == cover["source_id"]
             and item["canonical_url"] == cover["canonical_url"]
-            and not item["cover_image_url"]
+            and item["cover_image_url"] in ("", reviewed_url)
         ):
             # Detail payloads and the catalog share the same item dictionaries.
-            item["cover_image_url"] = f"{base_url}/community/ko/workshop/cover/{uuid}-{digest[:12]}.webp"
+            item["cover_image_url"] = reviewed_url
+            item["cover_image_alt"] = alt
 
 
 def event_date_range_from_text(value: str) -> tuple[str, str]:
