@@ -70,6 +70,38 @@ class EditorialPublicationTest(unittest.TestCase):
             item["data_rcode_result"] = [{"id": 1, "output": "different output"}]
             self.assertFalse(publisher.notebook_reader_matches(publisher.TESTGO, row))
 
+    def test_localized_readback_requires_all_editions_and_matches_shared_outputs(self):
+        variants = {code: {"title": f"Title {code}", "description": f"Description {code}",
+                           "markdown": [{"id": 1, "source": f"Body {code}"}], "chart_alt": {"2": f"Chart {code}"}}
+                    for code in publisher.SUPPORTED_LANGUAGES}
+        result = [{"id": 2, "output": {"type": "image", "src": "source-result"}}]
+        row = {"uuid_share": "same-id", "title": "Source", "description": "Source description",
+               **{field: "[]" for field in publisher.FIELDS}, "data_rcode_result": json.dumps(result)}
+        row["data_meta"] = json.dumps({"version": "split-v1", "editorial_locales": {"variants": variants}})
+        wrong = None
+
+        def response(_url, fields):
+            language = fields["lang"]
+            variant = variants[language]
+            item = {**{field: json.loads(row[field]) for field in publisher.FIELDS},
+                    "title": variant["title"], "description": variant["description"],
+                    "data_markdown": variant["markdown"], "data_meta": {
+                        "version": "split-v1", "editorial_locale": language, "editorial_chart_alt": variant["chart_alt"],
+                    }}
+            if language == wrong:
+                item["data_rcode_result"] = []
+            return json.dumps({"ok": True, "can_edit": False, "item": item})
+
+        with patch.object(publisher, "public_response", side_effect=response) as read:
+            self.assertTrue(publisher.localized_notebook_reader_matches(publisher.TESTGO, row))
+            self.assertEqual({call.args[1]["lang"] for call in read.call_args_list},
+                             set(publisher.SUPPORTED_LANGUAGES))
+            wrong = "uk"
+            self.assertFalse(publisher.localized_notebook_reader_matches(publisher.TESTGO, row))
+            variants.pop("uk")
+            row["data_meta"] = json.dumps({"editorial_locales": {"variants": variants}})
+            self.assertFalse(publisher.localized_notebook_reader_matches(publisher.TESTGO, row))
+
     def test_native_receipt_is_retried_until_publicly_visible(self):
         slug = "2026-12-13-centenarian-rankings"
         blob = "a" * 40
