@@ -158,8 +158,33 @@ class EditorialPublicationTest(unittest.TestCase):
         entry = f"<url><loc>{origin}{path}</loc></url>"
         for occurrences in (0, 1, 2):
             sitemap = f"<urlset {namespace}>{entry * occurrences}</urlset>"
-            with patch.object(publisher, "public_response", side_effect=(index, sitemap)):
+            with patch.object(publisher, "public_response", side_effect=(index.encode(), sitemap.encode())):
                 self.assertEqual(publisher.public_sitemap_contains(origin, path), occurrences == 1)
+
+    def test_localized_sitemap_requires_reciprocal_group_and_one_canonical_host(self):
+        origin = publisher.TESTGO
+        public_origin = publisher.PUBLIC_CANONICAL
+        path = "/webr/notebook/view/uuid/"
+        namespace = ('xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
+                     'xmlns:xhtml="http://www.w3.org/1999/xhtml"')
+        index = f"<sitemapindex {namespace}><sitemap><loc>{origin}/sitemap_notebook.xml</loc></sitemap></sitemapindex>"
+        languages = publisher.SUPPORTED_LANGUAGES
+        variants = {code: path if code == "ko" else f"{path}?lang={code}" for code in languages}
+        variants["x-default"] = path
+
+        def entry(code, host, omitted=None):
+            links = "".join(f'<xhtml:link rel="alternate" hreflang="{lang}" href="{host}{relative}"/>'
+                            for lang, relative in variants.items() if lang != omitted)
+            return f"<url><loc>{host}{variants[code]}</loc>{links}</url>"
+
+        for broken in (None, "missing-edition", "missing-link", "mixed-origin"):
+            with self.subTest(broken=broken):
+                entries = [entry(code, public_origin if broken == "mixed-origin" and code == "en" else origin,
+                                 "x-default" if broken == "missing-link" and code == "en" else None)
+                           for code in languages if not (broken == "missing-edition" and code == "en")]
+                body = f"<urlset {namespace}>{''.join(entries)}</urlset>"
+                with patch.object(publisher, "public_response", side_effect=(index.encode(), body.encode())):
+                    self.assertEqual(publisher.public_sitemap_contains(origin, path, languages), broken is None)
 
 
 if __name__ == "__main__":

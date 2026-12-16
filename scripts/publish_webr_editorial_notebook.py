@@ -36,6 +36,8 @@ PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
 PUBLIC_CANONICAL = PUBLIC_ORIGINS[0]
 TESTGO = "https://testgo.web-r.org"
 SITEMAP_NAMESPACE = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+XHTML_LINK = "{http://www.w3.org/1999/xhtml}link"
+MAX_SITEMAP_BYTES = 50 << 20
 
 
 def encode(value):
@@ -151,7 +153,7 @@ def register(env, row, apply):
     return "registered"
 
 
-def public_response(url, fields=None):
+def public_response(url, fields=None, *, limit=MAX_BYTES):
     headers = {"Cache-Control": "no-cache", "X-Statground-Synthetic-Probe": "true"}
     if fields is not None:
         target = urlsplit(url)
@@ -160,8 +162,8 @@ def public_response(url, fields=None):
     with urlopen(request, timeout=12) as response:
         if response.status != 200 or response.geturl() != url:
             raise ValueError("unexpected public Notebook response")
-        body = response.read(MAX_BYTES + 1)
-    if len(body) > MAX_BYTES:
+        body = response.read(limit + 1)
+    if len(body) > limit:
         raise ValueError("oversized public Notebook response")
     return body
 
@@ -177,7 +179,7 @@ def public_search_contains(origin, row, path):
     return sum(entry.get("url") == path and entry.get("title") == row["title"] for entry in entries) == 1
 
 
-def public_sitemap_contains(origin, path):
+def public_sitemap_contains(origin, path, languages=()):
     index = ElementTree.fromstring(public_response(origin + "/sitemap_notebook_index.xml"))
     links = [loc.text for loc in index.iter(SITEMAP_NAMESPACE + "loc")]
     # Only the registered canonical Notebook shards may be followed.
@@ -188,14 +190,34 @@ def public_sitemap_contains(origin, path):
     shards = [match[1] for link in links if link and (match := re.fullmatch(shard_pattern, link))]
     if index.tag != SITEMAP_NAMESPACE + "sitemapindex" or not shards or len(shards) != len(set(shards)):
         return False
-    matches = 0
+    found = set()
+    canonical_host = None
+    variants = {code: path if code == "ko" else path + "?" + urlencode({"lang": code}) for code in languages}
+    expected_paths = set(variants.values()) if variants else {path}
     for shard in shards:
-        sitemap = ElementTree.fromstring(public_response(origin + shard))
-        if sitemap.tag != SITEMAP_NAMESPACE + "urlset":
+        xml = ElementTree.iterparse(BytesIO(public_response(origin + shard, limit=MAX_SITEMAP_BYTES)), events=("end",))
+        for _, entry in xml:
+            if entry.tag != SITEMAP_NAMESPACE + "url":
+                continue
+            location = urlsplit(entry.findtext(SITEMAP_NAMESPACE + "loc", ""))
+            if location.path == path:
+                host = f"{location.scheme}://{location.netloc}"
+                relative = location.path + ("?" + location.query if location.query else "")
+                if (host not in canonical or location.fragment or relative not in expected_paths
+                        or relative in found or canonical_host is not None and host != canonical_host):
+                    return False
+                if variants:
+                    links = [link.attrib for link in entry.findall(XHTML_LINK)]
+                    expected = {**{code: host + rel for code, rel in variants.items()}, "x-default": host + path}
+                    if (len(links) != len(expected) or any(link.get("rel") != "alternate" for link in links)
+                            or {link.get("hreflang"): link.get("href") for link in links} != expected):
+                        return False
+                found.add(relative)
+                canonical_host = host
+            entry.clear()
+        if xml.root.tag != SITEMAP_NAMESPACE + "urlset":
             return False
-        matches += sum(loc.text in {host + path for host in canonical}
-                       for loc in sitemap.iter(SITEMAP_NAMESPACE + "loc"))
-    return matches == 1
+    return found == expected_paths
 
 
 def notebook_reader_matches(origin, row, language=None):
@@ -223,13 +245,17 @@ def localized_notebook_reader_matches(origin, row):
             and all(notebook_reader_matches(origin, row, code) for code in SUPPORTED_LANGUAGES))
 
 
+def notebook_sitemap_languages(row):
+    return SUPPORTED_LANGUAGES if "editorial_locales" in json.loads(row["data_meta"]) else ()
+
+
 def require_testgo(row):
     path = f"/webr/notebook/view/{row['uuid_share']}/"
     checks = (
         ("detail", lambda: bool(public_response(TESTGO + path))),
         ("reader_output", lambda: notebook_reader_matches(TESTGO, row)),
         ("title_search", lambda: public_search_contains(TESTGO, row, path)),
-        ("sitemap", lambda: public_sitemap_contains(TESTGO, path)),
+        ("sitemap", lambda: public_sitemap_contains(TESTGO, path, notebook_sitemap_languages(row))),
         ("localized_reader_output", lambda: localized_notebook_reader_matches(TESTGO, row)),
     )
     for name, verify in checks:
@@ -250,7 +276,7 @@ def public_visibility(row):
             ("detail", lambda: (bool(public_response(origin + path)) and notebook_reader_matches(origin, row)
                                 and localized_notebook_reader_matches(origin, row))),
             ("search", lambda: public_search_contains(origin, row, path)),
-            ("sitemap", lambda: public_sitemap_contains(origin, path)),
+            ("sitemap", lambda: public_sitemap_contains(origin, path, notebook_sitemap_languages(row))),
         ):
             try:
                 checks[name] = verify()
