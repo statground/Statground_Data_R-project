@@ -318,6 +318,79 @@ class EditorialReleaseTests(unittest.TestCase):
                          {"status": "no_released_publication", "unknown_outcomes": 1})
         publish.assert_called_once_with()
 
+    def native_preparation_fixture(self, stack):
+        signed, export = self.signed_prepared()
+        cdn, _ = postflight.read_record(self.runtime / "community-cdn-verified.json")
+        proof = (self.runtime / "generation-proof.json").read_bytes()
+        for name in (postflight.PLAN, "community-cdn-verified.json", "generation-proof.json"):
+            (self.runtime / name).unlink()
+        scope = {key: value for key, value in export.items() if key in {
+            "editorial_handoff_status", "editorial_handoff_sha256", "editorial_transfer_receipt_sha256",
+            "editorial_packet_candidate_sha256",
+        }}
+        checkout = self.editorial / "pinned-cdn"
+        checkout.mkdir(mode=0o700)
+        args = (self.runtime, self.runtime.parent, Path("/pinned/archive"), SOURCE,
+                checkout, cdn["commit_sha"], self.handoff)
+
+        def native_report(request):
+            self.assertEqual(request.cdn_proof.read_bytes(), proof)
+            return {"status": "preflight_pass", "generation": GENERATION, "current_generation": PARENT,
+                    "reader_count": 3, "source_sha": SOURCE, "bundle_sha256": BUNDLE, "sql_sha": postflight.SQL_SHA,
+                    "cdn_commit": cdn["commit_sha"], "cdn_proof_sha256": digest(proof)}
+
+        stack.enter_context(patch.dict(os.environ, {"R_ECOSYSTEM_CONTENT_KEY": "synthetic-content-key"}, clear=True))
+        stack.enter_context(patch.object(native_owner, "qualified_source", return_value={"bundle_sha256": BUNDLE}))
+        stack.enter_context(patch.object(native_owner, "native_owner_input_bundles"))
+        stack.enter_context(patch.object(native_owner, "check_cdn_checkout"))
+        stack.enter_context(patch.object(native_owner, "source_file", return_value=proof))
+        stack.enter_context(patch.object(native_owner, "require_live_locale_parent"))
+        stack.enter_context(patch.object(postflight, "require_live_locale_parent"))
+        stack.enter_context(patch.object(postflight, "exact_repo"))
+        for module in (native_owner, postflight):
+            stack.enter_context(patch.object(module, "read_handoff", return_value=({"covers": signed}, scope)))
+        return args, cdn, {
+            "testgo": stack.enter_context(patch.object(handoffs.SignedEditorialInput, "verify_testgo", autospec=True)),
+            "cdn": stack.enter_context(patch.object(native_owner, "verify_cdn", return_value=cdn)),
+            "preflight": stack.enter_context(patch.object(postflight, "native_preflight", side_effect=native_report)),
+            "publish": stack.enter_context(patch.object(native_owner, "invoke_checked_sql_publisher")),
+        }
+
+    def test_native_preparation_binds_cdn_and_testgo_once_without_publishing(self):
+        with contextlib.ExitStack() as stack:
+            args, cdn, calls = self.native_preparation_fixture(stack)
+            receipt = native_owner.prepare_release(*args)
+            self.assertEqual(native_owner.prepare_release(*args), receipt)
+            self.assertEqual(receipt["status"], "preflight_pass")
+            self.assertEqual(receipt["cdn_proof_sha256"], cdn["proof_sha256"])
+            calls["testgo"].assert_called_once()
+            calls["cdn"].assert_called_once()
+            calls["preflight"].assert_called_once()
+            calls["publish"].assert_not_called()
+        self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
+        self.assertEqual(postflight.read_record(self.runtime / postflight.PRELEASE)[0], receipt)
+
+    def test_native_preparation_rejects_a_different_CDN_receipt_before_staging(self):
+        with contextlib.ExitStack() as stack:
+            args, cdn, calls = self.native_preparation_fixture(stack)
+            calls["cdn"].return_value = {**cdn, "commit_sha": "f" * 40}
+            with self.assertRaisesRegex(Blocked, "community_native_cdn_receipt_invalid"):
+                native_owner.prepare_release(*args)
+            calls["preflight"].assert_not_called()
+            calls["publish"].assert_not_called()
+        self.assertFalse((self.runtime / postflight.PLAN).exists())
+        self.assertFalse((self.runtime / "community-cdn-verified.json").exists())
+
+    def test_native_preparation_does_not_repeat_an_in_progress_verification(self):
+        lock = self.runtime / "native-prepare.lock"
+        write_owner_only(lock, b"")
+        with lock.open("rb") as fd, patch.object(native_owner, "prepare_in_lock") as prepare_pipeline:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status = native_owner.prepare_release(self.runtime, self.runtime.parent, Path("/pinned/archive"),
+                                                  SOURCE, Path("/pinned/cdn"), "d" * 40, self.handoff)
+        self.assertEqual(status["status"], "running")
+        prepare_pipeline.assert_not_called()
+
     def test_native_owner_apply_uses_qualified_parent_and_publishes_twice_requested_intent_once(self):
         self.ready_for_publication()
         plan, _ = postflight.read_record(self.runtime / postflight.PLAN)

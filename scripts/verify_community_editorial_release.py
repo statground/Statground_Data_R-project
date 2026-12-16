@@ -95,8 +95,10 @@ def plan_batch(kind, repo, commit, selection, hashes):
     return {"repo": str(repo), "source_commit": commit, "selection": selection, "locale_hashes": hashes}
 
 
-def prepare(runtime, handoff):
+def prepare(runtime, handoff, *, expected_export_sha=None):
     export, export_sha = read_settings(runtime / "community-export.json")
+    if expected_export_sha is not None and export_sha != expected_export_sha:
+        raise Blocked("community_prelease_stage_changed")
     if export.get("editorial_handoff_status") != "selected":
         return {"status": "not_selected"}
     cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
@@ -122,7 +124,12 @@ def prepare(runtime, handoff):
             "journal": identity, "batches": batches}
     if "editorial_transfer_receipt_sha256" in provenance:
         plan["staging"] = signed_stage_binding(export, export_sha, cdn, cdn_sha)
-    write_owner_only(runtime / PLAN, canonical(plan))
+    path = runtime / PLAN
+    try:
+        write_owner_only(path, canonical(plan))
+    except FileExistsError:
+        if read_record(path)[0] != plan:
+            raise Blocked("community_prelease_stage_changed") from None
     return {"status": "prepared", "batches": sorted(inputs)}
 
 
