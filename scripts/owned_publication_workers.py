@@ -28,7 +28,7 @@ from owned_publication import (Blocked, Credentials, HEX, ID, Jobs, REQUEST_SCHE
 import publish_webr_editorial_notebook as notebook
 
 
-RUNNER_HASH = "211d27146ff3f74b53f3d17cc0450d97c70de3ba52a002cab28da5ba7e615ad4"
+RUNNER_HASH = "869a6500be0a06225b41873f61aeff633ce3ae4ae1ca2b7f61f1ee5776530ab0"
 NODE_VERSION = "v22.24.0"
 WEBR_VERSION = "0.6.1"
 MAX_TREE = 160 * 1024 * 1024
