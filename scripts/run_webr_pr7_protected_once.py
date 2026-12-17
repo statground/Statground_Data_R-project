@@ -9,6 +9,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from build_webr_community_editorial_native import CDN_HTTPS, build_candidate, cdn_remote_git, git
+from clickhouse_pressure_gate import ENDPOINT_ENV, load_expected_endpoint_hostname
 from materialize_community_publication_runtime import (
     SQL_SHA, RuntimeInputError, install_native_preflight_client, materialize, native_owner_input_bundles,
 )
@@ -18,13 +19,13 @@ from verify_community_generation_cdn import BASE_RE
 from webr_community_publication_fallback import capture_locale_parent, FallbackError
 
 
-TAG = "refs/tags/webr-pr7-owner-publication-20261217-qualified"
+TAG = "refs/tags/webr-pr7-owner-publication-20261217-pressure-bound"
 WORKFLOW = "statground/Statground_Data_R-project/.github/workflows/webr-pr7-protected-once.yml"
 PARENT = "7f77b59d2458e7c89d401a67ad69f8755fa08fd912f6d88bb97ec26950bcc38b"
 TRANSFER = "2581586526a2855350939501982912635c0f8a2e64a9bebc2dfcf6a1720624df"
 HANDOFF = Path("/var/lib/webr-community-editorial-verification/pr7-f81f3426039557f9a163269ac3e443cd7a3ed1d5e3bcb1c61643ddf4a3ad7a4d/editorial-handoff.json")
 EXPORT_KEYS = ("R_ECOSYSTEM_CONTENT_KEY", "CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER",
-               "CLICKHOUSE_PASSWORD", "CLICKHOUSE_PROTOCOL", "CLICKHOUSE_HTTP_URL_PATH",
+               "CLICKHOUSE_PASSWORD", "CLICKHOUSE_PROTOCOL", "CLICKHOUSE_SECURE", "CLICKHOUSE_HTTP_URL_PATH", ENDPOINT_ENV,
                "CLICKHOUSE_DEFAULT_DATABASE", "WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME",
                "WEBR_COMMUNITY_CDN_HTTP_TIMEOUT", "WEBR_COMMUNITY_CDN_CH_MAX_THREADS",
                "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN")
@@ -54,6 +55,8 @@ def main():
                 or any(value.strip().strip("\"'") != value or "\n" in value or "\r" in value or "\0" in value
                        for value in settings.values())):
             raise Blocked("community_native_pr7_export_settings")
+        if load_expected_endpoint_hostname(settings) != "clickhouse-s1-r1":
+            raise Blocked("community_native_pr7_pressure_endpoint")
         with TemporaryDirectory(prefix="webr-pr7-protected-", dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)) as temporary:
             temp = Path(temporary)
             inputs = temp / "parent-inputs"

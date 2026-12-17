@@ -2,7 +2,7 @@ name: Publish approved Web-R PR 7 once
 
 on:
   push:
-    tags: [webr-pr7-owner-publication-20261217-qualified]
+    tags: [webr-pr7-owner-publication-20261217-pressure-bound]
 
 permissions:
   contents: read
@@ -48,8 +48,10 @@ jobs:
           CLICKHOUSE_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
           CLICKHOUSE_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
           CLICKHOUSE_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
-          CLICKHOUSE_PROTOCOL: ${{ secrets.CH_PROTOCOL || secrets.CLICKHOUSE_PROTOCOL || 'http' }}
+          CLICKHOUSE_PROTOCOL: ${{ secrets.CH_PROTOCOL || secrets.CLICKHOUSE_PROTOCOL }}
+          CLICKHOUSE_SECURE: ${{ secrets.CH_SECURE || secrets.CLICKHOUSE_SECURE || 'false' }}
           CLICKHOUSE_HTTP_URL_PATH: ${{ secrets.CH_HTTP_URL_PATH || secrets.CLICKHOUSE_HTTP_URL_PATH }}
+          CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME: clickhouse-s1-r1
           CLICKHOUSE_DEFAULT_DATABASE: Clickhouse_Statground
           WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME: ${{ vars.WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME || '120' }}
           WEBR_COMMUNITY_CDN_HTTP_TIMEOUT: ${{ vars.WEBR_COMMUNITY_CDN_HTTP_TIMEOUT || '150' }}
