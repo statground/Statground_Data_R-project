@@ -2,10 +2,12 @@
 """Build a signed Community candidate and optionally stage the immutable CDN commit for protected publication."""
 
 import argparse
+from base64 import b64encode
 import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -20,7 +22,7 @@ from materialize_community_publication_runtime import (
     native_owner_input_bundles, native_runtime_parent, private_owner_bytes, write_owner_only,
 )
 from owned_publication import HEX, Blocked, canonical, digest, matches, private_path, strict_json
-from owned_publication_workers import command, exact_repo, git, source_file
+from owned_publication_workers import NO_ACTIONS, command, exact_repo, git, source_file
 from publish_webr_community_editorial_native import (
     CDN_REPOSITORY, PROOF_PATH, check_cdn_checkout, prepare_release, qualified_source, write_stage_bytes,
 )
@@ -51,6 +53,7 @@ UPLOAD_RECEIPT = "cdn-upload.json"
 CDN_MAIN = "refs/heads/main"
 SSH = "core.sshCommand=/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"
 SCHEMA = "webr.r-community.native-candidate.v1"
+CDN_HTTPS = "https://github.com/" + CDN_REPOSITORY + ".git"
 
 
 def sql_loader(source_root):
@@ -240,9 +243,29 @@ def local_cdn_candidate(runtime, repo, request, receipt, handoff, export_path):
     return result
 
 
+def cdn_remote_git(repo, *args):
+    token = os.environ.get("STATGROUND_CDN2_ADMIN_TOKEN", "")
+    if not token:
+        return git(repo, "-c", SSH, *args)
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{20,4096}", token)
+            or git(repo, "remote", "get-url", "origin").decode().strip() != CDN_HTTPS
+            or git(repo, "remote", "get-url", "--all", "--push", "origin").decode().splitlines() != [CDN_HTTPS]):
+        raise Blocked("community_native_cdn_credential_context")
+    header = b64encode(("x-access-token:" + token).encode("ascii")).decode("ascii")
+    try:
+        result = subprocess.run([
+            "/usr/bin/git", "-C", str(repo), "-c", "credential.helper=", "-c", "http.followRedirects=false",
+            "-c", "core.hooksPath=/dev/null", f"--config-env=http.{CDN_HTTPS}.extraHeader=WEBR_CDN_AUTH_HEADER", *args,
+        ], env={**NO_ACTIONS, "WEBR_CDN_AUTH_HEADER": "AUTHORIZATION: Basic " + header}, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise Blocked("community_native_cdn_protected_remote_refused") from None
+    return result.stdout
+
+
 def cdn_main(repo):
     try:
-        fields = git(repo, "-c", SSH, "ls-remote", "--exit-code", "--refs", "origin", CDN_MAIN).decode().split()
+        fields = cdn_remote_git(repo, "ls-remote", "--exit-code", "--refs", "origin", CDN_MAIN).decode().split()
     except Blocked:
         raise Blocked("community_native_cdn_remote_unavailable") from None
     if len(fields) != 2 or not matches(COMMIT, fields[0]) or fields[1] != CDN_MAIN:
@@ -258,8 +281,8 @@ def remote_cdn_contains(repo, head, candidate):
             git(repo, "cat-file", "-e", f"{head}^{{commit}}")
         except Blocked:
             # Fetch the observed tip without moving the checkout or any local ref.
-            git(repo, "-c", SSH, "fetch", "--no-tags", "--no-write-fetch-head",
-                "--no-auto-maintenance", "--no-recurse-submodules", "origin", head)
+            cdn_remote_git(repo, "fetch", "--no-tags", "--no-write-fetch-head",
+                           "--no-auto-maintenance", "--no-recurse-submodules", "origin", head)
         base = git(repo, "--no-replace-objects", "merge-base", head, candidate).decode().strip()
     except Blocked:
         raise Blocked("community_native_cdn_ancestry_unavailable") from None
@@ -285,8 +308,8 @@ def upload_candidate(runtime, repo, request, candidate, signed_inputs):
         observed = cdn_main(repo)
         if observed == parent:
             try:
-                git(repo, "-c", SSH, "-c", "remote.origin.mirror=false", "push", "--porcelain", "--no-follow-tags",
-                    "--recurse-submodules=no", "origin", f"{commit}:{CDN_MAIN}")
+                cdn_remote_git(repo, "-c", "remote.origin.mirror=false", "push", "--porcelain", "--no-follow-tags",
+                               "--recurse-submodules=no", "origin", f"{commit}:{CDN_MAIN}")
             except Blocked:
                 # An interrupted push may already have reached the remote.
                 pass
@@ -308,7 +331,8 @@ def upload_candidate(runtime, repo, request, candidate, signed_inputs):
     return receipt
 
 
-def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_archive, source_sha, *, runner_temp=None):
+def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_archive, source_sha, *, runner_temp=None,
+                    expected_transfer_receipt=None):
     qualified_source(source_sha)
     handoff = editorial_path(handoff)
     locale_parent = editorial_path(locale_parent)
@@ -321,6 +345,9 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
     if (not inputs or any(not isinstance(item, SignedEditorialInput) for item in inputs.values())
             or "editorial_transfer_receipt_sha256" not in provenance):
         raise Blocked("community_native_signed_handoff_required")
+    if (expected_transfer_receipt is not None and
+            provenance["editorial_transfer_receipt_sha256"] != expected_transfer_receipt):
+        raise Blocked("community_native_editorial_transfer_changed")
     articles = {uid for editorial in inputs.values() for uid in editorial.selection["community_uuids"]}
     identity = {"parent_authority": parent_sha, "candidates": provenance["editorial_packet_candidate_sha256"]}
     root = private_path(handoff.parent, directory=True) / "editorial-candidates"
