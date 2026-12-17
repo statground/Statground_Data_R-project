@@ -381,6 +381,22 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertFalse((self.runtime / postflight.PLAN).exists())
         self.assertFalse((self.runtime / "community-cdn-verified.json").exists())
 
+    def test_native_staging_reuses_only_the_exact_tested_export(self):
+        with contextlib.ExitStack() as stack:
+            args, _, calls = self.native_preparation_fixture(stack)
+            export_sha = postflight.read_settings(self.runtime / "community-export.json")[1]
+            current = stack.enter_context(patch.object(native_owner, "require_signed_testgo_authority"))
+            with self.assertRaisesRegex(Blocked, "community_prelease_stage_changed"):
+                native_owner.prepare_release(*args, verified_export_sha="0" * 64)
+            current.assert_not_called()
+            calls["cdn"].assert_not_called()
+            self.assertEqual(native_owner.prepare_release(*args, verified_export_sha=export_sha)["status"],
+                             "preflight_pass")
+            current.assert_called_once()
+            calls["testgo"].assert_not_called()
+            calls["cdn"].assert_called_once()
+            calls["preflight"].assert_called_once()
+
     def test_native_preparation_does_not_repeat_an_in_progress_verification(self):
         lock = self.runtime / "native-prepare.lock"
         write_owner_only(lock, b"")

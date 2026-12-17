@@ -223,13 +223,17 @@ def require_live_locale_parent(token: str) -> None:
     from qualify_webr_community_locales import PUBLIC_ORIGINS
 
     for origin in PUBLIC_ORIGINS:
-        url = origin + "/community/ajax_list/?page=1&lang=ko"
-        request = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
-        with urllib.request.urlopen(request, timeout=8) as response:
-            if (response.status != 200 or response.geturl() != url
-                    or response.headers.get("X-WebR-Publication-Phase-Community") != "steady"
-                    or response.headers.get("X-WebR-Publication-Authority-Community") != token):
-                raise FallbackError("the active Community locale parent differs across public hosts")
+        if not has_steady_community_authority(origin, token):
+            raise FallbackError("the active Community locale parent differs across public hosts")
+
+
+def has_steady_community_authority(origin: str, token: str) -> bool:
+    url = origin + "/community/ajax_list/?page=1&lang=ko"
+    request = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        return (response.status == 200 and response.geturl() == url
+                and response.headers.get("X-WebR-Publication-Phase-Community") == "steady"
+                and response.headers.get("X-WebR-Publication-Authority-Community") == token)
 
 
 def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:

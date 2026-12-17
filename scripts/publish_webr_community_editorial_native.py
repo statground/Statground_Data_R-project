@@ -26,7 +26,9 @@ from verify_community_editorial_release import (
     required_prelease, resume_publication_readback, run_signed_publication, signed_intent_path,
 )
 from verify_community_generation_cdn import MAX_PROOF_BYTES, verify as verify_cdn
-from webr_community_publication_fallback import FallbackError, require_live_locale_parent
+from webr_community_publication_fallback import (
+    FallbackError, has_steady_community_authority, require_live_locale_parent,
+)
 
 
 CDN_REPOSITORY = "statground/web-r_CDN2_community"
@@ -49,6 +51,21 @@ def signed_handoff(path, authority):
             or "editorial_transfer_receipt_sha256" not in provenance):
         raise Blocked("community_native_signed_handoff_required")
     return inputs, provenance
+
+
+def require_signed_testgo_authority(inputs):
+    for editorial in inputs.values():
+        editorial.check_test_evidence()
+    authorities = {editorial.entry["test_authority"] for editorial in inputs.values()}
+    if len(authorities) != 1:
+        raise Blocked("community_transfer_testgo_authority_changed")
+    authority, = authorities
+    try:
+        current = has_steady_community_authority("https://testgo.web-r.org", authority)
+    except OSError:
+        raise Blocked("community_transfer_testgo_authority_unavailable") from None
+    if not current:
+        raise Blocked("community_transfer_testgo_authority_changed")
 
 
 def check_editorial_inputs(source_sha, handoff, expected_parent_authority):
@@ -105,7 +122,8 @@ def write_stage_bytes(path, body):
             raise Blocked("community_native_stage_record_changed") from None
 
 
-def prepare_release(runtime, runner_temp, client_archive, source_sha, cdn_root, cdn_commit, handoff):
+def prepare_release(runtime, runner_temp, client_archive, source_sha, cdn_root, cdn_commit, handoff,
+                    *, verified_export_sha=None):
     runtime = private_path(editorial_path(runtime), directory=True)
     flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     with os.fdopen(os.open(runtime / "native-prepare.lock", flags, 0o600), "rb") as lock:
@@ -116,12 +134,16 @@ def prepare_release(runtime, runner_temp, client_archive, source_sha, cdn_root, 
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"status": "running", "reason": "community_native_preparation_in_progress"}
-        return prepare_in_lock(runtime, runner_temp, client_archive, source_sha, cdn_root, cdn_commit, handoff)
+        return prepare_in_lock(runtime, runner_temp, client_archive, source_sha, cdn_root, cdn_commit, handoff,
+                               verified_export_sha=verified_export_sha)
 
 
-def prepare_in_lock(runtime, runner_temp, client_archive, source_sha, cdn_root, cdn_commit, handoff):
+def prepare_in_lock(runtime, runner_temp, client_archive, source_sha, cdn_root, cdn_commit, handoff,
+                    *, verified_export_sha=None):
     selected = qualified_source(source_sha)
     export, export_sha = read_settings(runtime / "community-export.json")
+    if verified_export_sha is not None and verified_export_sha != export_sha:
+        raise Blocked("community_prelease_stage_changed")
     staged_parent = export["locale_parent_authority"]
     inputs, provenance = signed_handoff(handoff, staged_parent)
     if provenance != {key: export[key] for key in provenance}:
@@ -161,8 +183,13 @@ def prepare_in_lock(runtime, runner_temp, client_archive, source_sha, cdn_root, 
     # before the existing bounded immutable-CDN verification.
     native_owner_input_bundles(source_sha, SQL_SHA)
     require_live_locale_parent(staged_parent)
-    for editorial in inputs.values():
-        editorial.verify_testgo()
+    if verified_export_sha is None:
+        for editorial in inputs.values():
+            editorial.verify_testgo()
+    else:
+        # The native exporter checked each selected TEST artifact. The exact
+        # export receipt and signed handoff above bind those results to this stage.
+        require_signed_testgo_authority(inputs)
     try:
         key = derive_key(content_secret(dict(os.environ)))
     except SystemExit:
