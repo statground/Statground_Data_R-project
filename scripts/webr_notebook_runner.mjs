@@ -80,6 +80,7 @@ async function captureCell(webR, cell) {
     // Older webR builds may clean shelters automatically.
   }
 
+  const text = streamText(result).replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").trimEnd();
   if (plotPath && (await fileExists(webR, plotPath))) {
     return {
       id: cell.id,
@@ -87,11 +88,11 @@ async function captureCell(webR, cell) {
         type: "image",
         src: await readFileAsDataURI(webR, plotPath, "image/svg+xml"),
         inlineSize: "small",
+        ...(text ? { text: `${text}\n` } : {}),
       },
     };
   }
 
-  const text = streamText(result).replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").trimEnd();
   return {
     id: cell.id,
     output: {
