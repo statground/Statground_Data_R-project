@@ -210,7 +210,7 @@ def process(state, config, signer, pr, body):
         if job["checkpoint"] == "queued":
             job = jobs.advance(job, "running")
         receipt_key = bytes.fromhex(config["receipt_key"])
-        artifact = materialize_artifact(jobs, job, config)
+        artifact = materialize_artifact(jobs, job, {**config, "require_notebook_locales": True})
         evidence = artifact.evidence()
         if job["checkpoint"] == "running":
             job = jobs.advance(job, "validated", signed_receipt(receipt_key, job, "validated", evidence))

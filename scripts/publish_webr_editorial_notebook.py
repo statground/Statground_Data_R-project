@@ -168,15 +168,20 @@ def public_response(url, fields=None, *, limit=MAX_BYTES):
     return body
 
 
-def public_search_contains(origin, row, path):
-    result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", {
-        "tag": "notebook", "page": 1, "txt_search": row["title"], "search_scope": "title",
-    }))
+def public_search_contains(origin, row, path, language=None):
+    title = row["title"]
+    fields = {"tag": "notebook", "page": 1, "search_scope": "title"}
+    if language is not None:
+        title = json.loads(row["data_meta"])["editorial_locales"]["variants"][language]["title"]
+        fields["lang"] = language
+    fields["txt_search"] = title
+    result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", fields))
     if (result.get("pending") or result.get("partial") or result.get("partial_sections")
             or result.get("ok") is False):
         return False
     entries = result["list"].values()
-    return sum(entry.get("url") == path and entry.get("title") == row["title"] for entry in entries) == 1
+    matches = [entry for entry in entries if entry.get("url") == path]
+    return len(matches) == 1 and matches[0].get("title") == title
 
 
 def public_sitemap_contains(origin, path, languages=()):
@@ -249,12 +254,19 @@ def notebook_sitemap_languages(row):
     return SUPPORTED_LANGUAGES if "editorial_locales" in json.loads(row["data_meta"]) else ()
 
 
+def notebook_title_search_matches(origin, row, path):
+    languages = notebook_sitemap_languages(row)
+    if not languages:
+        return public_search_contains(origin, row, path)
+    return all(public_search_contains(origin, row, path, code) for code in languages)
+
+
 def require_testgo(row):
     path = f"/webr/notebook/view/{row['uuid_share']}/"
     checks = (
         ("detail", lambda: bool(public_response(TESTGO + path))),
         ("reader_output", lambda: notebook_reader_matches(TESTGO, row)),
-        ("title_search", lambda: public_search_contains(TESTGO, row, path)),
+        ("title_search", lambda: notebook_title_search_matches(TESTGO, row, path)),
         ("sitemap", lambda: public_sitemap_contains(TESTGO, path, notebook_sitemap_languages(row))),
         ("localized_reader_output", lambda: localized_notebook_reader_matches(TESTGO, row)),
     )
@@ -275,7 +287,7 @@ def public_visibility(row):
         for name, verify in (
             ("detail", lambda: (bool(public_response(origin + path)) and notebook_reader_matches(origin, row)
                                 and localized_notebook_reader_matches(origin, row))),
-            ("search", lambda: public_search_contains(origin, row, path)),
+            ("search", lambda: notebook_title_search_matches(origin, row, path)),
             ("sitemap", lambda: public_sitemap_contains(origin, path, notebook_sitemap_languages(row))),
         ):
             try:

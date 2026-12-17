@@ -174,6 +174,13 @@ def prepared_document(document, spec):
             "created_at": document["id"][:10] + "T09:30:00+09:00"}
 
 
+def require_notebook_locale_editions(spec):
+    locales = spec.get("locales")
+    variants = locales.get("variants") if isinstance(locales, dict) else None
+    if not isinstance(variants, dict) or variants.keys() != set(notebook.SUPPORTED_LANGUAGES):
+        raise Blocked("notebook_owner_locale_editions_missing")
+
+
 def build_notebook(request, approval, output):
     repo, revision = Path(approval["repository_path"]), request["commit_sha"]
     tools = Path(approval["runtime"]["tools"]).resolve()
@@ -193,6 +200,8 @@ def build_notebook(request, approval, output):
         command([sys.executable, "-B", str(compile_script), path + "/notebook.json",
                  "--output", str(output / "input.json")])
     spec = json.loads((output / "input.json").read_bytes())
+    if approval.get("require_notebook_locales") is True:
+        require_notebook_locale_editions(spec)
     runtime = runtime_input(spec, approval["runtime"]["versions"])
     (output / "runtime.json").write_bytes(canonical(runtime))
     version = offline_node(node, tools, output, packages, ["--version"]).decode().strip()
@@ -506,7 +515,10 @@ def materialize_artifact(jobs, job, approval):
     parent.mkdir(mode=0o700, exist_ok=True)
     target = parent / job["job_id"]
     if target.is_dir():
-        return Artifact.open(target)
+        artifact = Artifact.open(target)
+        if job["request"]["job_type"] == "notebook.preview" and approval.get("require_notebook_locales") is True:
+            require_notebook_locale_editions(json.loads(artifact.files()["input.json"]))
+        return artifact
     request = job["request"]
     with TemporaryDirectory(dir=parent) as temp:
         work = Path(temp)

@@ -150,6 +150,25 @@ class EditorialPublicationTest(unittest.TestCase):
         with patch.object(publisher, "public_response", return_value=json.dumps(response)):
             self.assertFalse(publisher.public_search_contains(publisher.PUBLIC_CANONICAL, row, path))
 
+    def test_localized_search_requires_the_exact_title_and_single_id_for_each_language(self):
+        path = "/webr/notebook/view/uuid/"
+        variants = {code: {"title": f"Title in {code}"} for code in publisher.SUPPORTED_LANGUAGES}
+        row = {"title": "Original", "data_meta": json.dumps({"editorial_locales": {"variants": variants}})}
+
+        def response(_url, fields, *, duplicate=False):
+            language = fields["lang"]
+            self.assertEqual(fields["txt_search"], variants[language]["title"])
+            items = {"0": {"url": path, "title": variants[language]["title"]}}
+            if duplicate and language == "ru":
+                items["1"] = {"url": path, "title": row["title"]}
+            return json.dumps({"ok": True, "list": items}).encode()
+
+        with patch.object(publisher, "public_response", side_effect=response) as read:
+            self.assertTrue(publisher.notebook_title_search_matches(publisher.TESTGO, row, path))
+            self.assertEqual(read.call_count, len(variants))
+        with patch.object(publisher, "public_response", side_effect=lambda *args: response(*args, duplicate=True)):
+            self.assertFalse(publisher.notebook_title_search_matches(publisher.TESTGO, row, path))
+
     def test_canonical_sitemap_requires_exactly_one_detail_url(self):
         origin = publisher.PUBLIC_CANONICAL
         path = "/webr/notebook/view/uuid/"

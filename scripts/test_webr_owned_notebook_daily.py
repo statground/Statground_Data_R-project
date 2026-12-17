@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from owned_publication import Blocked, canonical, digest
+import owned_publication_workers as workers
 import rebind_webr_notebook_testgo as binding
 import webr_owned_notebook_daily as daily
 import webr_owned_notebook_testgo as testgo
@@ -25,6 +26,33 @@ BRANCH = "refs/heads/dot/notebook-" + SLUG
 
 
 class DailyNotebookTest(unittest.TestCase):
+    def test_cached_preview_must_have_all_daily_locales_without_reexecuting_r(self):
+        job = {"job_id": "a" * 64, "request": {"job_type": "notebook.preview", "content_ids": [SLUG]}}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            jobs = workers.Jobs(root)
+            target = root / "artifacts" / job["job_id"]
+            target.mkdir(parents=True)
+
+            def store_preview(spec):
+                compiled = canonical(spec)
+                archive = workers.deterministic_zip(SLUG, {"input.json": compiled})
+                (target / "artifact.zip").write_bytes(archive)
+                (target / "manifest.json").write_bytes(canonical({
+                    "schema": "owned-publication.artifact.v1", "artifact_sha256": digest(archive),
+                    "archive_root": SLUG, "files": {"input.json": digest(compiled)},
+                }))
+
+            required = {"require_notebook_locales": True}
+            with patch.dict(workers.BUILD, {"notebook.preview": None}):
+                store_preview({})
+                self.assertEqual(workers.materialize_artifact(jobs, job, {}).directory, target)
+                with self.assertRaisesRegex(Blocked, "notebook_owner_locale_editions_missing"):
+                    workers.materialize_artifact(jobs, job, required)
+                variants = {code: {} for code in workers.notebook.SUPPORTED_LANGUAGES}
+                store_preview({"locales": {"variants": variants}})
+                self.assertEqual(workers.materialize_artifact(jobs, job, required).directory, target)
+
     def test_testgo_stage_reports_only_known_child_refusals(self):
         key = Ed25519PrivateKey.generate()
         job = {"request": {}, "job_id": "a" * 64}

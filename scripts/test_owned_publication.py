@@ -396,7 +396,7 @@ class OwnedPublicationTests(unittest.TestCase):
         ns = 'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"'
         index = f'<sitemapindex {ns}><sitemap><loc>{notebook.TESTGO}/sitemap_notebook.xml</loc></sitemap></sitemapindex>'
         shard = f'<urlset {ns}><url><loc>{notebook.TESTGO}{path}</loc></url></urlset>'
-        def read(url, fields=None):
+        def read(url, fields=None, *, limit=notebook.MAX_BYTES):
             responses = {"/community/notebook/": b"<html>List</html>", path: b"<html>Notebook</html>",
                          "/webr/ajax_get_notebook_data/": canonical({"ok": True, "can_edit": False, "item": entry}),
                          "/blank/ajax_board/get_article_list/": canonical(listing),
