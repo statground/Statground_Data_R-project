@@ -18,7 +18,7 @@ from verify_community_generation_cdn import BASE_RE
 from webr_community_publication_fallback import capture_locale_parent, FallbackError
 
 
-TAG = "refs/tags/webr-pr7-owner-publication-20261217-once"
+TAG = "refs/tags/webr-pr7-owner-publication-20261217-qualified"
 WORKFLOW = "statground/Statground_Data_R-project/.github/workflows/webr-pr7-protected-once.yml"
 PARENT = "7f77b59d2458e7c89d401a67ad69f8755fa08fd912f6d88bb97ec26950bcc38b"
 TRANSFER = "2581586526a2855350939501982912635c0f8a2e64a9bebc2dfcf6a1720624df"
@@ -57,12 +57,14 @@ def main():
         with TemporaryDirectory(prefix="webr-pr7-protected-", dir=Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)) as temporary:
             temp = Path(temporary)
             inputs = temp / "parent-inputs"
-            stage = "qualified_parent"
+            stage = "qualified_owner_inputs"
             configs, inventory, tokens, bundle = native_owner_input_bundles(source, SQL_SHA)
             materialize(inputs, temp, configs, inventory, tokens, prelease_runtime_proof=bundle, native_source_sha=source)
+            stage = "verified_parent_client"
             client = inputs / "clickhouse-client" / "bin" / "clickhouse-client"
             client.parent.mkdir(mode=0o700, parents=True)
             install_native_preflight_client(archive, client)
+            stage = "qualified_parent"
             parent = capture_locale_parent(inputs, Path("statground-sql").resolve(strict=True))
             from export_community_cdn import go_canonical_json_bytes
             from owned_publication import digest

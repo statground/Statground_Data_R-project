@@ -2,7 +2,7 @@ name: Publish approved Web-R PR 7 once
 
 on:
   push:
-    tags: [webr-pr7-owner-publication-20261217-once]
+    tags: [webr-pr7-owner-publication-20261217-qualified]
 
 permissions:
   contents: read
@@ -29,6 +29,17 @@ jobs:
           token: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
           path: statground-sql
           persist-credentials: false
+      - name: Confirm canonical source remotes
+        run: |
+          set -euo pipefail
+          data='https://github.com/statground/Statground_Data_R-project'
+          sql='https://github.com/statground/Statground_SQL'
+          read_data="$(git remote get-url origin)"
+          read_sql="$(git -C statground-sql remote get-url origin)"
+          [[ "$read_data" == "$data" || "$read_data" == "$data.git" ]]
+          [[ "$read_sql" == "$sql" || "$read_sql" == "$sql.git" ]]
+          git remote set-url origin "$data.git"
+          git -C statground-sql remote set-url origin "$sql.git"
       - name: Publish the signed PR 7 transfer
         env:
           STATGROUND_CDN2_ADMIN_TOKEN: ${{ secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
