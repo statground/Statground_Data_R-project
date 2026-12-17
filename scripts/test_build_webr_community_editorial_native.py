@@ -157,6 +157,7 @@ class CandidateTests(unittest.TestCase):
 
         with (patch.object(native, "check_cdn_checkout"), patch.object(native, "git", side_effect=git) as git_call,
               patch.object(native, "native_owner_input_bundles") as qualify,
+              patch.object(native, "require_signed_testgo_authority") as testgo_authority,
               patch.object(native, "require_live_locale_parent") as verify_parent,
               patch.object(native, "cdn_main", side_effect=(parent, parent, commit, commit))):
             first = native.upload_candidate(self.runtime, self.root, request, candidate, {"locales": input_})
@@ -167,7 +168,8 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(sum("push" in call.args for call in git_call.call_args_list), 1)
         qualify.assert_called_once()
         verify_parent.assert_called_once_with(request["parent_authority"])
-        input_.verify_testgo.assert_called_once()
+        testgo_authority.assert_called_once_with({"locales": input_})
+        input_.verify_testgo.assert_not_called()
 
     def test_cdn_upload_stops_if_remote_moves_during_verification(self):
         parent, commit = "1" * 40, "2" * 40
@@ -176,6 +178,7 @@ class CandidateTests(unittest.TestCase):
         with (patch.object(native, "check_cdn_checkout"),
               patch.object(native, "git", return_value=b"git@github.com:statground/web-r_CDN2_community.git\n") as git,
               patch.object(native, "native_owner_input_bundles"), patch.object(native, "require_live_locale_parent"),
+              patch.object(native, "require_signed_testgo_authority"),
               patch.object(native, "cdn_main", side_effect=(parent, "4" * 40)),
               patch.object(native, "remote_cdn_contains", return_value=False) as contains):
             with self.assertRaisesRegex(Blocked, "cdn_remote_parent_changed"):
@@ -244,7 +247,7 @@ class CandidateTests(unittest.TestCase):
         provenance = {"editorial_packet_candidate_sha256": {"locales": "b" * 64},
                       "editorial_transfer_receipt_sha256": "c" * 64}
         sha = digest(native.go_canonical_json_bytes(authority))
-        candidate = {"cdn_commit": commit, "generation": GENERATION}
+        candidate = {"cdn_commit": commit, "generation": GENERATION, "export_sha256": "e" * 64}
         stage = {"status": "preflight_pass", "generation": GENERATION, "source_sha": source,
                  "cdn_commit": commit, "cdn_proof_sha256": "d" * 64}
 
@@ -261,11 +264,13 @@ class CandidateTests(unittest.TestCase):
               patch.object(native, "exact_repo") as exact, patch.object(native, "git", side_effect=git),
               patch.object(native, "cdn_main", return_value=git_parent), patch.object(native, "check_cdn_checkout") as checkout,
               patch.object(native, "require_live_locale_parent"), patch.object(native, "sql_loader"),
+              patch.object(native, "require_signed_testgo_authority") as testgo_authority,
               patch.object(native, "native_owner_input_bundles", return_value=(None, None, None, None)),
               patch.object(native, "materialize"), patch.object(native, "install_native_preflight_client"),
               patch.object(native, "load_candidate", return_value=self.receipt) as loader,
               patch.object(native, "local_cdn_candidate", return_value=candidate),
-              patch.object(native, "upload_candidate", return_value={"remote_sha": commit, "status": "cdn_commit_confirmed"}) as upload,
+              patch.object(native, "upload_candidate", return_value={
+                  **candidate, "remote_sha": commit, "status": "cdn_commit_confirmed"}) as upload,
               patch.object(native, "prepare_release", return_value=stage) as prepare):
             result = native.build_candidate(handoff, authority_path, repo, export_env, self.root / "client.tgz", source,
                                             runner_temp=self.runtime)
@@ -275,6 +280,9 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(loader.call_args.args[1]["cdn_parent_commit"], git_parent)
         self.assertEqual(upload.call_args.args[2], loader.call_args.args[1])
         self.assertEqual(prepare.call_args.args[5], commit)
+        self.assertEqual(prepare.call_args.kwargs["verified_export_sha"], candidate["export_sha256"])
+        testgo_authority.assert_called_once_with({"locales": editorial})
+        editorial.verify_testgo.assert_not_called()
         self.assertEqual(result["status"], "preflight_pass")
 
 

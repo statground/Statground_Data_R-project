@@ -82,6 +82,17 @@ class EditorInputCheckTest(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         self.selected.assert_not_called()
 
+    def test_authority_check_is_shared_and_rejects_stale_test_evidence(self):
+        selected = {kind: Mock(entry={"test_authority": self.parent}) for kind in ("locales", "covers")}
+        current = self.replace("has_steady_community_authority", return_value=True)
+        native.require_signed_testgo_authority(selected)
+        current.assert_called_once_with("https://testgo.web-r.org", self.parent)
+        current.return_value = False
+        with self.assertRaisesRegex(native.Blocked, "community_transfer_testgo_authority_changed"):
+            native.require_signed_testgo_authority(selected)
+        for editorial in selected.values():
+            editorial.verify_testgo.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,8 @@ from materialize_community_publication_runtime import (
 from owned_publication import HEX, Blocked, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import NO_ACTIONS, command, exact_repo, git, source_file
 from publish_webr_community_editorial_native import (
-    CDN_REPOSITORY, PROOF_PATH, check_cdn_checkout, prepare_release, qualified_source, write_stage_bytes,
+    CDN_REPOSITORY, PROOF_PATH, check_cdn_checkout, prepare_release, qualified_source,
+    require_signed_testgo_authority, write_stage_bytes,
 )
 from qualify_webr_community_locales import COMMIT, LOCALES
 from verify_community_editorial_release import sync_directory
@@ -301,8 +302,7 @@ def upload_candidate(runtime, repo, request, candidate, signed_inputs):
         if git(repo, "remote", "get-url", "--all", "--push", "origin").decode().splitlines() != [origin]:
             raise Blocked("community_native_cdn_push_origin_changed")
         native_owner_input_bundles(request["source_sha"], SQL_SHA)
-        for editorial in signed_inputs.values():
-            editorial.verify_testgo()
+        require_signed_testgo_authority(signed_inputs)
         require_live_locale_parent(request["parent_authority"])
         check_cdn_checkout(repo, commit)
         observed = cdn_main(repo)
@@ -398,8 +398,9 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
             if git(cdn_root, "status", "--porcelain=v1"):
                 raise Blocked("community_native_cdn_checkout_changed")
             require_live_locale_parent(parent_sha)
-            for editorial in inputs.values():
-                editorial.verify_testgo()
+            # The signed selections have already passed TEST. The native exporter
+            # checks the selected live content before this candidate can upload.
+            require_signed_testgo_authority(inputs)
             source_root = Path(__file__).resolve().parents[1]
             loader = sql_loader(source_root)
             configs, inventory, tokens, bundle = native_owner_input_bundles(source_sha, SQL_SHA)
@@ -416,7 +417,7 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
             return candidate
         uploaded = upload_candidate(runtime, cdn_root, request, candidate, inputs)
         result = prepare_release(runtime, runner_temp, client_archive, source_sha, cdn_root,
-                                 uploaded["remote_sha"], handoff)
+                                 uploaded["remote_sha"], handoff, verified_export_sha=uploaded["export_sha256"])
         if result["status"] == "preflight_pass":
             result = {key: result[key] for key in ("status", "source_sha", "generation", "cdn_commit", "cdn_proof_sha256")}
         return {**result, "intent_sha256": runtime.name, "cdn_status": uploaded["status"]}
