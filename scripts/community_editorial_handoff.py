@@ -108,14 +108,20 @@ class SignedEditorialInput:
     selection: dict
     candidate: dict
 
-    def verify_testgo(self):
-        from owned_publication_workers import verify_community_selection
+    def check_test_evidence(self):
         from qualify_webr_community_locales import LOCALES
 
         ids = self.selection["community_uuids"]
         hashes = self.candidate["test_article_locale_sha256"]
         if set(hashes) != set(ids) or any(set(variants) != LOCALES for variants in hashes.values()):
             raise Blocked("community_transfer_locale_coverage")
+
+    def verify_testgo(self):
+        from owned_publication_workers import verify_community_selection
+
+        self.check_test_evidence()
+        ids = self.selection["community_uuids"]
+        hashes = self.candidate["test_article_locale_sha256"]
         readback = verify_community_selection(
             self.repo, self.entry["source_commit"], self.entry["tools_commit"], self.selection, hashes,
             ids + self.selection["existing_workshop_cover_ids"], selected_only=True,

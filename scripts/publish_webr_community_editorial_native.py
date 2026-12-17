@@ -52,7 +52,7 @@ def signed_handoff(path, authority):
 
 
 def check_editorial_inputs(source_sha, handoff, expected_parent_authority):
-    """Read owner custody and serving evidence without staging a release."""
+    """Reuse sealed TEST evidence for diagnosis. Preparation owns live TEST readback."""
     if not matches(HEX, expected_parent_authority):
         raise Blocked("community_native_public_parent_invalid")
     try:
@@ -68,28 +68,24 @@ def check_editorial_inputs(source_sha, handoff, expected_parent_authority):
     except (OSError, ValueError):
         raise Blocked("community_native_receiver_custody_unavailable") from None
 
-    def check_public_parent():
-        try:
-            require_live_locale_parent(expected_parent_authority)
-        except (FallbackError, OSError):
-            raise Blocked("community_native_public_parent_unverified") from None
+    for editorial in inputs.values():
+        editorial.check_test_evidence()
 
-    check_public_parent()
     try:
-        for editorial in inputs.values():
-            editorial.verify_testgo()
-    except OSError:
-        raise Blocked("community_native_testgo_readback_unavailable") from None
-    check_public_parent()
+        require_live_locale_parent(expected_parent_authority)
+    except (FallbackError, OSError):
+        raise Blocked("community_native_public_parent_unverified") from None
 
-    if (qualified_source(source_sha) != selected
-            or signed_handoff(handoff, expected_parent_authority)[1] != provenance):
+    # A selector change invalidates this snapshot. Preparation still verifies
+    # source, trust and actual TEST serving before the first release attempt.
+    if read_settings(handoff)[1] != provenance["editorial_handoff_sha256"]:
         raise Blocked("community_native_editorial_inputs_changed")
     return {"status": "owner_inputs_verified", "source_sha": source_sha,
             "qualification_bundle_sha256": selected["bundle_sha256"],
             "parent_authority_sha256": expected_parent_authority,
             "transfer_receipt_sha256": provenance["editorial_transfer_receipt_sha256"],
-            "input_types": sorted(inputs)}
+            "input_types": sorted(inputs), "test_evidence": "signed_selection_reused",
+            "live_testgo_readback": "required_at_preparation"}
 
 
 def check_cdn_checkout(repo, commit):
