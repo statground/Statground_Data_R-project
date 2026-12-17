@@ -15,6 +15,9 @@ import sys
 import urllib.request
 from zoneinfo import ZoneInfo
 
+from materialize_community_publication_runtime import (
+    PRELEASE_BUNDLE_FILE, RuntimeInputError, prelease_source_selection, public_owner_bytes, validate_prelease_bundle,
+)
 from publish_webr_community_editorial import EDITORIAL_PARENT, EDITORIAL_TAG
 
 
@@ -49,6 +52,10 @@ SELECTOR = "scripts/webr_community_prelease_selection.py"
 
 class FallbackError(RuntimeError):
     pass
+
+
+class ReaderQualificationError(FallbackError):
+    """Expose only the fixed diagnostic for an early reader check."""
 
 
 def git(repo: Path, *args: str) -> str:
@@ -198,7 +205,7 @@ def qualify_notebook_recovery(publisher, native, current, now: dt.datetime) -> d
     return {"status": "approved_notebook_recovery", "publish": True}
 
 
-def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
+def native_publisher(runtime: Path, sql: Path):
     # The workflow has already verified the immutable Statground SQL checkout and
     # materialized the existing owner-only credentials for these four endpoints.
     sys.path.insert(0, str(sql / "docker-compose" / "50005_Clickhouse_Statground"))
@@ -206,7 +213,35 @@ def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
 
     endpoints = [native.Endpoint(name, runtime / "endpoints" / f"{name}.xml") for name in native.ENDPOINT_NAMES]
     client = native.Client(runtime / "clickhouse-client" / "bin" / "clickhouse-client", endpoints)
-    publisher = native.Publisher(client, endpoints)
+    return native, native.Publisher(client, endpoints)
+
+
+def require_qualified_reader_epochs(runtime: Path, sql: Path) -> None:
+    """Check the active reader epochs before the job loads or exports a candidate."""
+    native, publisher = native_publisher(runtime, sql)
+    try:
+        selection = prelease_source_selection()
+        inventory = native.parse_reader_inventory(runtime / "reader-inventory.json")
+        bundle = validate_prelease_bundle(public_owner_bytes(runtime / PRELEASE_BUNDLE_FILE), {
+            "schema": native.READER_CONFIG_SCHEMA,
+            "reader_inventory_revision": inventory.revision,
+            "readers": [{"app_service": reader.app_service, "instance_id": reader.instance_id,
+                         "inventory_endpoint": reader.inventory_endpoint} for reader in inventory.readers],
+        }, selection)
+    except (RuntimeInputError, native.PublishError, OSError, ValueError, KeyError) as error:
+        raise ReaderQualificationError("qualified_reader_input_unavailable") from error
+    try:
+        states = publisher.discover_readers(inventory)
+    except native.PublishError as error:
+        raise ReaderQualificationError("qualified_reader_readback_unavailable") from error
+    qualified = {identity: reader["reader_epoch_uuid"] for identity, reader in bundle["readers"].items()}
+    observed = {state.reader.instance_id: state.reader_epoch_uuid for state in states}
+    if len(observed) != len(states) or observed != qualified:
+        raise ReaderQualificationError("qualified_reader_epoch_changed")
+
+
+def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
+    native, publisher = native_publisher(runtime, sql)
     try:
         current = publisher.latest_state()
         now = publisher.database_now()
@@ -249,10 +284,13 @@ def main() -> int:
                 result = {"status": "scheduled", "publish": True} if source == "scheduled" else check_release_age(
                     args.runtime_dir, args.sql_source, os.environ["GITHUB_REF"],
                 )
+                if result["publish"]:
+                    require_qualified_reader_epochs(args.runtime_dir, args.sql_source)
                 with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
                     output.write("publish=" + str(result["publish"]).lower() + "\n")
     except (FallbackError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-        print(json.dumps({"status": "blocked", "error": type(error).__name__}), file=sys.stderr)
+        reason = str(error) if isinstance(error, ReaderQualificationError) else type(error).__name__
+        print(json.dumps({"status": "blocked", "error": reason}), file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
     return 0

@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
+import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import call, patch
@@ -134,6 +139,47 @@ class DailySupplementTest(unittest.TestCase):
                     check = fallback.check_release_age(Path("/example/runtime"), Path("/example/sql"), tag)
                 self.assertEqual(check["status"], status)
                 self.assertEqual(check["publish"], status == "overdue")
+
+    def test_early_qualification_uses_the_existing_authenticated_reader_inventory(self):
+        rows = tuple(SimpleNamespace(app_service="web-r", instance_id=identity, inventory_endpoint=f"https://{identity}.example")
+                     for identity in ("test", "production"))
+        inventory = SimpleNamespace(revision=3, readers=rows)
+        selection = {"bundle_sha256": "a" * 64}
+        bundle = {"readers": {reader.instance_id: {"reader_epoch_uuid": reader.instance_id} for reader in rows}}
+        native = SimpleNamespace(READER_CONFIG_SCHEMA="reader-config", parse_reader_inventory=lambda path: inventory,
+                                 PublishError=ValueError)
+        for production_epoch in ("production", "restarted"):
+            with self.subTest(production_epoch=production_epoch), \
+                    patch.object(fallback, "native_publisher") as publish, \
+                    patch.object(fallback, "prelease_source_selection", return_value=selection), \
+                    patch.object(fallback, "public_owner_bytes", return_value=b"source-selected-bundle"), \
+                    patch.object(fallback, "validate_prelease_bundle", return_value=bundle) as validate:
+                publish.return_value = (native, SimpleNamespace(discover_readers=lambda got: [
+                    SimpleNamespace(reader=reader, reader_epoch_uuid=epoch)
+                    for reader, epoch in zip(got.readers, ("test", production_epoch))
+                ]))
+                if production_epoch == "production":
+                    fallback.require_qualified_reader_epochs(Path("/example/runtime"), Path("/example/sql"))
+                else:
+                    with self.assertRaisesRegex(fallback.ReaderQualificationError, "qualified_reader_epoch_changed"):
+                        fallback.require_qualified_reader_epochs(Path("/example/runtime"), Path("/example/sql"))
+                self.assertEqual(validate.call_args.args[1]["reader_inventory_revision"], 3)
+                self.assertEqual(validate.call_args.args[2], selection)
+
+    def test_stale_reader_epoch_stops_before_publication_is_admitted(self):
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(fallback, "verify_workflow_identity", return_value="scheduled"), \
+                patch.object(fallback, "require_qualified_reader_epochs") as check:
+            output = Path(temporary) / "output"
+            args = ["publication", "qualify", "--runtime-dir", temporary, "--sql-source", "statground-sql"]
+            check.side_effect = [fallback.ReaderQualificationError("qualified_reader_epoch_changed"), None]
+            with patch.object(sys, "argv", args), patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(fallback.main(), 2)
+                    self.assertEqual(json.loads(error.getvalue())["error"], "qualified_reader_epoch_changed")
+                    self.assertFalse(output.exists())
+                    self.assertEqual(fallback.main(), 0)
+            self.assertEqual(output.read_text(), "publish=true\n")
 
 
 if __name__ == "__main__":
