@@ -43,7 +43,7 @@ class StageEditorialHandoffTests(unittest.TestCase):
                 test_readback={"generation": "c" * 64},
             )
 
-    def transfer(self, inputs=None):
+    def transfer(self, inputs=None, *, test_authority=None):
         key = Ed25519PrivateKey.generate()
         signer = self.root / "fixture-signer"
         receiver = self.root / "receiver"
@@ -52,8 +52,8 @@ class StageEditorialHandoffTests(unittest.TestCase):
         write_owner_only(signer, key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()))
         write_owner_only(public_key, key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
         with patch.object(stage, "checked_input", side_effect=lambda kind, path: self.checked[kind]):
-            first = stage.stage_signed_transfer(self.outbox, inputs or self.inputs, signer)
-            second = stage.stage_signed_transfer(self.outbox, inputs or self.inputs, signer)
+            first = stage.stage_signed_transfer(self.outbox, inputs or self.inputs, signer, test_authority=test_authority)
+            second = stage.stage_signed_transfer(self.outbox, inputs or self.inputs, signer, test_authority=test_authority)
         delivered = receiver / "outbox" / first["packet_id"]
         shutil.copytree(Path(first["packet"]), delivered)
         return first, second, delivered, public_key
@@ -70,6 +70,45 @@ class StageEditorialHandoffTests(unittest.TestCase):
         self.assertEqual(candidates, {kind: checked[1].candidate_bytes for kind, checked in self.checked.items()})
         self.assertEqual(manifest["inputs"]["locales"]["artifact_sha256"], "e" * 64)
         self.assertNotIn(str(self.root).encode(), (delivered / TRANSFER_FILE).read_bytes())
+
+    def test_refresh_preserves_original_review_and_reuses_test_readback(self):
+        authority = "5" * 64
+        selection = {"community_uuids": [], "existing_workshop_cover_ids": ["rconf-user-2004"]}
+        inputs = {"covers": self.inputs["covers"]}
+        _, original = self.checked["covers"]
+        original.approval["repository_path"] = str(self.root)
+        original.request["content_ids"] = selection["existing_workshop_cover_ids"]
+        original.candidate["test_article_locale_sha256"] = {}
+        original.candidate_bytes = canonical(original.candidate)
+        original.test_readback.update(scope="live-test", ids=original.request["content_ids"],
+                                      checks=["detail", "covers"], article_locale_sha256={})
+        observed = {k: v for k, v in {**original.test_readback, "generation": authority}.items() if k != "scope"}
+        with (patch.object(stage, "source_file", return_value=canonical(selection)),
+              patch.object(stage, "verify_community_selection", return_value=observed) as check):
+            first, second, delivered, public_key = self.transfer(inputs, test_authority=authority)
+        check.assert_called_once_with(self.root, "d" * 40, "1" * 40, selection, {},
+                                      ["rconf-user-2004"], selected_only=True)
+        manifest, candidates, _ = read_signed_transfer(delivered, public_key, PARENT)
+        self.assertTrue(first["created"])
+        self.assertFalse(second["created"])
+        self.assertEqual(manifest["inputs"]["covers"]["test_authority"], authority)
+        self.assertEqual(manifest["inputs"]["covers"]["test_job_id"], "b" * 64)
+        self.assertEqual(manifest["inputs"]["covers"]["artifact_sha256"], "e" * 64)
+        self.assertEqual(strict_json(candidates["covers"]), {**original.candidate, "test_community_authority": authority})
+        self.assertEqual(original.test_readback["generation"], "c" * 64)
+
+    def test_refresh_refuses_different_test_selection_on_expected_authority(self):
+        authority = "5" * 64
+        settings, original = self.checked["covers"]
+        original.approval["repository_path"] = str(self.root)
+        original.request["content_ids"] = ["rconf-user-2004"]
+        original.candidate["test_article_locale_sha256"] = {}
+        original.test_readback.update(scope="live-test", ids=original.request["content_ids"], article_locale_sha256={})
+        with (patch.object(stage, "source_file", return_value=b"{}"),
+              patch.object(stage, "verify_community_selection",
+                           return_value={"generation": authority, "ids": ["different"], "article_locale_sha256": {}})):
+            with self.assertRaisesRegex(Blocked, "testgo_readback_changed"):
+                stage.verify_refreshed_test_authority(settings, original, authority)
 
     def test_signed_transfer_refuses_stale_parent_setup_and_changed_candidate(self):
         _, _, delivered, public_key = self.transfer()

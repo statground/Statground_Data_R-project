@@ -10,7 +10,8 @@ from zipfile import BadZipFile
 
 from community_editorial_handoff import PACKET_SELECTION_SCHEMA, SCHEMA, SIGNED_TRANSFER_SCHEMA, TRANSFER_FILE, editorial_path, read_settings
 from materialize_community_publication_runtime import RuntimeInputError, private_owner_bytes, write_owner_only
-from owned_publication import Blocked, canonical, digest, private_path
+from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
+from owned_publication_workers import source_file, verify_community_selection
 from qualify_webr_community_locales import MAX_CANDIDATE, reviewed_locale_candidate
 from qualify_webr_workshop_covers import reviewed_cover_candidate
 
@@ -48,7 +49,7 @@ def sync_directory(path):
         os.close(fd)
 
 
-def store_packet(directory, files):
+def store_packet(directory, files, *, before_create=None):
     lock = os.open(directory.parent / ".editorial-stage.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -58,6 +59,8 @@ def store_packet(directory, files):
                     private_owner_bytes(existing / name, MAX_CANDIDATE) != body for name, body in files.items())):
                 raise Blocked("community_editorial_packet_conflict")
             return False
+        if before_create is not None:
+            before_create()
         with TemporaryDirectory(prefix=".editorial-stage-", dir=directory.parent) as scratch:
             temporary = Path(scratch)
             for name, body in files.items():
@@ -108,22 +111,43 @@ def stage(root, inputs):
             "scopes": sorted(checked)}
 
 
-def stage_signed_transfer(root, inputs, signer_path):
+def verify_refreshed_test_authority(settings, reviewed, test_authority):
+    if reviewed.test_readback["generation"] == test_authority:
+        return
+    repo = Path(reviewed.approval["repository_path"])
+    revision = reviewed.request["commit_sha"]
+    selection = strict_json(source_file(repo, revision, settings["selection"]))
+    current = verify_community_selection(
+        repo, revision, reviewed.approval["tools_commit"], selection,
+        reviewed.candidate["test_article_locale_sha256"], reviewed.request["content_ids"],
+        selected_only=True,
+    )
+    expected = {**reviewed.test_readback, "generation": test_authority}
+    if {**current, "scope": "live-test"} != expected:
+        raise Blocked("community_transfer_testgo_readback_changed")
+
+
+def stage_signed_transfer(root, inputs, signer_path, *, test_authority=None):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     root = private_path(editorial_path(root), directory=True)
     checked, authority = checked_candidates(inputs)
+    if test_authority is not None and not matches(HEX, test_authority):
+        raise Blocked("community_transfer_testgo_authority")
     signer_path = editorial_path(signer_path)
     if any(signer_path == Path(settings["state"]) / "receipt.key" for settings, _ in checked.values()):
         raise Blocked("community_transfer_signer_scope")
     manifest = {"schema": SIGNED_TRANSFER_SCHEMA, "expected_community_authority": authority, "inputs": {}}
     files = {}
     for kind, (settings, reviewed) in checked.items():
-        body = reviewed.candidate_bytes
+        original = reviewed.test_readback["generation"]
+        generation = test_authority if test_authority is not None else original
+        body = (reviewed.candidate_bytes if generation == original
+                else canonical({**reviewed.candidate, "test_community_authority": generation}))
         manifest["inputs"][kind] = {"candidate_sha256": digest(body), "test_job_id": settings["test_job_id"],
                                     "artifact_sha256": reviewed.artifact.zip_sha256,
                                     "manifest_sha256": reviewed.artifact.manifest_sha256,
-                                    "test_authority": reviewed.test_readback["generation"],
+                                    "test_authority": generation,
                                     "source_commit": reviewed.request["commit_sha"],
                                     "tools_commit": reviewed.approval["tools_commit"], "selection": settings["selection"]}
         files[f"{kind}-candidate.json"] = body
@@ -132,7 +156,12 @@ def stage_signed_transfer(root, inputs, signer_path):
     files[TRANSFER_FILE] = canonical({"manifest": manifest, "signature": signer.sign(payload).hex()})
     packet_id = digest(payload)
     packet = root / packet_id
-    created = store_packet(packet, files)
+
+    def verify_refresh():
+        for settings, reviewed in checked.values():
+            verify_refreshed_test_authority(settings, reviewed, test_authority)
+
+    created = store_packet(packet, files, before_create=verify_refresh if test_authority is not None else None)
     return {"status": "transfer_staged", "created": created, "packet_id": packet_id, "packet": str(packet),
             "receipt_sha256": digest(files[TRANSFER_FILE]), "public_parent": authority, "scopes": sorted(checked)}
 
@@ -143,10 +172,14 @@ def main():
     parser.add_argument("--locales", type=Path, help="owner settings for the signed article candidate")
     parser.add_argument("--covers", type=Path, help="owner settings for the signed Workshop candidate")
     parser.add_argument("--signer", type=Path, help="private Ed25519 key for a receiver-verifiable transfer")
+    parser.add_argument("--test-authority", help="refresh the selected TEST readback for this exact serving authority")
     args = parser.parse_args()
+    if args.test_authority is not None and args.signer is None:
+        parser.error("--test-authority requires --signer")
     try:
         inputs = {kind: path for kind, path in (("locales", args.locales), ("covers", args.covers)) if path is not None}
-        report = stage_signed_transfer(args.outbox, inputs, args.signer) if args.signer else stage(args.outbox, inputs)
+        report = (stage_signed_transfer(args.outbox, inputs, args.signer, test_authority=args.test_authority)
+                  if args.signer else stage(args.outbox, inputs))
     except Blocked as exc:
         parser.exit(1, f"{exc}\n")
     except (OSError, ValueError, TypeError, KeyError, RuntimeInputError, BadZipFile):
