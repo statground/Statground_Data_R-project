@@ -950,22 +950,26 @@ class Worker:
         artifact, evidence = self.artifact_for(request, key)
         if job["checkpoint"] == "running":
             job = self.jobs.advance(job, "validated", signed_receipt(key, job, "validated", evidence))
-        fresh_readback = None
-        if job["checkpoint"] == "validated":
-            fresh_readback = self.readback(request, approval, artifact)
-            evidence = {**evidence, "test_readback": fresh_readback}
-            job = self.jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence))
-        if job["checkpoint"] == "test_verified":
-            # Recheck after a process restart, before handing the immutable input to the shadow lane.
-            if fresh_readback is None:
-                evidence = {**evidence, "test_readback": self.readback(request, approval, artifact)}
+        if job["checkpoint"] in {"validated", "test_verified"}:
+            # There has been no handoff yet. Check the active TEST selection before committing one.
+            evidence = {**evidence, "test_readback": self.readback(request, approval, artifact)}
+            if job["checkpoint"] == "validated":
+                job = self.jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence))
             payload = handoff_payload(request, approval, artifact)
             payload.update(artifact_sha256=artifact.zip_sha256, manifest_sha256=artifact.manifest_sha256)
             result = self.jobs.shadow_handoff(request, payload, approval["shadow_parent_generation"])
             evidence["handoff"] = {**result, "mode": "test-shadow", "publisher": payload["publisher"]}
             job = self.jobs.advance(job, "applied", signed_receipt(key, job, "applied", evidence))
-        effective = verify_receipt(key, job["receipt"])["evidence"]
-        effective = {**effective, "test_readback": self.readback(request, approval, artifact)}
+        applied = verify_receipt(key, job["receipt"])
+        effective = applied["evidence"]
+        handoff = effective.get("handoff")
+        if (applied["job_id"] != job["job_id"] or applied["stage"] != "applied"
+                or not isinstance(handoff, dict) or handoff.get("mode") != "test-shadow"
+                or any(effective.get(name) != request[name] for name in ("artifact_sha256", "manifest_sha256"))
+                or effective.get("test_readback", {}).get("scope") != self.scope_for(SOURCE_JOB[request["job_type"]])):
+            raise Blocked("shadow_handoff_receipt_mismatch")
+        # A shadow handoff writes only the local lane. Its readback comes from that lane.
+        self.jobs.verify_shadow_handoff(request, handoff)
         return self.jobs.advance(job, "live_verified", signed_receipt(key, job, "live_verified", effective))
 
     def apply_community_digest(self, job, key, approval):

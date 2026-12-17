@@ -259,7 +259,7 @@ class Jobs:
     def shadow_handoff(self, request, payload, initial_generation):
         """Atomically hand off one immutable input without touching the production feed."""
         lane = request["app"] + ":" + request["job_type"]
-        identity = digest(canonical({k: v for k, v in request.items() if k not in PUBLICATION_FIELDS}))
+        identity = self.shadow_identity(request)
         generation = digest(canonical(payload))
         parent = request["expected_parent_generation"]
         with closing(self.connect()) as db, db:
@@ -278,6 +278,21 @@ class Jobs:
                        (identity, lane, generation, parent, canonical(payload), now))
             db.execute("UPDATE shadow_heads SET generation=? WHERE lane=?", (generation, lane))
         return {"generation": generation, "applied_at": now}
+
+    @staticmethod
+    def shadow_identity(request):
+        return digest(canonical({k: v for k, v in request.items() if k not in PUBLICATION_FIELDS}))
+
+    def verify_shadow_handoff(self, request, handoff):
+        """Read back the immutable handoff even if the lane has since advanced."""
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM shadow_handoffs WHERE identity=?",
+                             (self.shadow_identity(request),)).fetchone()
+        lane = request["app"] + ":" + request["job_type"]
+        if (row is None or row["lane"] != lane or row["parent"] != request["expected_parent_generation"]
+                or row["generation"] != handoff.get("generation") or row["applied_at"] != handoff.get("applied_at")
+                or not isinstance(row["payload"], bytes) or digest(row["payload"]) != row["generation"]):
+            raise Blocked("shadow_handoff_readback_mismatch")
 
 
 class Credentials:

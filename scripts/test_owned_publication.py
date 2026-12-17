@@ -419,9 +419,10 @@ class OwnedPublicationTests(unittest.TestCase):
 
     def test_exact_readback_gate_restart_two_submitters_and_single_handoff(self):
         job, _ = self.jobs.submit(request())
-        verification = {"ready": False, "after_handoff_ready": False}
+        verification = {"ready": False, "readbacks": 0}
         def check(_req, _approval, _artifact):
-            if not verification["ready"] or self.effect_count() and not verification["after_handoff_ready"]:
+            verification["readbacks"] += 1
+            if not verification["ready"]:
                 raise Blocked("notebook_testgo_readback")
             return {"origin": notebook.TESTGO, "checks": ["list", "title_search", "detail", "r_output", "sitemap"]}
         worker = Worker(self.jobs, self.credentials.keys, [self.approval], {"notebook.preview": check})
@@ -445,18 +446,31 @@ class OwnedPublicationTests(unittest.TestCase):
                                                "expected_parent_generation": "e" * 64})
             self.assertEqual("expected_parent_generation_conflict", worker.run(wrong_parent["job_id"])["reason"])
             self.assertEqual(0, self.effect_count())
-            with service(self.jobs, self.credentials) as origin, ThreadPoolExecutor(max_workers=6) as workers:
+            readbacks = verification["readbacks"]
+            with (service(self.jobs, self.credentials) as origin, ThreadPoolExecutor(max_workers=6) as workers,
+                  patch.object(self.jobs, "verify_shadow_handoff",
+                               side_effect=Blocked("shadow_handoff_readback_mismatch"))):
                 aliases = [{**publish, "idempotency_key": "producer-replay-" + str(i)} for i in range(6)]
                 replies = list(workers.map(lambda body: self.call(origin, API_PATH, "webr", "submit", body), aliases))
                 self.assertTrue(all(code == 200 and value["job_id"] == release["job_id"] for code, value in replies))
                 workers_run = list(workers.map(lambda _: worker.run(release["job_id"], retry=True), range(6)))
             self.assertTrue(any(out and out["checkpoint"] == "applied" and out["state"] == "blocked" for out in workers_run))
             self.assertEqual(1, self.effect_count())
-            verification["after_handoff_ready"] = True
+            self.assertEqual(readbacks + 1, verification["readbacks"])
+            verification["ready"] = False
             fresh_worker = Worker(Jobs(self.root), self.credentials.keys, [self.approval], {"notebook.preview": check})
+            with closing(self.jobs.connect()) as db, db:
+                original = db.execute("SELECT payload FROM shadow_handoffs").fetchone()[0]
+                db.execute("UPDATE shadow_handoffs SET payload=?", (b"{}",))
+            corrupt = fresh_worker.run(release["job_id"], retry=True)
+            self.assertEqual("shadow_handoff_readback_mismatch", corrupt["reason"])
+            self.assertEqual("applied", corrupt["checkpoint"])
+            with closing(self.jobs.connect()) as db, db:
+                db.execute("UPDATE shadow_handoffs SET payload=?", (original,))
             recovered = fresh_worker.run(release["job_id"], retry=True)
             self.assertEqual("live_verified", recovered["state"])
             self.assertEqual("test-shadow", recovered["receipt"]["evidence"]["handoff"]["mode"])
+            self.assertEqual(readbacks + 1, verification["readbacks"])
             self.assertEqual(1, self.effect_count())
             self.assertEqual(recovered, self.jobs.submit(publish)[0])
 
