@@ -1,5 +1,6 @@
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -12,6 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from owned_publication import Blocked, canonical, digest
+import rebind_webr_notebook_testgo as binding
 import webr_owned_notebook_daily as daily
 import webr_owned_notebook_testgo as testgo
 
@@ -43,6 +45,40 @@ class DailyNotebookTest(unittest.TestCase):
             with self.assertRaises(testgo.ReaderRefused) as refusal:
                 testgo.inspect({"container": "private-identity"})
         self.assertEqual(str(refusal.exception), "testgo_reader_binding_changed")
+
+    def test_rebind_preserves_owner_key_and_restores_config_if_reader_changes(self):
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            config = folder / "reader.json"
+            before = canonical({"container": "old", "image": "old", "public_key": "existing-owner-key"})
+            config.write_bytes(before)
+            config.chmod(0o600)
+            real_lstat = Path.lstat
+
+            def root_owned(path):
+                metadata = list(real_lstat(path))
+                if path in (folder, config):
+                    metadata[4] = 0
+                return os.stat_result(metadata)
+
+            with (patch.object(binding, "CONFIG", config), patch.object(binding, "TARGET", folder / "catalog.json"),
+                  patch.object(Path, "lstat", root_owned), patch.object(binding.os, "fchown"),
+                  patch.object(binding, "approved_reader", return_value="stable") as reader):
+                result = binding.rebind(digest(before), "new-container", "new-image", "source", False)
+                self.assertEqual(result["state"], "ready_to_bind")
+                self.assertEqual(config.read_bytes(), before)
+                reader.side_effect = ["stable", "restarted"]
+                with self.assertRaisesRegex(RuntimeError, "changed_during_rebind"):
+                    binding.rebind(digest(before), "new-container", "new-image", "source", True)
+                self.assertEqual(config.read_bytes(), before)
+                reader.side_effect = None
+                updated = binding.rebind(digest(before), "new-container", "new-image", "source", True)
+                self.assertEqual(updated["state"], "bound")
+                self.assertEqual(json.loads(config.read_bytes()), {
+                    "container": "new-container", "image": "new-image", "public_key": "existing-owner-key",
+                })
+                with self.assertRaisesRegex(RuntimeError, "config_changed"):
+                    binding.rebind(digest(before), "another", "another", "source", True)
 
     def test_owner_intake_keeps_the_existing_schedule_and_requires_ready_pr(self):
         now = datetime.fromisoformat(SLOT)
