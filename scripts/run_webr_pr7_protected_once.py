@@ -19,11 +19,11 @@ from verify_community_generation_cdn import BASE_RE
 from webr_community_publication_fallback import capture_locale_parent, FallbackError
 
 
-TAG = "refs/tags/webr-pr7-owner-publication-20261217-pressure-bound"
+TAG = "refs/tags/webr-pr7-owner-publication-20261217-parent-38edbc"
 WORKFLOW = "statground/Statground_Data_R-project/.github/workflows/webr-pr7-protected-once.yml"
-PARENT = "7f77b59d2458e7c89d401a67ad69f8755fa08fd912f6d88bb97ec26950bcc38b"
-TRANSFER = "2581586526a2855350939501982912635c0f8a2e64a9bebc2dfcf6a1720624df"
-HANDOFF = Path("/var/lib/webr-community-editorial-verification/pr7-f81f3426039557f9a163269ac3e443cd7a3ed1d5e3bcb1c61643ddf4a3ad7a4d/editorial-handoff.json")
+PARENT = "38edbcf88c7740822fb6aa572cbe53320703bb5fd689be82bc0500ffd68d8d38"
+TRANSFER = "a369f2fb6b4d22c211d4bf41cd97d7c50eb09402061e891660ff5470a0382284"
+HANDOFF = Path("/var/lib/webr-community-editorial-verification/pr7-f81f3426039557f9a163269ac3e443cd7a3ed1d5e3bcb1c61643ddf4a3ad7a4d/editorial-handoff-pending-38edbcf88c77.json")
 EXPORT_KEYS = ("R_ECOSYSTEM_CONTENT_KEY", "CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER",
                "CLICKHOUSE_PASSWORD", "CLICKHOUSE_PROTOCOL", "CLICKHOUSE_SECURE", "CLICKHOUSE_HTTP_URL_PATH", ENDPOINT_ENV,
                "CLICKHOUSE_DEFAULT_DATABASE", "WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME",

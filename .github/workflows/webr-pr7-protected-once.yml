@@ -2,7 +2,7 @@ name: Publish approved Web-R PR 7 once
 
 on:
   push:
-    tags: [webr-pr7-owner-publication-20261217-pressure-bound]
+    tags: [webr-pr7-owner-publication-20261217-parent-38edbc]
 
 permissions:
   contents: read
