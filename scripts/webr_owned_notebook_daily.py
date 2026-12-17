@@ -29,6 +29,13 @@ REQUESTS = "publication/owned-verified/notebooks/"
 READY = "publication/verified/notebooks/"
 MARKER = "publish-ready.json"
 TEST_WRITER = "/usr/local/sbin/webr-owned-notebook-testgo"
+TEST_WRITER_REFUSALS = frozenset({
+    b"testgo_reader_binding_changed",
+    b"testgo_reader_lookup_failed",
+    b"testgo_reader_not_ready",
+    b"testgo_reader_restarted",
+    b"testgo_reader_readback_timeout",
+})
 
 
 def git(repo, *args, data=None, index=None):
@@ -97,7 +104,15 @@ def testgo_stage(key, job, catalog, artifact):
     try:
         subprocess.run(["sudo", "-n", TEST_WRITER], input=canonical({**body, "signature": signature}),
                        capture_output=True, timeout=140, check=True)
-    except (OSError, subprocess.SubprocessError):
+    except subprocess.TimeoutExpired:
+        raise Blocked("notebook_owner_testgo_writer_timeout") from None
+    except subprocess.CalledProcessError as exc:
+        # Child output may contain private paths or request details. Expose only a fixed refusal code.
+        last_line = (exc.stderr or b"").rstrip().rpartition(b"\n")[-1]
+        if last_line in TEST_WRITER_REFUSALS:
+            raise Blocked("notebook_owner_" + last_line.decode("ascii")) from None
+        raise Blocked("notebook_owner_testgo_stage_failed") from None
+    except OSError:
         raise Blocked("notebook_owner_testgo_stage_failed") from None
 
 

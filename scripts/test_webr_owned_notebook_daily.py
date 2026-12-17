@@ -1,7 +1,9 @@
 from datetime import datetime
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -21,6 +23,27 @@ BRANCH = "refs/heads/dot/notebook-" + SLUG
 
 
 class DailyNotebookTest(unittest.TestCase):
+    def test_testgo_stage_reports_only_known_child_refusals(self):
+        key = Ed25519PrivateKey.generate()
+        job = {"request": {}, "job_id": "a" * 64}
+        artifact = SimpleNamespace(zip_sha256="b" * 64)
+        for stderr, reason in (
+            (b"private detail\ntestgo_reader_binding_changed\n", "notebook_owner_testgo_reader_binding_changed"),
+            (b"private detail\n", "notebook_owner_testgo_stage_failed"),
+        ):
+            failure = subprocess.CalledProcessError(1, ["sudo"], stderr=stderr)
+            with self.subTest(reason=reason), patch.object(daily.subprocess, "run", side_effect=failure):
+                with self.assertRaises(Blocked) as refusal:
+                    daily.testgo_stage(key, job, b"{}", artifact)
+                self.assertEqual(str(refusal.exception), reason)
+
+    def test_missing_bound_container_refuses_without_disclosing_docker_output(self):
+        missing = subprocess.CalledProcessError(1, ["docker"], stderr=b"Error: No such object: private-identity")
+        with patch.object(testgo, "docker", side_effect=missing):
+            with self.assertRaises(testgo.ReaderRefused) as refusal:
+                testgo.inspect({"container": "private-identity"})
+        self.assertEqual(str(refusal.exception), "testgo_reader_binding_changed")
+
     def test_owner_intake_keeps_the_existing_schedule_and_requires_ready_pr(self):
         now = datetime.fromisoformat(SLOT)
         remote = {BRANCH: SHA, "refs/pull/7/head": SHA, "refs/pull/7/merge": "b" * 40}

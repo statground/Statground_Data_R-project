@@ -31,6 +31,10 @@ TARGET_MOUNT = "/app/test-editorial-notebook.json"
 MAX_BYTES = 2 << 20
 
 
+class ReaderRefused(RuntimeError):
+    """The selected testgo reader could not be safely used."""
+
+
 def canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
@@ -44,12 +48,20 @@ def docker(*args, timeout=20):
 
 
 def inspect(config):
-    row, = json.loads(docker("inspect", config["container"]))
+    try:
+        row, = json.loads(docker("inspect", "--type", "container", config["container"]))
+    except subprocess.CalledProcessError as exc:
+        message = exc.stderr or b""
+        if b"No such object:" in message or b"No such container:" in message:
+            raise ReaderRefused("testgo_reader_binding_changed") from None
+        raise ReaderRefused("testgo_reader_lookup_failed") from None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise ReaderRefused("testgo_reader_lookup_failed") from None
     mounts = [m for m in row["Mounts"] if m["Destination"] == TARGET_MOUNT]
     if (row["Id"] != config["container"] or row["Image"] != config["image"]
             or "APP_BASE_URL=" + ORIGIN not in row["Config"]["Env"]
             or len(mounts) != 1 or mounts[0]["Source"] != str(TARGET) or mounts[0]["RW"] is not False):
-        raise RuntimeError("testgo reader binding changed")
+        raise ReaderRefused("testgo_reader_binding_changed")
     return row["State"]
 
 
@@ -110,14 +122,14 @@ def verify_reader(config, started, expected, record, *, native=False):
         try:
             state = inspect(config)
             if state["StartedAt"] != started:
-                raise RuntimeError("testgo reader restarted during catalog verification")
+                raise ReaderRefused("testgo_reader_restarted")
             if (state["Health"]["Status"] == "healthy" and installed_sha(config) == expected
                     and reader_has_notebook(ORIGIN, record, exact_title=native)):
                 return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             pass
         time.sleep(1)
-    raise RuntimeError("testgo did not reload the mounted catalog")
+    raise ReaderRefused("testgo_reader_readback_timeout")
 
 
 def candidate(config, envelope):
@@ -171,7 +183,7 @@ def apply(config, envelope):
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = inspect(config)
         if state["Health"]["Status"] != "healthy":
-            raise RuntimeError("testgo reader is not ready for staging")
+            raise ReaderRefused("testgo_reader_not_ready")
         if not stat.S_ISREG(TARGET.lstat().st_mode):
             raise RuntimeError("testgo catalog type changed")
         before = TARGET.read_bytes()
@@ -222,7 +234,11 @@ def main():
             or target_directory.st_uid != 0 or target_directory.st_mode & 0o022
             or TARGET.parent.resolve() != TARGET.parent or len(raw) > MAX_BYTES):
         raise SystemExit("testgo writer boundary")
-    print(json.dumps(apply(json.loads(CONFIG.read_bytes()), json.loads(raw)), separators=(",", ":")))
+    try:
+        result = apply(json.loads(CONFIG.read_bytes()), json.loads(raw))
+    except ReaderRefused as exc:
+        raise SystemExit(str(exc)) from None
+    print(json.dumps(result, separators=(",", ":")))
 
 
 if __name__ == "__main__":
