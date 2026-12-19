@@ -81,6 +81,15 @@ class EditorialPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "manifest differs"):
                 publisher.check_owned_manifest({**request, "job_id": "f" * 64}, encoded_manifest)
 
+    def test_signed_test_review_is_not_replayed_before_registration(self):
+        row = {"uuid": "approved"}
+        with (patch.object(publisher, "readback", side_effect=[False, True]),
+              patch.object(publisher, "require_testgo") as verify,
+              patch.object(publisher, "insert_json_each_row", return_value={}) as insert):
+            self.assertEqual(publisher.register({}, row, True, test_verified=True), "registered")
+            verify.assert_not_called()
+            insert.assert_called_once_with({}, publisher.TABLE, row)
+
     def test_first_insert_follows_matching_testgo(self):
         row = {"uuid": "same-id"}
         events = []
@@ -157,7 +166,7 @@ class EditorialPublicationTest(unittest.TestCase):
         entry = f"<url><loc>{origin}{path}</loc></url>"
         for occurrences in (0, 1, 2):
             sitemap = f"<urlset {namespace}>{entry * occurrences}</urlset>"
-            with patch.object(publisher, "public_response", side_effect=(index, sitemap)):
+            with patch.object(publisher, "public_response", side_effect=(index.encode(), sitemap.encode())):
                 self.assertEqual(publisher.public_sitemap_contains(origin, path), occurrences == 1)
 
 
