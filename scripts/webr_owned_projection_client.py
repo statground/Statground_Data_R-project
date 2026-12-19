@@ -86,7 +86,22 @@ def pending_notebook(repo, state, publisher):
     return None
 
 
-def export_candidate(article, status, store, cdn, scripts, env_file):
+def verify_locale_parent(locale_parent, scripts, expected_generation, expected_cdn):
+    if locale_parent is None:
+        raise Pending("qualified_locale_parent_required")
+    authority = json.loads(read_bounded(locale_parent, MAX_HANDOFF, os.geteuid()))
+    expected_base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + expected_cdn
+    if authority["generation"] != expected_generation or authority["cdn_base_url"] != expected_base:
+        raise Pending("locale_parent_differs_from_candidate_parent")
+    parent_verifier = load_module("projection_locale_parent", scripts / "webr_community_publication_fallback.py")
+    exporter = load_module("projection_cdn_export", scripts / "export_community_cdn.py")
+    try:
+        parent_verifier.require_live_locale_parent(sha(exporter.go_canonical_json_bytes(authority)))
+    except parent_verifier.FallbackError:
+        raise Pending("locale_parent_differs_across_public_readers") from None
+
+
+def export_candidate(article, status, store, cdn, scripts, env_file, locale_parent):
     generation = status["generation"]
     note = f"community/ko/notebook/{article['slug'][:4]}/{article['slug'][5:7]}/{article['uuid']}.json"
     transfer = store / "cdn-transfer.json"
@@ -140,18 +155,31 @@ def export_candidate(article, status, store, cdn, scripts, env_file):
                     or not (tree / note).is_file() or git(tree, "status", "--porcelain")):
                 raise Pending("cdn_worktree_parent_changed")
             save(transfer, canonical({**expected, "cdn_commit": tree_head}))
-            return export_candidate(article, status, store, cdn, scripts, env_file)
+            return export_candidate(article, status, store, cdn, scripts, env_file, locale_parent)
         if parent != expected["parent"]:
             raise Pending("cdn_remote_changed_during_candidate")
+        preserve_locales = (tree / "community/locales").is_dir()
+        preserve_covers = (tree / "community/ko/workshop/covers").is_dir()
+        if preserve_locales:
+            verify_locale_parent(locale_parent, scripts, receipt["previous_generation"], parent)
         cmd = [sys.executable, "-B", str(scripts / "export_community_cdn.py"), "--env", str(env_file),
                "--cdn-root", str(tree), "--generation", generation, "--candidate-receipt", str(store / FILES[0]),
                "--candidate-projection", str(store / FILES[1]), "--generation-rows-file", str(store / FILES[2])]
+        if preserve_locales:
+            cmd.extend(("--locale-parent", str(locale_parent)))
         report = json.loads(run(cmd, "community_export", timeout=210,
                                 env={**os.environ, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN": "false"}))
         if (report["generation"] != generation or report["export_deferred"] or not report["generation_complete"]
                 or not report["workshop_complete"] or report["workshop_export"] != report["workshop_item_count"]
                 or not (tree / note).is_file()):
             raise ValueError("certified Community export is incomplete")
+        if preserve_locales and (report.get("locale_count") != 23
+                                 or report.get("locale_retained_article_count", 0) < 1
+                                 or report.get("locale_changed_article_count") != 0
+                                 or report.get("locale_removed_article_count") != 0):
+            raise Pending("existing_community_locales_would_change")
+        if preserve_covers and report.get("workshop_cover_asset_count", 0) < 1:
+            raise Pending("existing_workshop_covers_would_change")
         git(tree, "add", "--", "community")
         git(tree, "diff", "--cached", "--check")
         staged = git(tree, "diff", "--cached", "--name-only").splitlines()
@@ -161,7 +189,12 @@ def export_candidate(article, status, store, cdn, scripts, env_file):
             "commit", "-m", "Publish exact Web-R Community generation with verified Notebook")
         commit = git(tree, "rev-parse", "HEAD")
         save(transfer, canonical({"parent": parent, "generation": generation, "cdn_commit": commit}))
-    if parent == git(tree, "rev-parse", "HEAD^"):
+    predecessor = git(tree, "rev-parse", "HEAD^")
+    saved_receipt = json.loads(read_bounded(store / FILES[0], MAX_HANDOFF))
+    preserve_locales = (tree / "community/locales").is_dir()
+    if preserve_locales:
+        verify_locale_parent(locale_parent, scripts, saved_receipt["previous_generation"], predecessor)
+    if parent == predecessor:
         git(tree, "push", "origin", "HEAD:refs/heads/main", timeout=145)
         if git(cdn, "ls-remote", "origin", "refs/heads/main").split()[0] != commit:
             raise Pending("published_cdn_identity")
@@ -173,7 +206,10 @@ def export_candidate(article, status, store, cdn, scripts, env_file):
               "--proof", str(proof), "--workshop-root", str(tree), "--attempts", "8", "--backoff-seconds", "5"]
     for name in ("community/ko/index.json", "community/ko/workshop/index.json"):
         verify.extend(("--asset", name, str(tree / name)))
-    run(verify, "immutable_cdn_readback", timeout=175, env={**os.environ, "R_ECOSYSTEM_CONTENT_KEY": key})
+    verified = json.loads(run(verify, "immutable_cdn_readback", timeout=175,
+                              env={**os.environ, "R_ECOSYSTEM_CONTENT_KEY": key}))
+    if preserve_locales and verified.get("locale_complete") is not True:
+        raise Pending("immutable_locale_readback")
     with urlopen(base + "/" + note, timeout=15) as retrieved:
         if retrieved.geturl() != base + "/" + note or retrieved.read(8 << 20) != (tree / note).read_bytes():
             raise ValueError("Notebook immutable CDN bytes differ")
@@ -195,7 +231,7 @@ def reconcile(args):
         return remote("submit", data=signed(private, "load", article))
     store = args.workspace / job_id
     store.mkdir(mode=0o700, exist_ok=True)
-    handoff = export_candidate(article, status, store, args.cdn, args.export_scripts, args.env_file)
+    handoff = export_candidate(article, status, store, args.cdn, args.export_scripts, args.env_file, args.locale_parent)
     return remote("submit", data=signed(private, "publish", article, handoff))
 
 
@@ -204,6 +240,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("repository", "state", "workspace", "cdn", "publisher", "signer", "env-file", "export-scripts"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--locale-parent", type=Path)
     args = parser.parse_args()
     args.workspace.mkdir(mode=0o700, exist_ok=True)
     with (args.workspace / "controller.lock").open("ab") as lock:
