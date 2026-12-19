@@ -1,5 +1,7 @@
 import json
+import os
 from pathlib import Path
+import stat
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -111,6 +113,27 @@ class ProjectionTest(unittest.TestCase):
             native.assert_not_called()
             note.assert_called_once_with(self.article, "reconcile_required", stage="interrupted_native_load",
                                          generation=state["generation"])
+
+    def test_candidate_exchange_has_traverse_access_under_the_private_umask(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "outbox").mkdir()
+            candidate = server.Native.__new__(server.Native)
+            candidate.workspace = root
+            for filename in ("loader-receipt.json", "candidate-cdn-projection.json", "candidate-public-rows.jsonl"):
+                (root / filename).write_text("{}")
+                (root / filename).chmod(0o600)
+            before = os.umask(0o077)
+            try:
+                with (patch.object(server, "ROOT", root),
+                      patch.object(server, "REQUESTER", os.geteuid()),
+                      patch.object(server, "note")):
+                    candidate.export(self.article, {"generation": "2026-12-16 01:00:00.123456"})
+            finally:
+                os.umask(before)
+            directory = root / "outbox" / self.article["job_id"]
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o711)
+            self.assertTrue(all(stat.S_IMODE(child.stat().st_mode) == 0o600 for child in directory.iterdir()))
 
 
 if __name__ == "__main__":

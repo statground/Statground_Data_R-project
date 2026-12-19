@@ -198,10 +198,19 @@ class Native:
                          ["--client", self.client, "--config", str(self.runtime / "endpoints/s1r1.xml"),
                           "--generation", receipt["generation"], "--output", str(rows)], "public_candidate_rows", 140)
         output = ROOT / "outbox" / article["job_id"]
-        output.mkdir(mode=0o711, exist_ok=True)
-        for name in ("loader-receipt.json", "candidate-cdn-projection.json", rows.name):
-            save(output / name, read_bounded(self.workspace / name, MAX_PUBLIC_BYTES),
-                 owner=(REQUESTER, REQUESTER))
+        output.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(descriptor).st_uid != os.geteuid():
+                raise Hold("candidate_outbox_owner")
+            for name in ("loader-receipt.json", "candidate-cdn-projection.json", rows.name):
+                save(output / name, read_bounded(self.workspace / name, MAX_PUBLIC_BYTES),
+                     owner=(REQUESTER, REQUESTER))
+            # The worker's restrictive umask is still needed for the files.
+            os.fchmod(descriptor, 0o711)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
         note(article, "candidate_loaded", generation=receipt["generation"],
              loader_receipt_sha256=sha((output / "loader-receipt.json").read_bytes()))
 
