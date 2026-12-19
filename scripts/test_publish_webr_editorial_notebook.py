@@ -118,8 +118,8 @@ class EditorialPublicationTest(unittest.TestCase):
         row = {"uuid": "existing-notebook"}
         outputs = {
             ("remote", "get-url", "origin"): f"git@github.com:{publisher.SOURCE}.git".encode(),
-            ("rev-parse", f"refs/remotes/origin/{publisher.BRANCH}"): b"feed",
-            ("rev-parse", "refs/remotes/origin/main"): b"main",
+            ("rev-parse", f"refs/notebook-publisher/{publisher.BRANCH}"): b"feed",
+            ("rev-parse", "refs/notebook-publisher/main"): b"main",
             ("ls-tree", "-rz", "feed", "--", publisher.READY): f"100644 blob {blob}\t{filename}\0".encode(),
             ("cat-file", "-s", blob): b"3",
             ("cat-file", "blob", blob): b"zip",
@@ -128,7 +128,12 @@ class EditorialPublicationTest(unittest.TestCase):
         }
 
         def repository(_repo, *arguments):
-            return b"" if arguments[0] == "fetch" else outputs[arguments]
+            if arguments[0] == "fetch":
+                self.assertIn("--refmap=", arguments)
+                self.assertIn("--atomic", arguments)
+                self.assertTrue(all(":refs/notebook-publisher/" in ref for ref in arguments[-2:]))
+                return b""
+            return outputs[arguments]
 
         visible = {"detail": True, "search": True, "sitemap": True}
         pending = {**visible, "sitemap": False}
@@ -157,6 +162,19 @@ class EditorialPublicationTest(unittest.TestCase):
         response = {"list": {"0": {"title": row["title"], "url": path}}, "partial_sections": ["notebook"]}
         with patch.object(publisher, "public_response", return_value=json.dumps(response)):
             self.assertFalse(publisher.public_search_contains(publisher.PUBLIC_CANONICAL, row, path))
+
+    def test_first_page_verifies_the_same_owned_notebook_before_registration(self):
+        row = {"title": "Notebook"}
+        path = "/webr/notebook/view/uuid/"
+        item = {"title": row["title"], "url": path}
+        with patch.object(publisher, "public_response", return_value=json.dumps({"list": {"0": item}})) as response:
+            self.assertTrue(publisher.public_list_contains(publisher.TESTGO, row, path, page_size=20))
+            response.assert_called_once_with(
+                publisher.TESTGO + "/blank/ajax_board/get_article_list/",
+                {"tag": "notebook", "page": 1, "page_size": 20},
+            )
+            response.return_value = json.dumps({"list": {"0": item, "1": {**item, "title": "Duplicate"}}})
+            self.assertFalse(publisher.public_list_contains(publisher.TESTGO, row, path, page_size=20))
 
     def test_canonical_sitemap_requires_exactly_one_detail_url(self):
         origin = publisher.PUBLIC_CANONICAL

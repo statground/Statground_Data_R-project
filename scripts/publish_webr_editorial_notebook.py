@@ -237,13 +237,16 @@ def public_response(url, fields=None, *, limit=MAX_BYTES):
     return body
 
 
-def public_search_contains(origin, row, path, language=None):
+def public_list_contains(origin, row, path, *, page_size=None, language=None, search=False):
     title = row["title"]
-    fields = {"tag": "notebook", "page": 1, "search_scope": "title"}
+    fields = {"tag": "notebook", "page": 1}
+    if page_size is not None:
+        fields["page_size"] = page_size
     if language is not None:
         title = json.loads(row["data_meta"])["editorial_locales"]["variants"][language]["title"]
         fields["lang"] = language
-    fields["txt_search"] = title
+    if search:
+        fields.update(txt_search=title, search_scope="title")
     result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", fields))
     if (result.get("pending") or result.get("partial") or result.get("partial_sections")
             or result.get("ok") is False):
@@ -251,6 +254,10 @@ def public_search_contains(origin, row, path, language=None):
     entries = result["list"].values()
     matches = [entry for entry in entries if entry.get("url") == path]
     return len(matches) == 1 and matches[0].get("title") == title
+
+
+def public_search_contains(origin, row, path, language=None):
+    return public_list_contains(origin, row, path, language=language, search=True)
 
 
 def public_sitemap_contains(origin, path, languages=()):
@@ -375,9 +382,11 @@ def git(repo, *args):
 def reconcile(repo, state, env, apply):
     if git(repo, "remote", "get-url", "origin").decode().strip() != f"git@github.com:{SOURCE}.git":
         raise ValueError("the queue reader requires the registered private editorial repository")
-    ref = f"refs/remotes/origin/{BRANCH}"
-    main = "refs/remotes/origin/main"
-    git(repo, "fetch", "-q", "--no-tags", "origin", f"refs/heads/{BRANCH}:{ref}", f"refs/heads/main:{main}")
+    # Intake updates the ordinary remote-tracking refs in this checkout.
+    ref = f"refs/notebook-publisher/{BRANCH}"
+    main = "refs/notebook-publisher/main"
+    git(repo, "fetch", "-q", "--no-tags", "--atomic", "--refmap=", "origin",
+        f"refs/heads/{BRANCH}:{ref}", f"refs/heads/main:{main}")
     feed = git(repo, "rev-parse", ref).decode().strip()
     head = git(repo, "rev-parse", main).decode().strip()
     entries = git(repo, "ls-tree", "-rz", feed, "--", READY).decode().split("\0")
