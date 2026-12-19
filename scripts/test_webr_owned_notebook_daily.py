@@ -215,6 +215,7 @@ class DailyNotebookTest(unittest.TestCase):
         hold = {"pr": 9, "reason": reason, "commit_sha": SHA}
         with (TemporaryDirectory() as work,
               patch.object(daily, "git", return_value=f"git@github.com:{daily.SOURCE}.git".encode()),
+              patch.object(daily, "refs", return_value={"refs/pull/9/head": SHA}),
               patch.object(daily, "process", side_effect=[Blocked(reason), {"state": "queued"}]) as process):
             state = Path(work)
             intents = state / "intents"
@@ -227,6 +228,29 @@ class DailyNotebookTest(unittest.TestCase):
             self.assertEqual(json.loads(original.read_bytes())["request"], old)
             self.assertEqual(process.call_count, 2)
             process.assert_called_with(state, config, None, 11, new)
+
+
+    def test_incomplete_pr_resumes_only_as_same_slot_and_pr(self):
+        request = {"commit_sha": SHA, "run_key": SLOT, "content_ids": [SLUG],
+                   "idempotency_key": "notebook:" + SLUG}
+        head = "b" * 40
+        revised = {**request, "commit_sha": head}
+        repo = Path("/owner/source")
+        intent = {"pr": 9, "request": request}
+        with (patch.object(daily, "refs", return_value={"refs/pull/9/head": head}),
+              patch.object(daily, "git", return_value=SHA.encode()) as git,
+              patch.object(daily, "discover") as discover):
+            discover.return_value = (11, revised)
+            self.assertIsNone(daily.supersede_incomplete_intent(repo, intent))
+            discover.return_value = (9, {**revised, "run_key": "2026-12-17T09:30:00+09:00"})
+            self.assertIsNone(daily.supersede_incomplete_intent(repo, intent))
+            git.assert_not_called()
+            discover.return_value = (9, revised)
+            self.assertEqual(daily.supersede_incomplete_intent(repo, intent), {
+                "pr": 9, "supersedes": SHA,
+                "request": {**revised, "idempotency_key": request["idempotency_key"] + ":" + head},
+            })
+            git.assert_called_once_with(repo, "merge-base", SHA, head)
 
 
 if __name__ == "__main__":

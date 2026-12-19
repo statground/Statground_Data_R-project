@@ -230,6 +230,29 @@ def process(state, config, signer, pr, body):
         return {"state": result, "id": request["id"], "job_id": request["job_id"]}
 
 
+def supersede_incomplete_intent(repo, intent):
+    """Find the reviewed continuation of a manuscript held before TEST."""
+    request = intent["request"]
+    pr = intent["pr"]
+    pull = f"refs/pull/{pr}/head"
+    head = refs(repo, pull).get(pull)
+    if not head or head == request["commit_sha"]:
+        return None
+    selected = discover(repo, datetime.fromisoformat(request["run_key"]))
+    if selected is None or selected[0] != pr:
+        return None
+    candidate = selected[1]
+    if (candidate["commit_sha"] != head or candidate["content_ids"] != request["content_ids"]
+            or candidate["run_key"] != request["run_key"]):
+        return None
+    # The registered owner branch is fast-forwarded by discover. Explicitly
+    # preserve the original manuscript ancestry and create a new review job.
+    if git(repo, "merge-base", request["commit_sha"], head).decode().strip() != request["commit_sha"]:
+        return None
+    return {"pr": pr, "request": {**candidate, "idempotency_key": candidate["idempotency_key"] + ":" + head},
+            "supersedes": request["commit_sha"]}
+
+
 def run(state, config, signer, now):
     repo = Path(config["repository_path"])
     if git(repo, "remote", "get-url", "origin").decode().strip() != f"git@github.com:{SOURCE}.git":
@@ -250,8 +273,13 @@ def run(state, config, signer, now):
         request = intent["request"]
         pinned_hold = {"reason": "notebook_owner_locale_editions_missing", "commit_sha": request["commit_sha"]}
         if intent.get("review_hold") == pinned_hold:
-            held.append({"pr": intent["pr"], **pinned_hold})
-            continue
+            revision = supersede_incomplete_intent(repo, intent)
+            if revision is None:
+                held.append({"pr": intent["pr"], **pinned_hold})
+                continue
+            save_intent(path, revision)
+            intent, request = revision, revision["request"]
+            pinned_hold = {**pinned_hold, "commit_sha": request["commit_sha"]}
         try:
             result = process(state, config, signer, intent["pr"], request)
         except Blocked as error:
