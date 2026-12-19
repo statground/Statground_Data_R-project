@@ -29,6 +29,7 @@ REQUESTS = "publication/owned-verified/notebooks/"
 READY = "publication/verified/notebooks/"
 MARKER = "publish-ready.json"
 TEST_WRITER = "/usr/local/sbin/webr-owned-notebook-testgo"
+REVIEW_HOLDS = frozenset({"notebook_owner_locale_editions_missing", "notebook_owner_head_changed"})
 TEST_WRITER_REFUSALS = frozenset({
     b"testgo_reader_binding_changed",
     b"testgo_reader_lookup_failed",
@@ -241,14 +242,31 @@ def run(state, config, signer, now):
         if selected is not None:
             pr, request = selected
             save_intent(today, {"pr": pr, "request": request})
+    held = []
     for path in sorted(intents.glob("????-??-??.json")):
         intent = json.loads(private_path(path).read_bytes())
         if "queued" in intent:
             continue
-        result = process(state, config, signer, intent["pr"], intent["request"])
+        request = intent["request"]
+        pinned_hold = {"reason": "notebook_owner_locale_editions_missing", "commit_sha": request["commit_sha"]}
+        if intent.get("review_hold") == pinned_hold:
+            held.append({"pr": intent["pr"], **pinned_hold})
+            continue
+        try:
+            result = process(state, config, signer, intent["pr"], request)
+        except Blocked as error:
+            reason = str(error)
+            if reason not in REVIEW_HOLDS:
+                raise
+            if reason == pinned_hold["reason"]:
+                save_intent(path, {**intent, "review_hold": pinned_hold})
+            held.append({"pr": intent["pr"], "reason": reason, "commit_sha": request["commit_sha"]})
+            continue
         if result["state"] in {"queued", "already_queued"}:
             save_intent(path, {**intent, "queued": result})
-        return result
+        return {**result, "review_holds": held} if held else result
+    if held:
+        return {"state": "review_pending", "review_holds": held}
     return {"state": "nothing_due"}
 
 

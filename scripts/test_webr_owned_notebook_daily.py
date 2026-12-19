@@ -206,6 +206,28 @@ class DailyNotebookTest(unittest.TestCase):
             self.assertEqual(process.call_count, 2)
             process.assert_called_with(state, config, None, 7, body)
 
+    def test_missing_locales_hold_only_the_pinned_manuscript(self):
+        config = {"repository_path": "/owner/source"}
+        now = datetime.fromisoformat(SLOT).replace(day=17)
+        old = {"commit_sha": SHA, "run_key": SLOT, "content_ids": [SLUG]}
+        new = {"commit_sha": "b" * 40, "run_key": now.isoformat(), "content_ids": ["2026-12-17-reviewed-notebook"]}
+        reason = "notebook_owner_locale_editions_missing"
+        hold = {"pr": 9, "reason": reason, "commit_sha": SHA}
+        with (TemporaryDirectory() as work,
+              patch.object(daily, "git", return_value=f"git@github.com:{daily.SOURCE}.git".encode()),
+              patch.object(daily, "process", side_effect=[Blocked(reason), {"state": "queued"}]) as process):
+            state = Path(work)
+            intents = state / "intents"
+            intents.mkdir(mode=0o700)
+            original = intents / "2026-12-16.json"
+            daily.save_intent(original, {"pr": 9, "request": old})
+            daily.save_intent(intents / "2026-12-17.json", {"pr": 11, "request": new})
+            self.assertEqual(daily.run(state, config, None, now), {"state": "queued", "review_holds": [hold]})
+            self.assertEqual(daily.run(state, config, None, now), {"state": "review_pending", "review_holds": [hold]})
+            self.assertEqual(json.loads(original.read_bytes())["request"], old)
+            self.assertEqual(process.call_count, 2)
+            process.assert_called_with(state, config, None, 11, new)
+
 
 if __name__ == "__main__":
     unittest.main()
