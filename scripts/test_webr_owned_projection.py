@@ -77,6 +77,28 @@ class ProjectionTest(unittest.TestCase):
                 self.assertEqual(published.call_count, 1)
                 self.assertEqual(state["state"], "released")
 
+    def test_reader_proofs_hash_the_source_document_on_every_host(self):
+        item = {field: {} for field in protocol.NOTEBOOK_FIELDS}
+        item.update(title="Notebook", description="Example", data_meta={"editorial_locales": {"ko": {}}})
+        article = {**self.article, "rendered_sha256": protocol.sha(protocol.canonical(item))}
+        path = f"/webr/notebook/view/{article['uuid']}/"
+        origins = []
+
+        def request(origin, route, fields):
+            if route == "/webr/ajax_get_notebook_data/":
+                self.assertEqual(fields, {"notebook_id": article["uuid"], "source_only": "true"})
+                origins.append(origin)
+                return {"ok": True, "can_edit": False, "item": item}
+            self.assertEqual((origin, fields["txt_search"]), (protocol.ORIGINS[0], item["title"]))
+            return {"ok": True, "list": {"0": {"url": path, "title": item["title"]}}}
+
+        with patch.object(server, "request_json", side_effect=request):
+            server.check_readers(article)
+            self.assertEqual(origins, list(protocol.ORIGINS))
+            item["data_meta"] = {"editorial_locale": "ko"}
+            with self.assertRaisesRegex(server.Hold, "reader_document"):
+                server.check_readers(article)
+
     def test_interrupted_native_load_is_held_without_a_new_generation(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

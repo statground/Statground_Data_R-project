@@ -83,7 +83,8 @@ def request_json(origin, route, data):
 def check_readers(article):
     title = None
     for origin in ORIGINS:
-        value = request_json(origin, "/webr/ajax_get_notebook_data/", {"notebook_id": article["uuid"]})
+        value = request_json(origin, "/webr/ajax_get_notebook_data/",
+                             {"notebook_id": article["uuid"], "source_only": "true"})
         if (value.get("ok") is not True or value.get("can_edit") is not False
                 or sha(canonical({field: value["item"][field] for field in NOTEBOOK_FIELDS})) != article["rendered_sha256"]):
             raise Hold("reader_document")
