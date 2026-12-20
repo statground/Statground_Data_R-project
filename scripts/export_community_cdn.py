@@ -1418,6 +1418,7 @@ def add_r_project_conference_fallbacks(
 def apply_reviewed_workshop_covers(items: dict[str, dict[str, Any]]) -> None:
     path = Path(__file__).resolve().parents[1] / "config" / "webr_workshop_covers.json"
     revisions = json.loads(path.read_bytes())
+    apply_legacy_workshop_cover_pins(items, revisions["legacy_covers"])
     commit = revisions["asset_commit"]
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("workshop cover assets require a full CDN commit")
@@ -1435,6 +1436,23 @@ def apply_reviewed_workshop_covers(items: dict[str, dict[str, Any]]) -> None:
         ):
             # Detail payloads and the catalog share the same item dictionaries.
             item["cover_image_url"] = f"{base_url}/community/ko/workshop/cover/{uuid}-{digest[:12]}.webp"
+
+
+def apply_legacy_workshop_cover_pins(items: dict[str, dict[str, Any]], legacy: dict[str, Any]) -> None:
+    # These two immutable files were verified against the bytes already used by the public workshops.
+    commit = legacy["asset_commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("legacy Workshop covers require a full CDN commit")
+    base = "https://cdn.jsdelivr.net/gh/statground/web-R_CDN"
+    for uuid, cover in legacy["items"].items():
+        path = cover["path"]
+        if (not UUID_RE.fullmatch(uuid) or not SHA256_RE.fullmatch(cover["sha256"])
+                or not re.fullmatch(r"images/banner/[a-zA-Z0-9_-]+\.(?:png|jpg)", path)):
+            raise ValueError("invalid legacy Workshop cover identity, path or digest")
+        item = items.get(uuid)
+        if (item and item["uuid"] == uuid and item["slug"] == cover["slug"]
+                and item["active"] is True and item["cover_image_url"] == f"{base}@master/{path}"):
+            item["cover_image_url"] = f"{base}@{commit}/{path}"
 
 
 def event_date_range_from_text(value: str) -> tuple[str, str]:

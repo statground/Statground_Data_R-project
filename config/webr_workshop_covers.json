@@ -2,6 +2,21 @@
   "review_head": "987d102a7c7002a9d71c335e07bd454f95ab9100",
   "testgo_receipt_sha256": "a40f67f9fb672937b0fc1feacad3a2a5f338b5fd7f73e310d63332d36b692ffc",
   "asset_commit": "d1bac180cc432db303c8634d3231e8db2bd82327",
+  "legacy_covers": {
+    "asset_commit": "8bfc72fc6773ccd8476a0dc2bd873d9aec936ef5",
+    "items": {
+      "f1e1df1b-8b78-4200-8c66-9cc1e1aee901": {
+        "slug": "propensity-score-2024",
+        "path": "images/banner/event_20240127.png",
+        "sha256": "df9504c72686321e83a1ab9252eaddb4fbd8fecb0e9d1dfc90f19e5c27dc14b2"
+      },
+      "1a2dcd2a-5a51-4e9f-9c6a-5ea1e2a92f01": {
+        "slug": "survival-analysis-r",
+        "path": "images/banner/476312889_646268311305865_3227690763991547991_n.jpg",
+        "sha256": "bc27d419b4dbe56fbb06c37e4c335d385552555e2678e3abdb782c46e7ee241e"
+      }
+    }
+  },
   "covers": {
     "rconf-dsc-2005": {
       "source_id": "official:r:conferences",

@@ -32,6 +32,7 @@ from export_community_cdn import (
     verify_candidate_evidence,
     workshop_event_item,
     workshop_event_sql,
+    workshop_catalog_item,
     workshop_export_proof,
 )
 
@@ -79,6 +80,43 @@ class CommunityCDNExportTest(unittest.TestCase):
         self.assertEqual(items["rconf-user-2027"]["cover_image_url"], "")
         self.assertEqual(set(items), original_ids)
 
+    def test_pin_legacy_workshop_covers_only_for_the_same_live_records(self):
+        base = "https://cdn.jsdelivr.net/gh/statground/web-R_CDN"
+        commit = "8bfc72fc6773ccd8476a0dc2bd873d9aec936ef5"
+        cases = {
+            "f1e1df1b-8b78-4200-8c66-9cc1e1aee901": ("propensity-score-2024", "event_20240127.png"),
+            "1a2dcd2a-5a51-4e9f-9c6a-5ea1e2a92f01": (
+                "survival-analysis-r", "476312889_646268311305865_3227690763991547991_n.jpg",
+            ),
+        }
+        items = {
+            uid: workshop_catalog_item({
+                "uuid": uid, "slug": slug, "active": True, "title": "Existing title",
+                "starts_at": "2024-01-27 10:00:00", "updated_at": "2024-01-29 00:00:00",
+                "cover_image_url": f"{base}@master/images/banner/{filename}",
+            }, "ko")
+            for uid, (slug, filename) in cases.items()
+        }
+        first, second = cases
+        unrelated = "ec669cdb-0397-4bcd-9235-2885ebec6531"
+        items[unrelated] = {**items[first], "uuid": unrelated}
+        expected = {
+            **{uid: {**items[uid], "cover_image_url": f"{base}@{commit}/images/banner/{filename}"}
+               for uid, (_, filename) in cases.items()},
+            unrelated: dict(items[unrelated]),
+        }
+        apply_reviewed_workshop_covers(items)
+        apply_reviewed_workshop_covers(items)
+        self.assertEqual(items, expected)
+
+        candidates = {
+            first: {**items[first], "slug": "new-slug",
+                    "cover_image_url": f"{base}@master/images/banner/{cases[first][1]}"},
+            second: {**items[second], "cover_image_url": "https://example.org/newly-approved.png"},
+        }
+        unchanged = {uid: dict(item) for uid, item in candidates.items()}
+        apply_reviewed_workshop_covers(candidates)
+        self.assertEqual(candidates, unchanged)
 
     def test_notebook_display_is_complete_and_bound_to_the_admitted_source(self) -> None:
         from r_ecosystem_locales import SUPPORTED_LANGUAGES
