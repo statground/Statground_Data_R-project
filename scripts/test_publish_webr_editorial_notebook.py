@@ -1,5 +1,6 @@
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -80,6 +81,80 @@ class EditorialPublicationTest(unittest.TestCase):
                 publisher.check_owned_proof({**request, "published_at": "2026-12-16T09:29:00+09:00"}, slug, proof)
             with self.assertRaisesRegex(ValueError, "manifest differs"):
                 publisher.check_owned_manifest({**request, "job_id": "f" * 64}, encoded_manifest)
+            locale_request = {**request, "operation": publisher.LOCALE_OPERATION,
+                              publisher.LOCALE_BASE: "c" * 64, publisher.PREVIOUS_LOCALES: "d" * 64,
+                              "original_head": "e" * 40, "review_ref": "refs/heads/codex/localized-example"}
+            unsigned = {**payload, "request": locale_request}
+            locale_proof = {**unsigned, "signature": key.sign(publisher.encode(unsigned).encode()).hex()}
+            publisher.check_owned_proof(locale_request, slug, locale_proof)
+            with self.assertRaisesRegex(ValueError, "differs from approved"):
+                publisher.check_owned_proof({**locale_request, "original_head": "f" * 40}, slug, locale_proof)
+
+    def locale_fixture(self):
+        original = publisher.OWNED_REQUEST
+        published = datetime.fromisoformat(original["published_at"])
+        document = {field: [] for field in publisher.FIELDS[:-1]}
+        document.update(title="Notebook", description="Details", data_meta={"version": "split-v1"})
+        current = publisher.native_row(original, document, published)
+        current["revision_sha256"] = "a" * 64
+        request = {**original, "schema": publisher.OWNED_SCHEMA, "job_id": "b" * 64,
+                   "operation": publisher.LOCALE_OPERATION, "commit": "c" * 40,
+                   "original_head": original["commit"], "review_ref": "refs/heads/codex/localized-example",
+                   publisher.LOCALE_BASE: publisher.notebook_source_sha256(current),
+                   publisher.PREVIOUS_LOCALES: publisher.notebook_locales_sha256(current)}
+        document["data_meta"]["editorial_locales"] = {
+            "schema": publisher.LOCALE_SCHEMA, "source_language": "ko", "source_sha256": "d" * 64,
+            "variants": {language: {"title": language} for language in publisher.SUPPORTED_LANGUAGES},
+        }
+        return current, publisher.native_row(request, document, published), request
+
+    def test_signed_locale_revision_is_verified_and_appended_once_on_existing_id(self):
+        current, localized, _ = self.locale_fixture()
+        revised = {**current, "data_meta": localized["data_meta"]}
+        with (patch.object(publisher, "current_revision", side_effect=[None, current, current, revised, revised]),
+              patch.object(publisher, "require_testgo") as testgo,
+              patch.object(publisher, "append_locale_revision") as append,
+              patch.object(publisher, "insert_json_each_row") as insert):
+            with self.assertRaisesRegex(ValueError, "existing active Notebook"):
+                publisher.register({}, localized, True)
+            self.assertEqual(publisher.register({}, localized, False), "ready_to_localize")
+            testgo.assert_not_called()
+            append.assert_not_called()
+            self.assertEqual(publisher.register({}, localized, True), "registered")
+            self.assertEqual(publisher.register({}, localized, True), "already_registered")
+            testgo.assert_called_once_with(localized)
+            append.assert_called_once_with({}, localized, current)
+            insert.assert_not_called()
+
+    def test_locale_revision_refuses_changed_source_timestamp_or_locale_parent(self):
+        current, localized, _ = self.locale_fixture()
+        newer = json.loads(localized["data_meta"])
+        newer["editorial_locales"]["variants"]["en"]["title"] = "Newer accepted version"
+        cases = [({**current, "data_rcode_result": '[{"id":1}]'}, "existing active Notebook"),
+                 ({**current, "created_at": "2026-12-14 10:00:00.000"}, "publication identity differs"),
+                 ({**current, "data_meta": publisher.encode(newer)}, "older Notebook revision")]
+        with patch.object(publisher, "append_locale_revision") as append:
+            for source, message in cases:
+                with patch.object(publisher, "current_revision", return_value=source):
+                    with self.assertRaisesRegex(ValueError, message):
+                        publisher.register({}, localized, True, test_verified=True)
+            append.assert_not_called()
+
+    def test_locale_request_binds_original_pull_head_and_separate_review_branch(self):
+        _, _, request = self.locale_fixture()
+        original_ref = f"refs/pull/{request['pr']}/head"
+        review_ref = request["review_ref"]
+        response = f"{request['original_head']}\t{original_ref}\n{request['commit']}\t{review_ref}\n"
+        self.assertEqual(publisher.owned_request_path(publisher.OWNED_REQUEST),
+                         publisher.OWNED_REQUESTS + request["id"] + ".json")
+        self.assertEqual(publisher.owned_request_path(request),
+                         publisher.OWNED_LOCALE_REQUESTS + request["id"] + ".json")
+        with patch.object(publisher, "git", return_value=response.encode()) as git:
+            publisher.require_owned_source_refs(Path("/fixture"), request)
+            git.assert_called_once_with(Path("/fixture"), "ls-remote", "origin", original_ref, review_ref)
+            git.return_value = response.replace(request["commit"], "e" * 40).encode()
+            with self.assertRaisesRegex(ValueError, "source identity changed"):
+                publisher.require_owned_source_refs(Path("/fixture"), request)
 
     def test_signed_test_review_is_not_replayed_before_registration(self):
         row = {"uuid": "approved"}
