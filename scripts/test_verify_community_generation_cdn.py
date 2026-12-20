@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -172,6 +173,84 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
             'schema': WORKSHOP_MANIFEST_SCHEMA, 'language': 'ko', 'generated_at': '2026-10-07T00:00:00Z',
             'catalog_token': proof['catalog_token'], 'items': self.items,
         })
+
+    def add_editions(self, uid: str) -> None:
+        from community_workshop_editions import workshop_edition_source
+        from r_ecosystem_locales import SUPPORTED_LANGUAGES
+
+        item = self.items[uid]
+        item['editions'] = {
+            'source_sha256': workshop_edition_source(item),
+            'variants': {language: {
+                'title': f'{language} title', 'summary': f'{language} summary',
+                'description': f'<p>{language} body <a href="https://www.r-project.org/">R</a></p>',
+            } for language in SUPPORTED_LANGUAGES},
+        }
+
+    def test_workshop_vetted_editions_survive_a_new_export_only_for_unchanged_sources(self):
+        from community_workshop_editions import retain_workshop_editions
+
+        kept, changed, removed = list(self.items)[:3]
+        for uid in (kept, changed, removed):
+            self.add_editions(uid)
+        self.write_catalog()
+        verifier.workshop_inventory(self.root, self.key, self.base)
+
+        def git(*args):
+            return subprocess.check_output(['git', '-C', self.root, *args], stderr=subprocess.PIPE, text=True).strip()
+
+        git('init', '-q')
+        git('remote', 'add', 'origin', 'https://github.com/statground/web-r_CDN2_community')
+        git('add', 'community')
+        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Active workshop parent')
+        revision = git('rev-parse', 'HEAD')
+        parent = {'complete': True, 'cdn_base_url': f'https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{revision}'}
+        (self.root / 'community/ko/workshop/index.json').write_text('uncommitted replacement')
+
+        held = self.items[kept]['editions']
+        current = {uid: {key: value for key, value in item.items() if key != 'editions'}
+                   for uid, item in self.items.items()}
+        current[kept]['updated_at'] = '2026-12-21T00:00:00Z'
+        current[changed]['description'] = 'New source text'
+        current[removed]['active'] = False
+        original_fields = {uid: row.copy() for uid, row in current.items()}
+
+        report = retain_workshop_editions(self.root, self.key, parent, current)
+
+        self.assertEqual(report, {'workshop_edition_retained_count': 1,
+                                  'workshop_edition_changed_count': 1,
+                                  'workshop_edition_removed_count': 1})
+        self.assertEqual(current[kept].pop('editions'), held)
+        self.assertEqual(current, original_fields)
+        current[kept]['editions'] = held
+        self.items = current
+        self.write_catalog()
+        _, count = verifier.workshop_inventory(self.root, self.key, self.base)
+        self.assertEqual(count, len(original_fields))
+
+    def test_workshop_verifier_rejects_incomplete_or_mismatched_editions(self):
+        from export_community_cdn import WORKSHOP_CONTENT_SCHEMA
+
+        identity = next(iter(self.items))
+        for change in ('missing language', 'source changed', 'unreviewed attributes', 'different detail'):
+            with self.subTest(change=change):
+                item = self.items[identity]
+                item.pop('description', None)
+                self.add_editions(identity)
+                variants = item['editions']['variants']
+                if change == 'missing language':
+                    variants.pop('ja')
+                elif change == 'source changed':
+                    item['description'] = 'Updated original'
+                elif change == 'unreviewed attributes':
+                    variants['ja']['description'] = '<p class="unexpected">Title</p>'
+                self.write_catalog()
+                if change == 'different detail':
+                    self.write_document(item['path'], {'schema': WORKSHOP_CONTENT_SCHEMA,
+                                                        'workshop': {**item, 'editions': {}},
+                                                        'posts': self.posts[identity]}, identity)
+                with self.assertRaisesRegex(ValueError, 'Workshop edition|Workshop detail'):
+                    verifier.workshop_inventory(self.root, self.key, self.base)
 
     def refresh_remote(self) -> None:
         self.remote = {self.base + '/' + path.relative_to(self.root).as_posix(): path.read_bytes()
