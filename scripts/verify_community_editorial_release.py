@@ -24,7 +24,8 @@ from qualify_webr_community_locales import COMMIT, LOCALES, PUBLIC_ORIGINS, REPO
 from webr_community_publication_fallback import FallbackError, require_live_locale_parent
 
 
-VERIFIER_COMMIT = "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"
+VERIFIER_COMMIT = "6b12c8793c8500ba2cdc5378404df70a30169929"
+RECORDED_VERIFIER_COMMITS = frozenset({VERIFIER_COMMIT, "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"})
 TOOLS = ("verify_testgo.py", "inventory.py", "prepare.py")
 PLAN = "editorial-readback-plan.json"
 SCHEMA = "webr.r-community.editorial-postflight.v1"
@@ -201,15 +202,18 @@ def release_identity(receipt, plan):
 def signed_publication_operands(argv, plan):
     allowed = {"--generation", "--cdn-proof", "--cdn-base-url", "--reader-inventory",
                "--reader-timeout-seconds", "--clickhouse-client"}
+    parent_option = "--expected-parent-authority-sha256"
     if not argv or argv[0] != "publish" or len(argv) % 2 != 1:
         raise Blocked("community_publication_operands")
     options = {}
     for option, value in zip(argv[1::2], argv[2::2]):
         if option == "--endpoint":
             continue
-        if option in options or option not in allowed:
+        if option in options or option not in allowed | {parent_option}:
             raise Blocked("community_publication_operands")
         options[option] = value
+    if parent_option in options and options.pop(parent_option) != plan["staging"]["parent_authority"]:
+        raise Blocked("community_prelease_parent_changed")
     cdn = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{plan['cdn_commit']}"
     if set(options) != allowed or options["--generation"] != plan["generation"] or options["--cdn-base-url"] != cdn:
         raise Blocked("community_publication_operands")
@@ -367,7 +371,8 @@ def verify_checkpoint(checkpoint, incoming=None):
         checkpoint_data, checksum = read_record(request_path)
         plan, release = checkpoint_data["plan"], checkpoint_data["release"]
         transition = nonzero_uuid(release["transition_id"])
-        if root.name != transition or plan["schema"] != SCHEMA or plan["verifier_commit"] != VERIFIER_COMMIT:
+        if (root.name != transition or plan["schema"] != SCHEMA
+                or plan["verifier_commit"] not in RECORDED_VERIFIER_COMMITS):
             raise Blocked("community_postflight_checkpoint")
         if incoming is not None and (plan, release) != (incoming["plan"], incoming["release"]):
             raise Blocked("community_postflight_transition_conflict")

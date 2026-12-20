@@ -189,6 +189,23 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
         publish.assert_not_called()
 
+    def test_signed_publication_checks_the_parent_from_the_regular_workflow(self):
+        self.signed_prepared()
+        plan, _ = postflight.read_record(self.runtime / postflight.PLAN)
+        parent = plan["staging"]["parent_authority"]
+        option = "--expected-parent-authority-sha256"
+        argv = self.publish_args()
+        publish = Mock(side_effect=lambda: print(json.dumps(self.receipt)) or 0)
+        with self.assertRaisesRegex(Blocked, "prelease_parent_changed"):
+            postflight.run_signed_publication(self.runtime, argv + [option, "0" * 64], publish)
+        with self.assertRaisesRegex(Blocked, "publication_operands"):
+            postflight.run_signed_publication(self.runtime, argv + [option, parent, option, parent], publish)
+        self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
+        publish.assert_not_called()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(postflight.run_signed_publication(self.runtime, argv + [option, parent], publish), 0)
+        publish.assert_called_once_with()
+
     def test_rebuilding_generation_for_same_signed_inputs_cannot_publish_twice(self):
         self.signed_prepared()
 
