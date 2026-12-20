@@ -5,7 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 
-from webr_community_publication_checkpoint import CheckpointError, main as checkpoint, verify_preflight, verify_release
+from export_community_cdn import GENERATION_PROOF_SCHEMA, generation_export_result, go_canonical_json_bytes
+from owned_publication import digest
+from webr_community_publication_checkpoint import (
+    CheckpointError, main as checkpoint, verify_export, verify_preflight, verify_release,
+)
 
 
 GENERATION = "2026-12-21 03:37:09.000001"
@@ -14,6 +18,21 @@ UUID = "01234567-0123-4567-8123-456789abcdef"
 
 
 class CheckpointTest(TestCase):
+    def test_export_binds_exact_parent_and_complete_workshop(self):
+        proof = {"schema": GENERATION_PROOF_SCHEMA, "generation": GENERATION, "complete": True,
+                 "item_count": 1, "identity_hash": "a" * 64, "content_hash": "b" * 64}
+        parent_sha = digest(go_canonical_json_bytes(PARENT))
+        report = {**generation_export_result(proof), "export_deferred": False,
+                  "locale_parent_generation": PARENT["generation"], "locale_parent_authority": parent_sha,
+                  "workshop_complete": True, "workshop_item_count": 1, "workshop_post_count": 1,
+                  "workshop_export": 1, "workshop_identity_hash": "c" * 64,
+                  "workshop_content_hash": "d" * 64, "workshop_catalog_token": "d" * 64}
+        self.assertEqual(parent_sha, verify_export(GENERATION, PARENT, report, proof)["parent_authority_sha256"])
+        with self.assertRaisesRegex(CheckpointError, "export_parent_changed"):
+            verify_export(GENERATION, {**PARENT, "fence_token": 1}, report, proof)
+        with self.assertRaisesRegex(CheckpointError, "workshop_export"):
+            verify_export(GENERATION, PARENT, {**report, "workshop_post_count": 0}, proof)
+
     def test_preflight_binds_candidate_and_current_generation(self):
         record = {"status": "preflight_pass", "generation": GENERATION,
                   "current_generation": PARENT["generation"], "reader_count": 2}

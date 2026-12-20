@@ -109,7 +109,7 @@ MONTH_LOOKUP = {
 }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", default=".env", help="web_r_go .env path")
     parser.add_argument("--cdn-root", help="web-r_CDN2_community checkout path")
@@ -133,7 +133,7 @@ def main() -> int:
     parser.add_argument("--owner-candidate", nargs=3, metavar=("STATE", "RECEIPT_KEY", "JOB_ID"),
                         help="read the signed handoff for one applied isolated owner job")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     language = normalize_language(args.language)
     # Every selected community generation, digest, notebook, and workshop row

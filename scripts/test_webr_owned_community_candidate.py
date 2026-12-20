@@ -17,10 +17,11 @@ from unittest.mock import Mock, patch
 
 from export_community_cdn import GENERATION_ROW_FIELDS, derive_key, main as export_cdn
 from owned_publication import Blocked, Conflict, Jobs
+from owned_publication_workers import git, source_file
 from verify_community_generation_cdn import decrypt_document
 from webr_owned_community_admission import admit, captured_candidate, main as admit_cli
 from webr_owned_community_candidate import candidate_directory, require_isolated_network, resume_candidate, store_candidate
-from webr_community_publication_checkpoint import CheckpointError, verify_export
+from webr_owned_community_export import CDN_ORIGIN, EXPORT_REF, prepare_export
 
 
 SOURCE = "a" * 40
@@ -46,6 +47,13 @@ class CandidateStoreTest(TestCase):
         root = Path(temporary.name)
         self.jobs = Jobs(root / "state", native_admission=True)
         self.publisher, self.loader_module = SQL["publisher"], SQL["module"]
+        self.cdn_root = root / "cdn"
+        self.cdn_root.mkdir(mode=0o700)
+        git(self.cdn_root, "init", "--initial-branch=main")
+        git(self.cdn_root, "remote", "add", "origin", CDN_ORIGIN)
+        git(self.cdn_root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-m", "Fixture parent")
+        self.parent_revision = git(self.cdn_root, "rev-parse", "HEAD").decode().strip()
+        parent_url = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{self.parent_revision}"
         source = SQL["source_row"](source="rcommunity", category_url="rcommunity",
                                    identity="rcommunity\x00stable", url="/community/read/example/")
 
@@ -53,6 +61,8 @@ class CandidateStoreTest(TestCase):
 
         class FixtureClient(SQL["FakeClient"]):
             def query(self, endpoint, sql, params=None):
+                if sql == SQL["publisher"].CURRENT_PUBLICATION_SQL:
+                    return [{**row, "cdn_base_url": parent_url} for row in super().query(endpoint, sql, params)]
                 if sql == SQL["publisher"].EVIDENCE_SQL and endpoint not in self.proof_rows:
                     return []
                 if sql == SQL["module"].CURRENT_SNAPSHOT_SQL and endpoint in self.snapshot_rows:
@@ -77,6 +87,7 @@ class CandidateStoreTest(TestCase):
         self.evidence = {
             "scope": "native-isolated-test", "candidate_plan": plan,
             "parent_authority_sha256": self.publisher.canonical_json_hash(parent),
+            "parent_cdn_base_url": parent_url,
         }
         selected = next(row for row in self.candidate.rows if row["uuid"] == source["uuid"])
         row = {name: selected[name] for name in GENERATION_ROW_FIELDS
@@ -111,12 +122,13 @@ class CandidateStoreTest(TestCase):
             self.assertEqual(set(self.publisher.ENDPOINT_NAMES), {c[1] for c in inserts if c[2] == table})
 
         root = candidate_directory(self.jobs, first)
-        cdn_root = root.parent.parent / "cdn"
-        cdn_root.mkdir(mode=0o700)
+        cdn_root = self.cdn_root
         key_path = self.jobs.root / "receipt.key"
         key_path.write_bytes(KEY)
         key_path.chmod(0o600)
-        output = StringIO()
+        env_file = self.jobs.root / "content.env"
+        env_file.write_text("R_ECOSYSTEM_CONTENT_KEY=test-content-key\n")
+        env_file.chmod(0o600)
         parent_hash = self.evidence["parent_authority_sha256"]
         export_argv = [
             "export_community_cdn.py", "--cdn-root", str(cdn_root),
@@ -128,33 +140,39 @@ class CandidateStoreTest(TestCase):
             "community_workshop_post": [{"external_id": "fixture", "title": "useR! 2026 update",
                                          "canonical_url": "https://example.org/user2026/"}],
         }
-        with (patch.object(sys, "argv", export_argv), redirect_stdout(output),
-              patch("export_community_cdn.load_env", return_value={"R_ECOSYSTEM_CONTENT_KEY": "test-content-key"}),
+        with (patch.dict(os.environ, {"R_ECOSYSTEM_CONTENT_KEY": "test-content-key"}),
               patch("export_community_cdn.fetch_json_rows",
                     side_effect=lambda env, sql, query_name: workshop_rows.get(query_name, [])) as fetch,
               patch("community_workshop_cdn.live_covers", return_value=(parent_hash, {})) as covers,
               patch("community_locale_cdn.retained_locale_documents", return_value=({}, {}, {}))):
-            self.assertEqual(0, export_cdn())
+            exported = prepare_export(self.jobs.root, key_path, first["job_id"], cdn_root, env_file)
+        self.assertTrue(exported["created"])
         self.assertEqual({"community_workshop", "community_workshop_event", "community_workshop_post"},
                          {call.kwargs["query_name"] for call in fetch.call_args_list})
         self.assertEqual(2, covers.call_count)
-        self.assertEqual(parent_hash, json.loads(output.getvalue())["locale_parent_authority"])
+        self.assertEqual(parent_hash, exported["parent_authority_sha256"])
+        revision = exported["cdn_commit"]
+        self.assertEqual(self.parent_revision, git(cdn_root, "rev-parse", "HEAD").decode().strip())
+        self.assertEqual(b"", git(cdn_root, "status", "--porcelain"))
+        self.assertEqual(revision, git(cdn_root, "rev-parse", EXPORT_REF + first["job_id"]).decode().strip())
+        with patch("webr_owned_community_export.build_export", side_effect=AssertionError("unexpected rebuild")):
+            replay = prepare_export(self.jobs.root, key_path, first["job_id"], cdn_root, env_file.with_name("missing.env"))
+            restored = cdn_root.with_name("cdn-restored")
+            git(cdn_root, "clone", "--shared", "--", str(cdn_root), str(restored))
+            restored.chmod(0o700)
+            git(restored, "remote", "set-url", "origin", CDN_ORIGIN)
+            self.assertEqual(b"", git(restored, "for-each-ref", EXPORT_REF + first["job_id"]))
+            self.assertEqual(replay, prepare_export(self.jobs.root, key_path, first["job_id"], restored, env_file))
+            self.assertEqual(revision, git(restored, "rev-parse", EXPORT_REF + first["job_id"]).decode().strip())
+        self.assertEqual({**exported, "created": False}, replay)
         index = "community/ko/index.json"
-        manifest = json.loads(decrypt_document((cdn_root / index).read_bytes(), derive_key("test-content-key"),
+        manifest = json.loads(decrypt_document(source_file(cdn_root, revision, index), derive_key("test-content-key"),
                                                index, "ko", 64 << 10))
         self.assertEqual(self.candidate.generation, manifest["generation"])
         self.assertEqual({self.source["uuid"]}, manifest["items"].keys())
-        proof = json.loads((cdn_root / "community/ko/generation-proof.json").read_bytes())
+        proof = json.loads(source_file(cdn_root, revision, "community/ko/generation-proof.json"))
         self.assertEqual(self.evidence["candidate_plan"]["cdn_item_count"], proof["item_count"])
-        parent = json.loads((root / "locale-parent.json").read_bytes())
-        report = json.loads(output.getvalue())
-        checkpoint = verify_export(self.candidate.generation, parent, report, proof)
-        self.assertEqual(parent_hash, checkpoint["parent_authority_sha256"])
-        self.assertEqual(1, checkpoint["generation_item_count"])
-        with self.assertRaisesRegex(CheckpointError, "export_parent_changed"):
-            verify_export(self.candidate.generation, {**parent, "fence_token": 0}, report, proof)
-        with self.assertRaisesRegex(CheckpointError, "workshop_export"):
-            verify_export(self.candidate.generation, parent, {**report, "workshop_post_count": 0}, proof)
+        self.assertEqual(1, exported["generation_item_count"])
         with (root / "candidate-public-rows.jsonl").open("ab") as changed:
             changed.write(b"\n")
         with (patch.object(sys, "argv", export_argv),
