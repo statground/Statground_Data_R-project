@@ -1584,43 +1584,10 @@ jobs:
             --generation-rows-file "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl" \
             "${editorial_gate[@]}" --locale-parent "$parent" \
             > "$COMMUNITY_RUNTIME_DIR/community-export.json"
-          python - <<'PY'
-          import json
-          import os
-          import re
-          from pathlib import Path
-
-          generation = os.environ["GENERATION"]
-          report = json.loads((Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "community-export.json").read_text(encoding="utf-8"))
-          proof = json.loads(Path("web-r_CDN2_community/community/ko/generation-proof.json").read_text(encoding="utf-8"))
-          hashes = re.compile(r"[0-9a-f]{64}")
-          if report.get("export_deferred") or report.get("generation") != generation or report.get("generation_complete") is not True:
-              raise SystemExit("community export did not complete the exact loader generation")
-          if "editorial_handoff_status" in report:
-              status = report["editorial_handoff_status"]
-              if status not in {"selected", "parent_changed"}:
-                  raise SystemExit("community editorial handoff state is invalid")
-              print("Community editorial handoff " + status)
-          if (
-              report.get("workshop_complete") is not True
-              or int(report.get("workshop_item_count") or 0) <= 0
-              or int(report.get("workshop_post_count") or 0) <= 0
-              or int(report.get("workshop_export") or 0) != int(report.get("workshop_item_count") or 0)
-              or not hashes.fullmatch(str(report.get("workshop_identity_hash") or ""))
-              or not hashes.fullmatch(str(report.get("workshop_content_hash") or ""))
-              or report.get("workshop_catalog_token") != report.get("workshop_content_hash")
-          ):
-              raise SystemExit("workshop export is incomplete")
-          if (
-              proof.get("schema") != "web-r.community.generation-proof.v2"
-              or proof.get("generation") != generation
-              or proof.get("complete") is not True
-              or int(proof.get("item_count") or 0) <= 0
-              or not hashes.fullmatch(str(proof.get("identity_hash") or ""))
-              or not hashes.fullmatch(str(proof.get("content_hash") or ""))
-          ):
-              raise SystemExit("community generation proof is incomplete")
-          PY
+          python scripts/webr_community_publication_checkpoint.py export \
+            --generation "$GENERATION" --parent "$parent" \
+            --report "$COMMUNITY_RUNTIME_DIR/community-export.json" \
+            --proof web-r_CDN2_community/community/ko/generation-proof.json
 
       - name: Commit and push exact Web-R community generation
         if: steps.publication_admission.outputs.publish == 'true'
@@ -1690,20 +1657,10 @@ jobs:
             --reader-inventory "$COMMUNITY_RUNTIME_DIR/reader-inventory.json" \
             --clickhouse-client "$client" "${endpoints[@]}" \
             > "$COMMUNITY_RUNTIME_DIR/publisher-preflight.json"
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          receipt = json.loads((Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "publisher-preflight.json").read_text(encoding="utf-8"))
-          if receipt.get("status") != "preflight_pass" or int(receipt.get("reader_count") or 0) <= 0:
-              raise SystemExit("community publisher preflight receipt is incomplete")
-          if receipt.get("current_generation") is None:
-              raise SystemExit("bootstrap_required: dispatch R Project Community Bootstrap")
-          parent = Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "locale-parent.json"
-          if parent.exists() and receipt["current_generation"] != json.loads(parent.read_bytes())["generation"]:
-              raise SystemExit("the active Community locale parent changed during staging")
-          PY
+          python scripts/webr_community_publication_checkpoint.py preflight \
+            --generation "${{ steps.community_loader.outputs.generation }}" \
+            --parent "$COMMUNITY_RUNTIME_DIR/locale-parent.json" \
+            --receipt "$COMMUNITY_RUNTIME_DIR/publisher-preflight.json"
 
       - name: Publish and reopen exact application readers
         if: steps.publication_admission.outputs.publish == 'true'
@@ -1728,33 +1685,9 @@ jobs:
             --reader-timeout-seconds 90 \
             --clickhouse-client "$client" "${endpoints[@]}" \
             > "$COMMUNITY_RUNTIME_DIR/community-publish-receipt.json"
-          python - <<'PY'
-          import json
-          import os
-          import uuid
-          from pathlib import Path
-
-          receipt = json.loads((Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "community-publish-receipt.json").read_text(encoding="utf-8"))
-          expected_generation = "${{ steps.community_loader.outputs.generation }}"
-          if (
-              receipt.get("status") not in {"released", "already_released"}
-              or receipt.get("generation") != expected_generation
-              or int(receipt.get("reader_count") or 0) <= 0
-              or receipt.get("withdrawal_ack") is not True
-              or int(receipt.get("fence_token") or 0) <= 0
-          ):
-              raise SystemExit("community publication receipt is incomplete")
-          for key in ("transition_id", "ack_uuid"):
-              value = uuid.UUID(str(receipt.get(key) or ""))
-              if value.int == 0 or str(value) != receipt[key]:
-                  raise SystemExit(f"community publication receipt has invalid {key}")
-          if receipt["status"] == "released":
-              for key in ("marker_id", "pointer_id"):
-                  value = uuid.UUID(str(receipt.get(key) or ""))
-                  if value.int == 0 or str(value) != receipt[key]:
-                      raise SystemExit(f"community publication receipt has invalid {key}")
-          print(json.dumps(receipt, sort_keys=True))
-          PY
+          python scripts/webr_community_publication_checkpoint.py release \
+            --generation "${{ steps.community_loader.outputs.generation }}" \
+            --receipt "$COMMUNITY_RUNTIME_DIR/community-publish-receipt.json"
 
       - name: Always remove community publication secrets
         if: always()

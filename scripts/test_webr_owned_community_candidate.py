@@ -20,6 +20,7 @@ from owned_publication import Blocked, Conflict, Jobs
 from verify_community_generation_cdn import decrypt_document
 from webr_owned_community_admission import admit, captured_candidate, main as admit_cli
 from webr_owned_community_candidate import candidate_directory, require_isolated_network, resume_candidate, store_candidate
+from webr_community_publication_checkpoint import CheckpointError, verify_export
 
 
 SOURCE = "a" * 40
@@ -145,6 +146,15 @@ class CandidateStoreTest(TestCase):
         self.assertEqual({self.source["uuid"]}, manifest["items"].keys())
         proof = json.loads((cdn_root / "community/ko/generation-proof.json").read_bytes())
         self.assertEqual(self.evidence["candidate_plan"]["cdn_item_count"], proof["item_count"])
+        parent = json.loads((root / "locale-parent.json").read_bytes())
+        report = json.loads(output.getvalue())
+        checkpoint = verify_export(self.candidate.generation, parent, report, proof)
+        self.assertEqual(parent_hash, checkpoint["parent_authority_sha256"])
+        self.assertEqual(1, checkpoint["generation_item_count"])
+        with self.assertRaisesRegex(CheckpointError, "export_parent_changed"):
+            verify_export(self.candidate.generation, {**parent, "fence_token": 0}, report, proof)
+        with self.assertRaisesRegex(CheckpointError, "workshop_export"):
+            verify_export(self.candidate.generation, parent, {**report, "workshop_post_count": 0}, proof)
         with (root / "candidate-public-rows.jsonl").open("ab") as changed:
             changed.write(b"\n")
         with (patch.object(sys, "argv", export_argv),
