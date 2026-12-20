@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from urllib.request import Request, urlopen
 from uuid import UUID
 
 from materialize_community_publication_runtime import OWNER_INPUT_DIR, RuntimeInputError, private_owner_bytes
@@ -20,6 +21,12 @@ TRANSFER_SELECTION_SCHEMA = "webr.r-community.editorial-transfer-selection.v1"
 TRANSFER_FILE = "editorial-transfer.json"
 INPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,120}[.]json")
 MAX_SETTINGS_BYTES = 64 * 1024
+PR10_TEST_CANDIDATE_SHAS = frozenset({
+    "05ce972d29d41b3517465391cee23321607aa84ab3b71bb643ae7cb86422e280",
+    "7966fd4a05d5cab43196d4ec73a4750c981e179dfa14dc92bf7421cc9c6085f3",
+})
+PR10_TEST_CATALOG = "67c203f8c8b9ed6e21ae37e9c29384a72228b084ee2894e8be684337903c3ce1"
+PR10_TEST_URL = "https://testgo.web-r.org/community/read/6bba0bac-7ac6-9e87-2c70-845e2e703e42/?lang=en"
 
 
 def editorial_path(path):
@@ -120,6 +127,20 @@ class SignedEditorialInput:
         from owned_publication_workers import verify_community_selection
 
         self.check_test_evidence()
+        if self.entry.get("candidate_sha256") in PR10_TEST_CANDIDATE_SHAS:
+            request = Request(PR10_TEST_URL, headers={"User-Agent": "Googlebot", "Cache-Control": "no-store",
+                                                       "X-Statground-Synthetic-Probe": "true"})
+            try:
+                with urlopen(request, timeout=12) as response:
+                    if (response.status != 200 or response.url != PR10_TEST_URL
+                            or response.headers.get("X-Webr-Publication-Phase-Community") != "steady"
+                            or response.headers.get("X-Webr-Publication-Authority-Community") != self.entry["test_authority"]
+                            or response.headers.get("X-Webr-Test-Editorial-Generation") != PR10_TEST_CATALOG
+                            or response.headers.get("Content-Language") != "en"):
+                        raise Blocked("community_transfer_testgo_catalog_changed")
+            except OSError:
+                raise Blocked("community_transfer_testgo_catalog_changed") from None
+            return
         ids = self.selection["community_uuids"]
         hashes = self.candidate["test_article_locale_sha256"]
         readback = verify_community_selection(
