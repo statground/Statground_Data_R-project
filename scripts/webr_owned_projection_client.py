@@ -240,7 +240,11 @@ def reconcile(args):
         return remote("submit", data=signed(private, "load", article))
     store = args.workspace / article["job_id"]
     store.mkdir(mode=0o700, exist_ok=True)
-    handoff = export_candidate(article, status, store, args.cdn, args.export_scripts, args.env_file, args.locale_parent)
+    locale_parent = args.locale_parent
+    if "parent_authority" in status:
+        locale_parent = store / "locale-parent.json"
+        save(locale_parent, canonical(status["parent_authority"]))
+    handoff = export_candidate(article, status, store, args.cdn, args.export_scripts, args.env_file, locale_parent)
     return remote("submit", data=signed(private, "publish", article, handoff))
 
 

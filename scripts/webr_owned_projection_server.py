@@ -191,7 +191,28 @@ class Native:
         save(self.workspace / "loader-receipt.json", raw)
         return receipt
 
+    def current_parent(self, generation):
+        script = self.workspace / "read-parent.py"
+        save(script, b'''import json
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from webr_community_generation_publisher import Client, Endpoint, Publisher, ENDPOINT_NAMES
+
+runtime = Path(sys.argv[2])
+endpoints = [Endpoint(name, runtime / "endpoints" / f"{name}.xml") for name in ENDPOINT_NAMES]
+publisher = Publisher(Client(Path(sys.argv[3]), endpoints), endpoints)
+print(json.dumps(publisher.latest_state().authority()))
+''', owner=RUNNER)
+        authority = json.loads(self.execute(script, [str(self.sql), str(self.runtime), self.client],
+                                            "read_candidate_parent", 36))
+        if authority["generation"] != generation:
+            raise Hold("candidate_parent_changed")
+        return authority
+
     def export(self, article, receipt):
+        parent = self.current_parent(receipt["previous_generation"])
         rows = self.workspace / "candidate-public-rows.jsonl"
         if not rows.is_file():
             self.execute(self.source / "scripts/dump_community_generation_rows.py",
@@ -212,7 +233,7 @@ class Native:
         finally:
             os.close(descriptor)
         note(article, "candidate_loaded", generation=receipt["generation"],
-             loader_receipt_sha256=sha((output / "loader-receipt.json").read_bytes()))
+             loader_receipt_sha256=sha((output / "loader-receipt.json").read_bytes()), parent_authority=parent)
 
     def publish(self, article, handoff):
         generation = handoff["generation"]
@@ -311,8 +332,9 @@ def run_request(request):
                 and not (work / "loader-receipt.json").is_file()):
             note(article, "reconcile_required", stage=detail, generation=last["generation"])
         elif request["operation"] == "publish":
-            note(article, "candidate_loaded", stage=detail, generation=state["generation"],
-                 loader_receipt_sha256=state["loader_receipt_sha256"])
+            evidence = {name: state[name] for name in ("generation", "loader_receipt_sha256", "parent_authority")
+                        if name in state}
+            note(article, "candidate_loaded", stage=detail, **evidence)
         else:
             note(article, "queued", stage=detail)
 

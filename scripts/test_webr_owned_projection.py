@@ -168,10 +168,15 @@ class ProjectionTest(unittest.TestCase):
                 (root / filename).chmod(0o600)
             before = os.umask(0o077)
             try:
+                parent = {"generation": "2026-12-15 01:00:00.123456"}
                 with (patch.object(server, "ROOT", root),
                       patch.object(server, "REQUESTER", os.geteuid()),
-                      patch.object(server, "note")):
-                    candidate.export(self.article, {"generation": "2026-12-16 01:00:00.123456"})
+                      patch.object(server, "note") as note,
+                      patch.object(candidate, "current_parent", return_value=parent) as current):
+                    candidate.export(self.article, {"generation": "2026-12-16 01:00:00.123456",
+                                                   "previous_generation": parent["generation"]})
+                    current.assert_called_once_with(parent["generation"])
+                    self.assertEqual(note.call_args.kwargs["parent_authority"], parent)
             finally:
                 os.umask(before)
             directory = root / "outbox" / self.article["job_id"]
