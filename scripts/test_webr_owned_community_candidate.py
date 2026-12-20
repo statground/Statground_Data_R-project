@@ -111,15 +111,15 @@ class CandidateStoreTest(TestCase):
 
         root = candidate_directory(self.jobs, first)
         cdn_root = root.parent.parent / "cdn"
+        cdn_root.mkdir(mode=0o700)
+        key_path = self.jobs.root / "receipt.key"
+        key_path.write_bytes(KEY)
+        key_path.chmod(0o600)
         output = StringIO()
         parent_hash = self.evidence["parent_authority_sha256"]
         export_argv = [
             "export_community_cdn.py", "--cdn-root", str(cdn_root),
-            "--generation", self.candidate.generation,
-            "--candidate-receipt", str(root / "loader-receipt.json"),
-            "--candidate-projection", str(root / "candidate-cdn-projection.json"),
-            "--generation-rows-file", str(root / "candidate-public-rows.jsonl"),
-            "--locale-parent", str(root / "locale-parent.json"),
+            "--owner-candidate", str(self.jobs.root), str(key_path), first["job_id"],
         ]
         workshop_rows = {
             "community_workshop": [{"uuid": "rconf-user-2026", "slug": "rconf-user-2026",
@@ -147,6 +147,13 @@ class CandidateStoreTest(TestCase):
         self.assertEqual(self.evidence["candidate_plan"]["cdn_item_count"], proof["item_count"])
         with (root / "candidate-public-rows.jsonl").open("ab") as changed:
             changed.write(b"\n")
+        with (patch.object(sys, "argv", export_argv),
+              patch("export_community_cdn.fetch_json_rows") as fetch,
+              patch("export_community_cdn.write_json_atomic") as write,
+              self.assertRaisesRegex(SystemExit, "handoff_bytes_changed")):
+            export_cdn()
+        fetch.assert_not_called()
+        write.assert_not_called()
         with self.assertRaisesRegex(Blocked, "handoff_bytes_changed"):
             admit(self.jobs, KEY, SOURCE, SLOT, SLOT, read, prepare=self.store)
         self.assertEqual(8, sum(call[0] == "insert_local" for call in self.database.calls))

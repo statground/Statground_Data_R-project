@@ -10,7 +10,10 @@ from tempfile import TemporaryDirectory
 
 from dump_community_generation_rows import dump_rows
 from materialize_community_publication_runtime import private_owner_bytes, write_owner_only
-from owned_publication import Blocked, canonical, digest, private_path, signed_receipt, strict_json, verify_receipt
+from owned_publication import (
+    COMMUNITY_ADMISSION_JOB, HEX, Blocked, Jobs, canonical, digest, matches,
+    private_path, signed_receipt, strict_json, verify_receipt,
+)
 
 
 FILES = {
@@ -68,14 +71,15 @@ def snapshot_sha256(rows, fields):
     return result.hexdigest()
 
 
-def candidate_receipt(key, job, root):
+def verify_candidate_handoff(key, job, root):
     receipt = strict_json(private_owner_bytes(root / HANDOFF, 64 << 10))
     signed = verify_receipt(key, receipt)
     if (signed["job_id"] != job["job_id"] or signed["request"] != job["request"]
             or signed["stage"] != "applied" or signed["evidence"]["scope"] != "native-isolated-test"):
         raise Blocked("candidate_handoff_identity")
     expected = signed["evidence"]["candidate_handoff"]["files"]
-    if expected != {name: digest(private_owner_bytes(root / name, limit)) for name, limit in FILES.items()}:
+    inputs = {name: private_owner_bytes(root / name, limit) for name, limit in FILES.items()}
+    if expected != {name: digest(body) for name, body in inputs.items()}:
         raise Blocked("candidate_handoff_bytes_changed")
     if job["state"] == "applied" and receipt != job["receipt"]:
         raise Blocked("candidate_handoff_checkpoint_changed")
@@ -83,14 +87,32 @@ def candidate_receipt(key, job, root):
         admitted = verify_receipt(key, job["receipt"])["evidence"]
         if signed["evidence"] != {**admitted, "candidate_handoff": signed["evidence"]["candidate_handoff"]}:
             raise Blocked("candidate_admission_changed")
-    return receipt
+    return receipt, inputs
+
+
+def read_candidate_export(state, key_path, job_id):
+    require_isolated_network()
+    if not matches(HEX, job_id):
+        raise Blocked("candidate_export_job_id")
+    state = private_path(Path(state), directory=True)
+    private_path(state / "jobs.sqlite3")
+    key = private_owner_bytes(Path(key_path), 32)
+    if len(key) != 32:
+        raise Blocked("candidate_export_receipt_key")
+    jobs = Jobs(state, native_admission=True)
+    job = jobs.get(job_id)
+    if not job or job["state"] != "applied" or job["request"]["job_type"] != COMMUNITY_ADMISSION_JOB:
+        raise Blocked("candidate_export_not_applied")
+    root = private_path(candidate_directory(jobs, job), directory=True)
+    receipt, inputs = verify_candidate_handoff(key, job, root)
+    return receipt["evidence"]["candidate_handoff"], inputs
 
 
 def resume_candidate(jobs, key, job):
     root = candidate_directory(jobs, job)
     if os.path.lexists(root / HANDOFF):
         private_path(root, directory=True)
-        receipt = candidate_receipt(key, job, root)
+        receipt, _ = verify_candidate_handoff(key, job, root)
         return job if job["state"] == "applied" else jobs.advance(job, "applied", receipt)
     if job["state"] == "applied":
         raise Blocked("candidate_handoff_missing")

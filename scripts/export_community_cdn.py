@@ -112,7 +112,7 @@ MONTH_LOOKUP = {
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", default=".env", help="web_r_go .env path")
-    parser.add_argument("--cdn-root", default=str(workspace_repo("web-r_CDN2_community")), help="web-r_CDN2_community checkout path")
+    parser.add_argument("--cdn-root", help="web-r_CDN2_community checkout path")
     parser.add_argument("--language", default="ko", help="content language code")
     parser.add_argument("--limit", type=int, default=0, help="optional per-source row limit for smoke exports")
     parser.add_argument(
@@ -130,6 +130,8 @@ def main() -> int:
     parser.add_argument("--locale-parent", type=Path, help="owner-only current native authority for retaining Community locales")
     parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
     parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified locale and cover inputs")
+    parser.add_argument("--owner-candidate", nargs=3, metavar=("STATE", "RECEIPT_KEY", "JOB_ID"),
+                        help="read the signed handoff for one applied isolated owner job")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -140,29 +142,52 @@ def main() -> int:
     if language != "ko":
         raise SystemExit("community CDN export has only a Korean source contract")
     repo_root = Path.cwd()
+    if args.owner_candidate:
+        if (not args.cdn_root or args.limit != 0 or args.generation or args.candidate_receipt
+                or args.candidate_projection or args.generation_rows_file or args.locale_parent):
+            parser.error("--owner-candidate requires an explicit private --cdn-root and supplies all generation inputs")
+        from owned_publication import Blocked, private_path
+        from webr_owned_community_candidate import read_candidate_export
+
+        try:
+            cdn_root = private_path(repo_root / args.cdn_root, directory=True)
+            native_handoff, native_inputs = read_candidate_export(*args.owner_candidate)
+            generation = normalize_generation(native_handoff["generation"])
+            candidate_receipt = parse_candidate_json(native_inputs["loader-receipt.json"])
+            candidate_projection = parse_candidate_json(native_inputs["candidate-cdn-projection.json"])
+            authority = parse_candidate_json(native_inputs["locale-parent.json"])
+            authority_hash = hashlib.sha256(go_canonical_json_bytes(authority)).hexdigest()
+            if authority_hash != native_handoff["parent_authority_sha256"]:
+                raise Blocked("candidate_export_parent_changed")
+            generation_rows = parse_generation_rows(native_inputs["candidate-public-rows.jsonl"])
+            del native_inputs
+        except Blocked as exc:
+            raise SystemExit(f"Community owner candidate export blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            raise SystemExit("Community owner candidate export input is unavailable or invalid") from None
+    else:
+        cdn_root = (repo_root / (args.cdn_root or workspace_repo("web-r_CDN2_community"))).resolve()
+        generation = normalize_generation(args.generation) if args.generation else ""
+        if generation:
+            if args.limit != 0 or not args.candidate_receipt or not args.candidate_projection:
+                raise SystemExit("--generation requires ko, no --limit, and exact candidate receipt and projection")
+            candidate_receipt = load_candidate_json(args.candidate_receipt, 64 * 1024)
+            candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
+        else:
+            if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
+                    or args.require_editorial_workshop or args.locale_input or args.locale_parent or args.workshop_cover_input
+                    or args.editorial_handoff):
+                raise SystemExit("candidate evidence requires --generation")
+            candidate_receipt = None
+            candidate_projection = None
+        authority = load_candidate_json(args.locale_parent, 64 * 1024, owner_only=True) if args.locale_parent else None
+        authority_hash = hashlib.sha256(go_canonical_json_bytes(authority)).hexdigest() if authority is not None else ""
     env = load_env(repo_root / args.env)
     key = derive_key(content_secret(env))
-    cdn_root = (repo_root / args.cdn_root).resolve()
-    generation = normalize_generation(args.generation) if args.generation else ""
-    if generation:
-        if language != "ko" or args.limit != 0 or not args.candidate_receipt or not args.candidate_projection:
-            raise SystemExit("--generation requires ko, no --limit, and exact candidate receipt and projection")
-        candidate_receipt = load_candidate_json(args.candidate_receipt, 64 * 1024)
-        candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
-    else:
-        if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
-                or args.require_editorial_workshop or args.locale_input or args.locale_parent or args.workshop_cover_input
-                or args.editorial_handoff):
-            raise SystemExit("candidate evidence requires --generation")
-        candidate_receipt = None
-        candidate_projection = None
-
-    authority = load_candidate_json(args.locale_parent, 64 * 1024, owner_only=True) if args.locale_parent else None
-    authority_hash = hashlib.sha256(go_canonical_json_bytes(authority)).hexdigest() if authority is not None else ""
     editorial, editorial_result = {}, {}
     if args.editorial_handoff:
         if authority is None or args.locale_input or args.workshop_cover_input:
-            raise SystemExit("--editorial-handoff requires --locale-parent and a single input path")
+            raise SystemExit("--editorial-handoff requires verified parent authority and a single input path")
         from community_editorial_handoff import read_handoff
         from owned_publication import Blocked
 
@@ -178,7 +203,7 @@ def main() -> int:
         if generation:
             if args.generation_rows_file:
                 generation_rows = load_generation_rows_file(args.generation_rows_file)
-            else:
+            elif not args.owner_candidate:
                 generation_rows = fetch_json_rows(
                     env,
                     generation_community_sql(generation, args.limit),
@@ -805,12 +830,16 @@ def load_candidate_json(path: Path, max_bytes: int, *, owner_only: bool = False)
             body = source.read(max_bytes + 1)
         if len(body) > max_bytes:
             raise ValueError("candidate evidence file is too large")
-        value = json.loads(body.decode("utf-8"), object_pairs_hook=strict_json_object)
-        if not isinstance(value, dict):
-            raise ValueError("candidate evidence must be a JSON object")
-        return value
+        return parse_candidate_json(body)
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise SystemExit(f"candidate evidence is unavailable or invalid: {exc}") from exc
+
+
+def parse_candidate_json(body: bytes) -> dict[str, Any]:
+    value = json.loads(body.decode("utf-8"), object_pairs_hook=strict_json_object)
+    if not isinstance(value, dict):
+        raise ValueError("candidate evidence must be a JSON object")
+    return value
 
 
 def load_generation_rows_file(path: Path) -> list[dict[str, Any]]:
@@ -842,30 +871,34 @@ def load_generation_rows_file(path: Path) -> list[dict[str, Any]]:
             ):
                 raise ValueError("generation rows file must be owner-only and bounded")
             body = source.read(max_bytes + 1)
-        if len(body) > max_bytes or not body.endswith(b"\n"):
-            raise ValueError("generation rows file is incomplete or too large")
-        rows: list[dict[str, Any]] = []
-        for line in body.splitlines():
-            if not line or len(rows) >= 100000:
-                raise ValueError("generation rows file has an invalid row count")
-            row = json.loads(line.decode("utf-8"), object_pairs_hook=strict_json_object)
-            if not isinstance(row, dict) or set(row) != GENERATION_ROW_FIELDS:
-                raise ValueError("generation row contains missing or private fields")
-            for key, value in row.items():
-                if key in {
-                    "deduped_item_count", "withdrawal_revision",
-                    "account_authority_revision", "category_authority_revision",
-                }:
-                    if type(value) is not int and not (isinstance(value, str) and value.isdecimal()):
-                        raise ValueError("generation row contains an invalid count or revision")
-                elif not isinstance(value, str):
-                    raise ValueError("generation row contains an invalid public string")
-            rows.append(row)
-        if not rows:
-            raise ValueError("generation rows file is empty")
-        return rows
+        return parse_generation_rows(body)
     except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise SystemExit(f"generation rows input is unavailable or invalid: {exc}") from exc
+
+
+def parse_generation_rows(body: bytes) -> list[dict[str, Any]]:
+    if len(body) > 64 * 1024 * 1024 or not body.endswith(b"\n"):
+        raise ValueError("generation rows file is incomplete or too large")
+    rows: list[dict[str, Any]] = []
+    for line in body.splitlines():
+        if not line or len(rows) >= 100000:
+            raise ValueError("generation rows file has an invalid row count")
+        row = json.loads(line.decode("utf-8"), object_pairs_hook=strict_json_object)
+        if not isinstance(row, dict) or set(row) != GENERATION_ROW_FIELDS:
+            raise ValueError("generation row contains missing or private fields")
+        for key, value in row.items():
+            if key in {
+                "deduped_item_count", "withdrawal_revision",
+                "account_authority_revision", "category_authority_revision",
+            }:
+                if type(value) is not int and not (isinstance(value, str) and value.isdecimal()):
+                    raise ValueError("generation row contains an invalid count or revision")
+            elif not isinstance(value, str):
+                raise ValueError("generation row contains an invalid public string")
+        rows.append(row)
+    if not rows:
+        raise ValueError("generation rows file is empty")
+    return rows
 
 
 def candidate_projection_json_bytes(value: Any) -> bytes:
