@@ -114,7 +114,7 @@ def decrypt_workshop(body: bytes, key: bytes, path: str) -> dict[str, Any]:
     return result
 
 
-def locale_inventory(root: Path, key: bytes, proof: dict[str, Any], budget: VerificationBudget) -> list[tuple[str, bytes]]:
+def locale_inventory(root: Path, key: bytes, proof: dict[str, Any], budget: VerificationBudget) -> tuple[list[tuple[str, bytes]], list[tuple[str, bytes]]]:
     path = "community/ko/index.json"
     with (root / path).open("rb") as f:
         encrypted = f.read(MAX_WORKSHOP_BYTES + 1)
@@ -128,7 +128,49 @@ def locale_inventory(root: Path, key: bytes, proof: dict[str, Any], budget: Veri
 
     for path, _language, _document, encrypted in verified_locale_assets(manifest, proof, key, load, budget):
         inventory.append((path, encrypted))
-    return inventory
+    return inventory, list(verified_notebook_display_assets(manifest, proof, key, load, budget))
+
+
+def verified_notebook_display_assets(manifest, proof, key, load, budget):
+    if "notebook_display" not in manifest:
+        return
+    from export_community_cdn import GENERATION_MANIFEST_SCHEMA, NOTEBOOK_BOT_UUID, NOTEBOOK_LIST_LOCALE_SCHEMA
+    from owned_publication import HEX, digest, matches
+    from r_ecosystem_locales import SUPPORTED_LANGUAGES
+
+    indexes = manifest["notebook_display"]
+    generation, content_hash = proof["generation"], proof["content_hash"]
+    if (not isinstance(indexes, dict) or set(indexes) != set(SUPPORTED_LANGUAGES)
+            or manifest["schema"] != GENERATION_MANIFEST_SCHEMA or manifest["complete"] is not True
+            or manifest["generation"] != generation or manifest["content_hash"] != content_hash):
+        raise ValueError("Notebook display catalog does not identify the complete serving generation")
+    previous_sources = None
+    for language, sha in indexes.items():
+        budget.remaining()
+        path = f"community/notebook-display/{language}.json"
+        encrypted = load(path, MAX_WORKSHOP_BYTES)
+        plain = decrypt_document(encrypted, key, path, language, MAX_WORKSHOP_BYTES)
+        if not matches(HEX, sha) or digest(plain) != sha:
+            raise ValueError("Notebook display document differs from the indexed hash")
+        document = json.loads(plain.decode(), object_pairs_hook=strict_object)
+        items = document["items"]
+        if (document["schema"] != NOTEBOOK_LIST_LOCALE_SCHEMA or document["language"] != language
+                or document["generation"] != generation or document["content_hash"] != content_hash
+                or not isinstance(items, dict) or not items):
+            raise ValueError("Notebook display document does not match the catalog")
+        source_hashes = {}
+        for uid, edition in items.items():
+            source = manifest["items"].get(uid, {})
+            sha = edition.get("source_sha256")
+            if (source.get("uuid") != uid or source.get("source") != "notebook"
+                    or source.get("user_uuid") != NOTEBOOK_BOT_UUID or not matches(HEX, sha)
+                    or not all(isinstance(edition.get(key), str) and edition[key].strip() for key in ("title", "summary"))):
+                raise ValueError("Notebook display edition has an invalid source or text")
+            source_hashes[uid] = sha
+        if previous_sources is not None and source_hashes != previous_sources:
+            raise ValueError("Notebook display languages disagree on the source set")
+        previous_sources = source_hashes
+        yield path, encrypted
 
 
 def verified_locale_assets(manifest, proof, key, load, budget):
@@ -404,8 +446,8 @@ def verify(
     budget = VerificationBudget(attempts, backoff) if workshop_root is not None else None
     inventory, workshop_count = workshop_inventory(workshop_root, workshop_key, base_url, budget) if workshop_root is not None else ([], 0)
     local_body, local_value = load_local_proof(proof_path)
-    locale_assets = locale_inventory(workshop_root, workshop_key, local_value, budget) if budget is not None else []
-    if locale_assets:
+    locale_assets, notebook_assets = locale_inventory(workshop_root, workshop_key, local_value, budget) if budget is not None else ([], [])
+    if locale_assets or notebook_assets:
         parent = "community/ko/index.json"
         native_index = workshop_root / parent
         matching = [path for relative, path in assets if relative == parent]
@@ -444,6 +486,9 @@ def verify(
         if locale_assets:
             verify_workshop_inventory(opener, base_url, commit, locale_assets, attempts, backoff, budget,
                                       kind="Community locales")
+        if notebook_assets:
+            verify_workshop_inventory(opener, base_url, commit, notebook_assets, attempts, backoff, budget,
+                                      kind="Notebook display locales")
     return {
         "status": "verified",
         "commit_sha": commit,
@@ -452,6 +497,7 @@ def verify(
         "item_count": local_value["item_count"],
         "asset_count": len(assets),
         **({"locale_complete": True, "locale_verified_objects": len(locale_assets)} if locale_assets else {}),
+        **({"notebook_display_verified_objects": len(notebook_assets)} if notebook_assets else {}),
         **({"workshop_complete": True, "workshop_item_count": workshop_count,
             "workshop_verified_objects": len(inventory), "workshop_parallel_limit": WORKSHOP_WORKERS,
             "aggregate_budget_seconds": budget.seconds} if budget is not None else {}),

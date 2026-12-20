@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from clickhouse_http import build_clickhouse_url
 from community_workshop_cover_assets import WORKSHOP_COVER_DIR
 from workspace_paths import workspace_repo
+from r_ecosystem_locales import SUPPORTED_LANGUAGES
 from export_r_ecosystem_cdn import (
     ClickHouseExportError,
     clickhouse_error_category,
@@ -47,6 +48,7 @@ GENERATION_ROW_FIELDS = frozenset({
     "account_authority_revision", "category_authority_revision",
 })
 CONTENT_SCHEMA = "web-r.community.content.plain.v1"
+NOTEBOOK_LIST_LOCALE_SCHEMA = "webr.notebook.list-locale.v1"
 WORKSHOP_MANIFEST_SCHEMA = "web-r.community.workshop.manifest.plain.v1"
 WORKSHOP_CONTENT_SCHEMA = "web-r.community.workshop.content.plain.v1"
 KEY_PURPOSE = "web-r:community-content:v1"
@@ -405,7 +407,34 @@ def main() -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "items": manifest_items,
         }
+    notebook_locale_documents = {}
+    if generation:
+        notebook_ids = sorted(
+            uuid for uuid, item in manifest_items.items()
+            if item["source"] == "notebook" and item["user_uuid"] == NOTEBOOK_BOT_UUID
+        )
+        notebook_display_rows = []
+        try:
+            for offset in range(0, len(notebook_ids), 256):
+                notebook_display_rows.extend(fetch_json_rows(
+                    env, notebook_sql(0, display_ids=notebook_ids[offset:offset + 256]),
+                    query_name="community_notebook_display",
+                ))
+        except ClickHouseExportError as exc:
+            if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
+                print(json.dumps(deferred_community_export_result(exc), ensure_ascii=False))
+                return 0
+            raise SystemExit(str(exc)) from exc
+        notebook_locale_documents = notebook_display_documents(manifest, notebook_display_rows)
+        if notebook_locale_documents:
+            manifest["notebook_display"] = {
+                locale: hashlib.sha256(community_document_bytes(document)).hexdigest()
+                for locale, document in notebook_locale_documents.items()
+            }
     locale_documents, locale_result = {}, dict(editorial_result)
+    if generation:
+        locale_result["notebook_display_locales"] = len(notebook_locale_documents)
+        locale_result["notebook_display_items"] = len(notebook_locale_documents.get("ko", {}).get("items", {}))
     locale_settings = editorial.get("locales")
     if args.locale_input or locale_settings is not None or authority is not None or generation and (cdn_root / "community/locales").is_dir():
         from community_locale_cdn import index_path, qualified_documents, retained_locale_documents
@@ -474,6 +503,10 @@ def main() -> int:
         write_json_atomic(cdn_root / rel_path, encrypted)
 
     for path, (locale, document) in locale_documents.items():
+        write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
+
+    for locale, document in notebook_locale_documents.items():
+        path = f"community/notebook-display/{locale}.json"
         write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
 
     for path, body in cover_documents.items():
@@ -654,6 +687,40 @@ def generation_community_item(row: dict[str, Any], language: str) -> dict[str, A
         "source_items_json": "",
         "url": text(row.get("url")),
         "deduped_item_count": int_value(row.get("deduped_item_count")),
+    }
+
+
+def notebook_display_documents(manifest: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    indexes: dict[str, dict[str, Any]] = {locale: {} for locale in SUPPORTED_LANGUAGES}
+    seen = set()
+    for row in sorted(rows, key=lambda row: text(row.get("uuid"))):
+        uid = normalize_uuid(row.get("uuid"))
+        item = manifest["items"].get(uid, {})
+        if (item.get("source") != "notebook" or item.get("user_uuid") != NOTEBOOK_BOT_UUID
+                or any(item.get(field) != text(row.get(field)) for field in ("title", "published_at", "updated_at", "url"))
+                or item.get("content") != text(row.get("description"))):
+            continue
+        source_sha = text(row.get("editorial_source_sha256"))
+        if not source_sha and not row.get("editorial_schema"):
+            continue
+        editions = row.get("editorial_display")
+        if (uid in seen or not re.fullmatch(r"[0-9a-f]{64}", source_sha)
+                or row.get("editorial_schema") != "webr.editorial-notebook-locales.v1"
+                or not isinstance(editions, list)
+                or any(not isinstance(edition, list) or len(edition) != 3 for edition in editions)
+                or len(editions) != len(SUPPORTED_LANGUAGES)
+                or {text(edition[0]) for edition in editions} != set(SUPPORTED_LANGUAGES)
+                or any(not isinstance(value, str) or not value.strip()
+                       for edition in editions for value in edition)):
+            raise SystemExit("Notebook display editions do not match the complete locale contract")
+        seen.add(uid)
+        for locale, title, summary in editions:
+            indexes[locale][uid] = {"title": title, "summary": summary, "source_sha256": source_sha}
+    return {
+        locale: {"schema": NOTEBOOK_LIST_LOCALE_SCHEMA, "language": locale,
+                 "generation": manifest["generation"], "content_hash": manifest["content_hash"],
+                 "items": items}
+        for locale, items in indexes.items() if items
     }
 
 
@@ -897,17 +964,33 @@ SELECT toString(digest_uuid) AS uuid,
 """
 
 
-def notebook_sql(limit: int) -> str:
+def notebook_sql(limit: int, *, display_ids: list[str] | None = None) -> str:
     suffix = f"\nLIMIT {int(limit)}" if limit and limit > 0 else ""
+    display = display_ids is not None
+    source_display = ", JSONExtractRaw(ifNull(data_meta, '{}'), 'editorial_locales') AS editorial_locales" if display else ""
+    if display:
+        if not display_ids or any(normalize_uuid(uid) != uid for uid in display_ids):
+            raise ValueError("Notebook display query requires canonical Notebook IDs")
+        notebook_ids = ", ".join(f"toUUID('{uid}')" for uid in display_ids)
+        source_scope = f"AND uuid IN ({notebook_ids})"
+        display_fields = """,
+       JSONExtractString(n.editorial_locales, 'schema') AS editorial_schema,
+       JSONExtractString(n.editorial_locales, 'source_sha256') AS editorial_source_sha256,
+       arrayMap(edition -> [edition.1, JSONExtractString(edition.2, 'title'),
+                            JSONExtractString(edition.2, 'description')],
+                JSONExtractKeysAndValuesRaw(n.editorial_locales, 'variants')) AS editorial_display"""
+    else:
+        source_scope = display_fields = ""
+    time_zone = ", 'Asia/Seoul'" if display else ""
     return f"""
 SELECT toString(n.uuid) AS uuid,
        toString(n.uuid_user) AS user_uuid,
        if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)) AS share_uuid,
        coalesce(nullIf(n.title, ''), '제목 없음') AS title,
        coalesce(n.description, '') AS description,
-       formatDateTime(n.created_at, '%Y-%m-%d %H:%i:%S') AS published_at,
-       if(isNull(n.updated_at), '', formatDateTime(n.updated_at, '%Y-%m-%d %H:%i:%S')) AS updated_at,
-       concat('/webr/notebook/view/', if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)), '/') AS url
+       formatDateTime(n.created_at, '%Y-%m-%d %H:%i:%S'{time_zone}) AS published_at,
+       if(isNull(n.updated_at), '', formatDateTime(n.updated_at, '%Y-%m-%d %H:%i:%S'{time_zone})) AS updated_at,
+       concat('/webr/notebook/view/', if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)), '/') AS url{display_fields}
   FROM
   (
       SELECT *
@@ -931,9 +1014,10 @@ SELECT toString(n.uuid) AS uuid,
                   -- replica must not make a newly published Notebook disappear.
                   SELECT DISTINCT
                          uuid, uuid_share, uuid_user, title, description,
-                         share, active, created_at, updated_at, updated_log
+                         share, active, created_at, updated_at, updated_log{source_display}
                     FROM clusterAllReplicas('statground_cluster', 'webr_webr', 'notebook_local')
                    WHERE uuid_user = toUUID('{NOTEBOOK_BOT_UUID}')
+                         {source_scope}
               ) AS replica_versions
         ) AS ranked_versions
        WHERE rn = 1
@@ -1511,8 +1595,12 @@ def derive_key(secret: str) -> bytes:
     return hashlib.sha256((secret.strip() + "\0" + KEY_PURPOSE).encode("utf-8")).digest()
 
 
+def community_document_bytes(plain: dict[str, Any]) -> bytes:
+    return json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def encrypt_document(plain: dict[str, Any], key: bytes, rel_path: str, language: str, uuid: str) -> dict[str, Any]:
-    plaintext = json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    plaintext = community_document_bytes(plain)
     nonce = hmac.new(key, normalize_path(rel_path).encode("utf-8") + b"\0" + plaintext, hashlib.sha256).digest()[:12]
     ciphertext = AESGCM(key).encrypt(nonce, plaintext, normalize_path(rel_path).encode("utf-8"))
     doc = {
