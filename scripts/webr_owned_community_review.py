@@ -10,10 +10,11 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zoneinfo import ZoneInfo
 
-from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, private_path, strict_json, verify_receipt
+from owned_publication import (Blocked, Jobs, REQUEST_SCHEMA, canonical, private_path,
+                               signed_receipt, strict_json, verify_receipt)
 from owned_publication_workers import (Worker, command, community_review_inputs, exact_repo,
                                        exact_repo_origin, git, source_file, verify_community)
 from qualify_webr_community_locales import receipt_artifact
@@ -154,8 +155,12 @@ def current_testgo_authority(repo, tools_commit):
         scratch = Path(temp)
         (scratch / "inventory.py").write_bytes(source_file(repo, tools_commit, "r-community/tools/inventory.py"))
         script = (
-            "from inventory import list_page\n"
-            "print(list_page(1)[0])\n"
+            "from inventory import authority, request\n"
+            "body, headers = request('/blank/ajax_board/get_article_list/', "
+            "{'tag': 'rcommunity', 'page': 1, 'page_size': 1})\n"
+            "if body.get('pending') or body.get('partial') or not body.get('list'):\n"
+            "    raise ValueError('R Community list unavailable')\n"
+            "print(authority(headers))\n"
         )
         try:
             generation = command([sys.executable, "-EsB", "-c", script], cwd=scratch, timeout=35).decode().strip()
@@ -166,13 +171,51 @@ def current_testgo_authority(repo, tools_commit):
     return generation
 
 
-def verify_saved_testgo(repo, archive_root, request, receipt, artifact):
+def verify_saved_testgo(repo, archive_root, request, receipt, artifact, *, authority=None):
     approval = {"repository_path": str(repo), "archive_root": str(archive_root),
                 "tools_commit": artifact.manifest["runtime"]["controller_commit"]}
     readback = verify_community(request, approval, artifact)
-    if {**readback, "scope": "live-test"} != receipt["evidence"]["test_readback"]:
+    expected = receipt["evidence"]["test_readback"]
+    if authority is not None:
+        expected = {**expected, "generation": authority}
+    if {**readback, "scope": "live-test"} != expected:
         raise Blocked("community_testgo_previous_readback_changed")
     return readback
+
+
+def readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority):
+    evidence = receipt["evidence"]
+    previous = evidence["test_readback"]
+    if previous["scope"] != "live-test":
+        raise Blocked("community_testgo_saved_receipt")
+    if previous["generation"] == authority:
+        return True
+
+    directory = state / "readbacks-by-authority"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private_path(directory, directory=True)
+    checkpoint = directory / f"{receipt['job_id']}-{authority}.json"
+    expected = {**evidence, "test_readback": {**previous, "generation": authority}}
+    try:
+        raw = private_path(checkpoint).read_bytes()
+    except FileNotFoundError:
+        verify_saved_testgo(repo, archive_root, receipt["request"], receipt, artifact, authority=authority)
+        record = signed_receipt(key, receipt, "test_verified", expected)
+        with NamedTemporaryFile(dir=directory) as temporary:
+            temporary.write(canonical(record))
+            temporary.flush()
+            record_path = Path(temporary.name)
+            # Link the completed receipt without replacing an existing one.
+            try:
+                os.link(record_path, checkpoint)
+            except FileExistsError:
+                pass
+        return False
+    cached = verify_receipt(key, strict_json(raw))
+    if (cached["job_id"], cached["stage"], cached["request"], cached["evidence"]) != (
+            receipt["job_id"], "test_verified", receipt["request"], expected):
+        raise Blocked("community_testgo_saved_receipt_changed")
+    return True
 
 
 def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_signed=False):
@@ -180,23 +223,27 @@ def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_s
     if not receipts:
         return False
     authority = current_testgo_authority(repo, tools_commit)
-    checked = False
+    checked = set()
     for receipt in receipts:
-        if receipt["evidence"]["test_readback"]["generation"] != authority:
+        request = receipt["request"]
+        ids = tuple(request["content_ids"])
+        if ids in checked or (not reuse_signed and receipt["evidence"]["test_readback"]["generation"] != authority):
             continue
         job_id = receipt["job_id"]
         current, artifact = receipt_artifact(state, key, job_id, {"test_verified"})
         if current != receipt:
             raise Blocked("community_testgo_saved_receipt_changed")
-        request = receipt["request"]
         exact_repo(repo, REPOSITORY, request["commit_sha"])
-        if not reuse_signed:
+        reused = False
+        if reuse_signed:
+            reused = readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority)
+        else:
             verify_saved_testgo(repo, archive_root, request, receipt, artifact)
         print(json.dumps({"state": "test_verified", "source_commit": request["commit_sha"],
-                          "job_id": job_id, "created": False, "reused": reuse_signed,
+                          "job_id": job_id, "created": False, "reused": reused,
                           "community_authority": authority}))
-        checked = True
-    return checked
+        checked.add(ids)
+    return bool(checked)
 
 
 def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root,
@@ -239,9 +286,9 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
     if job["state"] == "test_verified":
         receipt, verified_artifact = receipt_artifact(state, key, job["job_id"], {"test_verified"})
         if reuse_signed:
-            readback = receipt["evidence"]["test_readback"]
-            if readback["scope"] != "live-test" or readback["generation"] != current_testgo_authority(repo, tools_commit):
-                raise Blocked("community_testgo_previous_readback_changed")
+            authority = current_testgo_authority(repo, tools_commit)
+            readback_for_authority(repo, state, key, archive_root, receipt, verified_artifact, authority)
+            readback = {"generation": authority}
         else:
             readback = verify_saved_testgo(repo, archive_root, request, receipt, verified_artifact)
     else:
