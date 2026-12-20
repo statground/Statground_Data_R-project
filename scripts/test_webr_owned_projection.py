@@ -36,9 +36,11 @@ class ProjectionTest(unittest.TestCase):
                     for a in (old, new)}
         publisher = SimpleNamespace(SOURCE="owner/repo", SHA=re.compile(r"[a-f0-9]{40}"), MAX_BYTES=1000,
                                     OWNED_SCHEMA="owned", OWNED_REQUESTS="requests/",
+                                    PUBLIC_ORIGINS=("https://www.web-r.org", "https://web-r.org"),
                                     load_bundle=lambda _raw, slug: (articles[slug], document, None),
                                     native_row=lambda request, *_args: {"uuid_share": request["uuid"]},
-                                    public_visibility=lambda _row: {"public": {"search": False}},
+                                    public_search_contains=lambda *_args: False,
+                                    notebook_reader_matches=lambda *_args: True,
                                     require_testgo=lambda _row: None)
 
         def publisher_git(_repo, action, *args):
@@ -60,12 +62,13 @@ class ProjectionTest(unittest.TestCase):
             publisher.git = publisher_git
             with (patch.object(client, "git", return_value="git@github.com:owner/repo.git"),
                   patch.object(client, "remote", side_effect=[released, unknown]),
-                  patch.object(publisher, "public_visibility", wraps=publisher.public_visibility) as visibility,
+                  patch.object(publisher, "public_search_contains", wraps=publisher.public_search_contains) as search,
                   patch.object(publisher, "require_testgo", wraps=publisher.require_testgo) as testgo):
                 chosen, checkpoint = client.pending_notebook(state, state, publisher)
         self.assertEqual(chosen["job_id"], new["job_id"])
         self.assertEqual(checkpoint, unknown)
-        visibility.assert_called_once_with({"uuid_share": new["uuid"]})
+        search.assert_called_once_with(publisher.PUBLIC_ORIGINS[0], {"uuid_share": new["uuid"]},
+                                      f"/webr/notebook/view/{new['uuid']}/", "ko")
         testgo.assert_called_once_with({"uuid_share": new["uuid"]})
 
     def test_signed_handoff_binds_the_original_notebook_and_exact_generation(self):

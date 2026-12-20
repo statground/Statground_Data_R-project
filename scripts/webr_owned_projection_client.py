@@ -88,8 +88,10 @@ def pending_notebook(repo, state, publisher):
             # incomplete public readback must not queue their data again.
             continue
         if status["state"] == "unknown":
-            visibility = publisher.public_visibility(row)
-            if all(all(checks.values()) for checks in visibility.values()):
+            path = f"/webr/notebook/view/{article['uuid']}/"
+            if all(publisher.public_search_contains(origin, row, path, "ko")
+                   and publisher.notebook_reader_matches(origin, row)
+                   for origin in publisher.PUBLIC_ORIGINS):
                 continue
             publisher.require_testgo(row)
         return article, status
