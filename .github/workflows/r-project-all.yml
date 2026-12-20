@@ -1281,6 +1281,8 @@ jobs:
   community-publication:
     name: Publish exact Web-R community generation
     needs: [collect, cdn-export]
+    # The daily CDN scope overlaps the dedicated Community schedule at 14:07 UTC.
+    # Only the dedicated schedule admits Community publication in that slot.
     if: >-
       always() && !cancelled() && github.run_attempt == '1' &&
       ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
@@ -1289,7 +1291,7 @@ jobs:
       github.ref == 'refs/tags/webr-community-publish-bnlearn-user2027-20261213-once' ||
       github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) &&
       ((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') ||
-      ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))
+      (inputs.scope == 'all' && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))
     concurrency:
       group: r-project-publication
       cancel-in-progress: false
