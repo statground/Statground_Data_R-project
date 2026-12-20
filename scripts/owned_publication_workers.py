@@ -65,7 +65,8 @@ def source_file(repo, rev, path):
 
 def exact_repo_origin(repo, repository):
     remote = git(repo, "remote", "get-url", "origin").decode().strip()
-    if remote not in {f"git@github.com:{repository}.git", f"https://github.com/{repository}.git"}:
+    https_origin = f"https://github.com/{repository}"
+    if remote not in {f"git@github.com:{repository}.git", https_origin, https_origin + ".git"}:
         raise Blocked("source_repository_mismatch")
 
 
