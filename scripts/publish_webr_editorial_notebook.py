@@ -17,7 +17,7 @@ from zipfile import BadZipFile, ZipFile
 from zoneinfo import ZoneInfo
 
 from generate_webr_notebook_daily import (
-    NOTEBOOK_BOT_UUID, clickhouse_json_each_row, insert_json_each_row, load_env,
+    NOTEBOOK_BOT_UUID, clickhouse_json_each_row, insert_json_each_row, load_env, quote_clickhouse_string,
 )
 
 
@@ -29,12 +29,25 @@ BRANCH = "verified-notebook-publication"
 READY = "publication/verified/notebooks/"
 REQUESTS = "publication/testgo/notebooks/"
 OWNED_REQUESTS = "publication/owned-verified/notebooks/"
+OWNED_LOCALE_REQUESTS = "publication/owned-verified/notebook-locales/"
 TABLE = "webr_webr.notebook"
 MAX_BYTES = 8 << 20
 ID = re.compile(r"\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile("[a-f0-9]{40}")
 SHA256 = re.compile("[a-f0-9]{64}")
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 FIELDS = ("data_markdown", "data_rcode", "data_rcode_result", "data_rpackage", "data_meta")
+IDENTITY_FIELDS = ("uuid", "uuid_share", "uuid_user", "active", "share", "title", "description")
+NOTEBOOK_COLUMNS = (
+    *IDENTITY_FIELDS, "created_at", "created_log", "updated_at", "updated_log",
+    "favoriate", "favoriate_at", "data_data", *FIELDS,
+)
+LOCALE_SCHEMA = "webr.editorial-notebook-locales.v1"
+LOCALE_OPERATION = "locale_backfill"
+LOCALE_BASE = "original_notebook_sha256"
+PREVIOUS_LOCALES = "previous_locales_sha256"
+NOTEBOOK_SOURCE_FIELDS = ("title", "description", *FIELDS[:-1])
+LOCALE_REVIEW_REF = re.compile(r"refs/heads/(?:codex|dot)/[a-z0-9][a-z0-9-]*(?:/[a-z0-9][a-z0-9-]*)*")
 KST = ZoneInfo("Asia/Seoul")
 PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
 PUBLIC_CANONICAL = PUBLIC_ORIGINS[0]
@@ -75,13 +88,24 @@ def notebook_identity(slug):
     return str(uuid5(NAMESPACE_URL, f"https://github.com/{SOURCE}/notebooks/{slug}"))
 
 
+def owned_request_path(request):
+    root = OWNED_LOCALE_REQUESTS if request.get("operation") == LOCALE_OPERATION else OWNED_REQUESTS
+    return root + request["id"] + ".json"
+
+
 def check_owned_proof(request, slug, proof):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
     if request["schema"] == OWNED_SCHEMA:
         hashes = {"archive_sha256", "document_sha256", "manifest_sha256", "job_id"}
-        if (set(request) != hashes | {"schema", "id", "pr", "commit", "published_at"}
+        fields = hashes | {"schema", "id", "pr", "commit", "published_at"}
+        if request.get("operation") == LOCALE_OPERATION:
+            hashes.update((LOCALE_BASE, PREVIOUS_LOCALES))
+            fields = fields | hashes | {"operation", "original_head", "review_ref"}
+            if not SHA.fullmatch(request.get("original_head", "")) or not LOCALE_REVIEW_REF.fullmatch(request.get("review_ref", "")):
+                raise ValueError("invalid existing Notebook locale source references")
+        if (set(request) != fields
                 or request["id"] != slug or not ID.fullmatch(slug) or not SHA.fullmatch(request["commit"])
                 or type(request["pr"]) is not int or request["pr"] < 1
                 or request["published_at"] != slug[:10] + "T09:30:00+09:00"
@@ -185,10 +209,13 @@ def native_row(request, document, published):
             provenance["owned_job_id"] = request["job_id"]
     else:
         provenance["artifact_id"] = request["artifact"]
+    updated = provenance
+    if request.get("operation") == LOCALE_OPERATION:
+        updated = {**provenance, **{field: request[field] for field in (LOCALE_BASE, PREVIOUS_LOCALES, "original_head")}}
     return {"uuid": identity, "uuid_share": identity, "uuid_user": NOTEBOOK_BOT_UUID,
             "active": 1, "share": 1, "title": document["title"], "description": document["description"],
             "created_at": timestamp, "updated_at": timestamp, "created_log": encode(provenance),
-            "updated_log": encode(provenance), "favoriate": 0, "favoriate_at": None, "data_data": "[]",
+            "updated_log": encode(updated), "favoriate": 0, "favoriate_at": None, "data_data": "[]",
             **{key: encode(document[key]) for key in FIELDS}}
 
 
@@ -209,7 +236,144 @@ SELECT toString(uuid) AS uuid, toString(uuid_share) AS uuid_share, toString(uuid
     return True
 
 
+def current_revision_sql(identity):
+    if not UUID.fullmatch(identity):
+        raise ValueError("invalid native Notebook identity")
+    columns = ", ".join(NOTEBOOK_COLUMNS)
+    return f"""
+SELECT {columns}, count() OVER () AS current_count,
+       lower(hex(SHA256(toJSONString(tuple({columns}))))) AS revision_sha256
+  FROM (
+    SELECT {columns}, dense_rank() OVER (
+        PARTITION BY uuid ORDER BY coalesce(updated_at, created_at) DESC NULLS LAST
+    ) AS revision_rank
+      FROM {TABLE}
+     WHERE uuid = toUUID('{identity}') OR uuid_share = toUUID('{identity}')
+  )
+ WHERE revision_rank = 1
+"""
+
+
+def current_revision(env, identity):
+    existing = clickhouse_json_each_row(env, f"""
+SELECT toString(uuid) AS uuid, toString(uuid_share) AS uuid_share, toString(uuid_user) AS uuid_user,
+       active, share, title, description, data_markdown, data_rcode, data_rcode_result,
+       data_rpackage, data_meta, created_at, created_log, updated_log, revision_sha256
+  FROM ({current_revision_sql(identity)})
+ LIMIT 2
+ FORMAT JSONEachRow
+""")
+    if not existing:
+        return None
+    if len(existing) != 1 or existing[0]["uuid"] != identity:
+        raise ValueError("the stable Notebook identity has a conflicting or duplicate native record")
+    return existing[0]
+
+
+def same_native_source(existing, row):
+    return (all(existing[field] == row[field] for field in IDENTITY_FIELDS)
+            and all(json.loads(existing[field]) == json.loads(row[field]) for field in FIELDS[:-1]))
+
+
+def notebook_source_sha256(record):
+    source = {field: record[field] for field in NOTEBOOK_SOURCE_FIELDS}
+    for field in FIELDS[:-1]:
+        if isinstance(source[field], str):
+            source[field] = json.loads(source[field])
+    return hashlib.sha256(json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def notebook_locales_sha256(record):
+    metadata = record["data_meta"]
+    if isinstance(metadata, str):
+        metadata = json.loads(metadata)
+    payload = json.dumps(metadata.get("editorial_locales"), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def locale_revision_ready(existing, row):
+    original = json.loads(existing["data_meta"])
+    candidate = json.loads(row["data_meta"])
+    previous = original.pop("editorial_locales", None)
+    editions = candidate.pop("editorial_locales", None)
+    created_log = json.loads(existing["created_log"] or "{}")
+    published_log = json.loads(row["created_log"])
+    if (not existing["created_at"] or created_log.get("action") != "publish_webr_editorial_notebook"
+            or created_log.get("source_repo") != SOURCE
+            or created_log.get("editorial_id") != published_log["editorial_id"]
+            or json.loads(existing["updated_log"] or "{}").get("action") == "delete"
+            or original != candidate or not isinstance(editions, dict)
+            or editions.get("schema") != LOCALE_SCHEMA or editions.get("source_language") not in SUPPORTED_LANGUAGES
+            or not isinstance(editions.get("source_sha256"), str) or not SHA256.fullmatch(editions["source_sha256"])
+            or not isinstance(editions.get("variants"), dict)
+            or set(editions.get("variants", {})) != set(SUPPORTED_LANGUAGES)
+            or (previous is not None and (not isinstance(previous, dict)
+                                         or previous.get("source_sha256") != editions["source_sha256"]))):
+        raise ValueError("the existing Notebook can only receive verified locales for the same source")
+
+
+def append_locale_revision(env, row, previous):
+    revision = previous["revision_sha256"]
+    if not SHA256.fullmatch(revision):
+        raise ValueError("invalid native Notebook revision")
+    log = {**json.loads(row["updated_log"]), "action": "publish_webr_editorial_notebook_locales",
+           "previous_revision_sha256": revision}
+    columns = ", ".join(NOTEBOOK_COLUMNS)
+    replacements = {
+        "updated_at": "greatest(now64(3, 'Asia/Seoul'), coalesce(updated_at, created_at) + toIntervalMillisecond(1))",
+        "updated_log": quote_clickhouse_string(encode(log)),
+        "data_meta": quote_clickhouse_string(row["data_meta"]),
+    }
+    values = ", ".join(replacements.get(column, column) for column in NOTEBOOK_COLUMNS)
+    token = hashlib.sha256(encode([row["uuid"], revision, row["data_meta"]]).encode()).hexdigest()
+    # One guarded SELECT provides both the precondition and the fields to copy.
+    # A lost response is reconciled from the newest row before another attempt.
+    try:
+        clickhouse_json_each_row({**env, "WEBR_NOTEBOOK_DAILY_READ_ATTEMPTS": "1"}, f"""
+INSERT INTO {TABLE} ({columns})
+SETTINGS insert_deduplicate = 1, insert_distributed_sync = 1, insert_deduplication_token = '{token}'
+SELECT {values}
+  FROM ({current_revision_sql(row["uuid"])})
+ WHERE current_count = 1 AND revision_sha256 = '{revision}'
+   AND uuid_user = toUUID('{NOTEBOOK_BOT_UUID}') AND active = 1 AND share = 1
+""")
+    except SystemExit:
+        pass
+
+def register_locale_revision(env, row, apply, provenance, *, test_verified):
+    identity = row["uuid"]
+    previous = current_revision(env, identity)
+    original_sha256 = provenance[LOCALE_BASE]
+    if (previous is None or notebook_source_sha256(previous) != original_sha256
+            or not same_native_source(previous, row)
+            or json.loads(previous["updated_log"] or "{}").get("action") == "delete"):
+        raise ValueError("signed locales do not match the existing active Notebook")
+    if (json.loads(previous["created_log"] or "{}").get("source_commit") != provenance["original_head"]
+            or datetime.fromisoformat(previous["created_at"]) != datetime.fromisoformat(row["created_at"])):
+        raise ValueError("original Notebook publication identity differs from the signed locale request")
+    if json.loads(previous["data_meta"]) == json.loads(row["data_meta"]):
+        return "already_registered"
+    if provenance[PREVIOUS_LOCALES] != notebook_locales_sha256(previous):
+        raise ValueError("signed locales refer to an older Notebook revision")
+    locale_revision_ready(previous, row)
+    if not apply:
+        return "ready_to_localize"
+    if not test_verified:
+        require_testgo(row)
+    append_locale_revision(env, row, previous)
+    observed = current_revision(env, identity)
+    if (observed is None or not same_native_source(observed, row)
+            or json.loads(observed["data_meta"]) != json.loads(row["data_meta"])
+            or observed["created_at"] != previous["created_at"] or observed["created_log"] != previous["created_log"]
+            or json.loads(observed["updated_log"] or "{}").get("action") == "delete"):
+        raise RuntimeError("Notebook locale revision did not preserve the published identity")
+    return "registered"
+
+
 def register(env, row, apply, *, test_verified=False):
+    provenance = json.loads(row.get("updated_log", "{}"))
+    if LOCALE_BASE in provenance:
+        return register_locale_revision(env, row, apply, provenance, test_verified=test_verified)
     if readback(env, row):
         return "already_registered"
     if not apply:
@@ -379,6 +543,17 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], timeout=60)
 
 
+def require_owned_source_refs(repo, request):
+    pull_ref = f"refs/pull/{request['pr']}/head"
+    expected = {pull_ref: request["commit"]}
+    if request.get("operation") == LOCALE_OPERATION:
+        expected = {pull_ref: request["original_head"], request["review_ref"]: request["commit"]}
+    lines = git(repo, "ls-remote", "origin", *expected).decode().splitlines()
+    actual = [tuple(line.split()) for line in lines]
+    if len(actual) != len(expected) or set(actual) != {(sha, ref) for ref, sha in expected.items()}:
+        raise ValueError("owned Notebook source identity changed")
+
+
 def reconcile(repo, state, env, apply):
     if git(repo, "remote", "get-url", "origin").decode().strip() != f"git@github.com:{SOURCE}.git":
         raise ValueError("the queue reader requires the registered private editorial repository")
@@ -406,7 +581,7 @@ def reconcile(repo, state, env, apply):
                 raise ValueError("oversized Notebook queue item")
             request, document, published = load_bundle(git(repo, "cat-file", "blob", blob), slug)
             owned = request.get("schema") in OWNED_SCHEMAS
-            request_path = (OWNED_REQUESTS if owned else REQUESTS) + slug + ".json"
+            request_path = owned_request_path(request) if owned else REQUESTS + slug + ".json"
             active = git(repo, "ls-tree", "--name-only", head, "--", request_path)
             if not active:
                 continue
@@ -416,18 +591,18 @@ def reconcile(repo, state, env, apply):
             registered = (previous.get("blob") == blob and previous.get("uuid") == row["uuid"]
                           and previous.get("native_status") in {"registered", "already_registered"})
             if owned:
-                pull_ref = f"refs/pull/{request['pr']}/head"
-                pr_head = git(repo, "ls-remote", "origin", pull_ref).decode().split()
-                if pr_head != [request["commit"], pull_ref]:
-                    raise ValueError("owned Notebook source identity changed")
+                require_owned_source_refs(repo, request)
                 if not registered:
                     path = f"/webr/notebook/view/{row['uuid']}/"
-                    if (not public_response(TESTGO + "/community/notebook/")
-                            or not public_list_contains(TESTGO, row, path, page_size=20)):
-                        raise ValueError("testgo Notebook list verification failed before registration")
+                    is_locale_revision = request.get("operation") == LOCALE_OPERATION
+                    listed = (public_search_contains(TESTGO, row, path, language="ko") if is_locale_revision
+                              else public_list_contains(TESTGO, row, path, page_size=20))
+                    if (not public_response(TESTGO + "/community/notebook/") or not listed
+                            or (is_locale_revision and not notebook_reader_matches(TESTGO, row))):
+                        raise ValueError("testgo Notebook verification failed before registration")
             native_status = previous["native_status"] if registered else register(env, row, apply, test_verified=owned)
             result = {"status": native_status, "id": slug, "uuid": row["uuid"], "blob": blob}
-            if native_status != "ready_to_register":
+            if native_status not in {"ready_to_register", "ready_to_localize"}:
                 visibility = public_visibility(row)
                 complete = all(all(checks.values()) for checks in visibility.values())
                 result.update(status="published" if complete else "pending_public_visibility",
