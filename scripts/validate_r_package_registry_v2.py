@@ -7,12 +7,14 @@ import argparse
 import base64
 import gzip
 import hashlib
+import io
 import json
 import re
 from pathlib import Path
 from typing import Any
 from workspace_paths import workspace_repo
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from export_r_ecosystem_cdn import content_secret, derive_key, load_env
@@ -36,8 +38,17 @@ def load_encrypted_document(root: Path, rel_path: str, key: bytes) -> tuple[dict
     path = root / rel_path
     try:
         body = path.read_bytes()
+    except OSError as exc:
+        raise RegistryValidationError(f"cannot read encrypted document: {rel_path}") from exc
+    return decode_encrypted_document(body, rel_path, key), body
+
+
+def decode_encrypted_document(
+    body: bytes, rel_path: str, key: bytes, *, max_plain_bytes: int | None = None,
+) -> dict[str, Any]:
+    try:
         document = json.loads(body)
-    except (OSError, json.JSONDecodeError) as exc:
+    except (UnicodeError, json.JSONDecodeError) as exc:
         raise RegistryValidationError(f"cannot read encrypted document: {rel_path}") from exc
     if not isinstance(document, dict) or document.get("path") != rel_path:
         raise RegistryValidationError(f"encrypted path/AAD mismatch: {rel_path}")
@@ -48,13 +59,19 @@ def load_encrypted_document(root: Path, rel_path: str, key: bytes) -> tuple[dict
             rel_path.encode("utf-8"),
         )
         if document.get("compression") == "gzip":
-            payload = gzip.decompress(payload)
+            if max_plain_bytes is None:
+                payload = gzip.decompress(payload)
+            else:
+                with gzip.GzipFile(fileobj=io.BytesIO(payload)) as stream:
+                    payload = stream.read(max_plain_bytes + 1)
+        if max_plain_bytes is not None and len(payload) > max_plain_bytes:
+            raise RegistryValidationError(f"decrypted document exceeds its size bound: {rel_path}")
         decoded = json.loads(payload)
-    except (KeyError, ValueError, OSError, json.JSONDecodeError) as exc:
+    except (KeyError, ValueError, OSError, EOFError, InvalidTag) as exc:
         raise RegistryValidationError(f"decrypt/AAD failure: {rel_path}") from exc
     if not isinstance(decoded, dict):
         raise RegistryValidationError(f"decrypted document is not an object: {rel_path}")
-    return decoded, body
+    return decoded
 
 
 def validate_registry_v2(root: Path, key: bytes, language: str = "ko") -> dict[str, Any]:
