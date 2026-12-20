@@ -98,7 +98,9 @@ class ProjectionTest(unittest.TestCase):
                                     PUBLIC_ORIGINS=("https://www.web-r.org", "https://web-r.org"),
                                     load_bundle=lambda *_: (source, doc, None), native_row=lambda *_: row,
                                     owned_request_path=lambda _: approved_path,
-                                    public_search_contains=lambda *_: False,
+                                    notebook_sitemap_languages=lambda _: ("ko", "en"),
+                                    public_sitemap_contains=lambda *_: False,
+                                    public_search_contains=lambda *_: True,
                                     notebook_reader_matches=lambda *_: True)
 
         def publisher_git(_repo, action, *args):
@@ -116,11 +118,17 @@ class ProjectionTest(unittest.TestCase):
             }))
             with (patch.object(client, "git", return_value="git@github.com:owner/repo.git"),
                   patch.object(client, "remote", return_value=status),
+                  patch.object(publisher, "public_sitemap_contains", wraps=publisher.public_sitemap_contains) as sitemap,
                   patch.object(publisher, "notebook_reader_matches", return_value=True) as read):
                 chosen, checkpoint = client.pending_notebook(state, state, publisher)
                 self.assertEqual(chosen["uuid"], row["uuid_share"])
                 self.assertEqual(checkpoint, status)
                 read.assert_called_once_with(publisher.TESTGO, row)
+                sitemap.assert_called_once_with(publisher.PUBLIC_ORIGINS[0],
+                                                f"/webr/notebook/view/{row['uuid_share']}/", ("ko", "en"))
+                sitemap.return_value = True
+                self.assertIsNone(client.pending_notebook(state, state, publisher))
+                sitemap.return_value = False
                 read.return_value = False
                 with self.assertRaisesRegex(ValueError, "TEST Notebook locale source changed"):
                     client.pending_notebook(state, state, publisher)

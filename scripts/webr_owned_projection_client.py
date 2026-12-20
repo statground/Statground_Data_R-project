@@ -91,7 +91,11 @@ def pending_notebook(repo, state, publisher):
             continue
         if status["state"] == "unknown":
             path = f"/webr/notebook/view/{article['uuid']}/"
-            if all(publisher.public_search_contains(origin, row, path, "ko")
+            languages = publisher.notebook_sitemap_languages(row) if is_locale_revision else ()
+            if is_locale_revision and not languages:
+                raise ValueError("Notebook locale projection has no verified languages")
+            if all((not languages or publisher.public_sitemap_contains(origin, path, languages))
+                   and publisher.public_search_contains(origin, row, path, "ko")
                    and publisher.notebook_reader_matches(origin, row)
                    for origin in publisher.PUBLIC_ORIGINS):
                 continue
