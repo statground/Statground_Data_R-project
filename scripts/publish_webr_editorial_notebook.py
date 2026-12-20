@@ -413,16 +413,19 @@ def reconcile(repo, state, env, apply):
             if request != json.loads(git(repo, "show", f"{head}:{request_path}")):
                 raise ValueError("verified input differs from the current publication request")
             row = native_row(request, document, published)
+            registered = (previous.get("blob") == blob and previous.get("uuid") == row["uuid"]
+                          and previous.get("native_status") in {"registered", "already_registered"})
             if owned:
                 pull_ref = f"refs/pull/{request['pr']}/head"
                 pr_head = git(repo, "ls-remote", "origin", pull_ref).decode().split()
                 if pr_head != [request["commit"], pull_ref]:
                     raise ValueError("owned Notebook source identity changed")
-                path = f"/webr/notebook/view/{row['uuid']}/"
-                if (not public_response(TESTGO + "/community/notebook/")
-                        or not public_list_contains(TESTGO, row, path, page_size=20)):
-                    raise ValueError("testgo Notebook list verification failed before registration")
-            native_status = register(env, row, apply, test_verified=owned)
+                if not registered:
+                    path = f"/webr/notebook/view/{row['uuid']}/"
+                    if (not public_response(TESTGO + "/community/notebook/")
+                            or not public_list_contains(TESTGO, row, path, page_size=20)):
+                        raise ValueError("testgo Notebook list verification failed before registration")
+            native_status = previous["native_status"] if registered else register(env, row, apply, test_verified=owned)
             result = {"status": native_status, "id": slug, "uuid": row["uuid"], "blob": blob}
             if native_status != "ready_to_register":
                 visibility = public_visibility(row)
