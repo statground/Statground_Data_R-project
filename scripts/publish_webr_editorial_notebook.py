@@ -4,6 +4,8 @@ import argparse
 from datetime import datetime
 import fcntl
 import hashlib
+from html import unescape
+from html.parser import HTMLParser
 from io import BytesIO
 import json
 from pathlib import Path
@@ -163,6 +165,53 @@ def public_response(url, fields=None):
     return body
 
 
+class NotebookHead(HTMLParser):
+    def __init__(self, body):
+        super().__init__(convert_charrefs=True)
+        self.in_head = self.in_title = False
+        self.title = []
+        self.meta = {}
+        self.canonical = ""
+        self.feed(body.decode("utf-8"))
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "head":
+            self.in_head = True
+        if not self.in_head:
+            return
+        attrs = dict(attrs)
+        if tag == "title":
+            self.in_title = True
+        elif tag == "meta":
+            self.meta[attrs.get("property") or attrs.get("name")] = attrs.get("content", "")
+        elif tag == "link" and attrs.get("rel") == "canonical":
+            self.canonical = attrs.get("href", "")
+
+    def handle_endtag(self, tag):
+        if tag == "title" or tag == "head":
+            self.in_title = False
+        if tag == "head":
+            self.in_head = False
+
+    def handle_data(self, value):
+        if self.in_title:
+            self.title.append(value)
+
+
+def public_notebook_metadata(origin, row, path):
+    head = NotebookHead(public_response(origin + path))
+    title = " ".join(unescape(row["title"]).split())
+    observed = " ".join("".join(head.title).split())
+    description = head.meta.get("description")
+    canonical_origins = (PUBLIC_CANONICAL, TESTGO) if origin == TESTGO else (PUBLIC_CANONICAL,)
+    return (bool(title) and observed in (title, title + " | Web-R Notebook")
+            and head.meta.get("og:title") == observed and head.meta.get("twitter:title") == observed
+            and bool(description) and head.meta.get("og:description") == description
+            and head.meta.get("twitter:description") == description
+            and head.canonical in {base + path for base in canonical_origins}
+            and head.meta.get("og:url") == head.canonical)
+
+
 def public_search_contains(origin, row, path):
     result = json.loads(public_response(origin + "/blank/ajax_board/get_article_list/", {
         "tag": "notebook", "page": 1, "txt_search": row["title"], "search_scope": "title",
@@ -208,7 +257,7 @@ def notebook_reader_matches(origin, row):
 def require_testgo(row):
     path = f"/webr/notebook/view/{row['uuid_share']}/"
     checks = (
-        ("detail", lambda: bool(public_response(TESTGO + path))),
+        ("detail_metadata", lambda: public_notebook_metadata(TESTGO, row, path)),
         ("reader_output", lambda: notebook_reader_matches(TESTGO, row)),
         ("title_search", lambda: public_search_contains(TESTGO, row, path)),
         ("sitemap", lambda: public_sitemap_contains(TESTGO, path)),
@@ -228,7 +277,7 @@ def public_visibility(row):
     for origin in PUBLIC_ORIGINS:
         checks = {}
         for name, verify in (
-            ("detail", lambda: bool(public_response(origin + path)) and notebook_reader_matches(origin, row)),
+            ("detail", lambda: public_notebook_metadata(origin, row, path) and notebook_reader_matches(origin, row)),
             ("search", lambda: public_search_contains(origin, row, path)),
             ("sitemap", lambda: public_sitemap_contains(origin, path)),
         ):

@@ -37,6 +37,31 @@ class EditorialPublicationTest(unittest.TestCase):
             item["data_rcode_result"] = [{"id": 1, "output": "different output"}]
             self.assertFalse(publisher.notebook_reader_matches(publisher.TESTGO, row))
 
+    def test_notebook_detail_metadata_must_match_the_approved_item(self):
+        path = "/webr/notebook/view/same-id/"
+        origin = publisher.PUBLIC_ORIGINS[1]
+        canonical = publisher.PUBLIC_CANONICAL + path
+        row = {"title": "Counting & Comparing"}
+        title = "Counting &amp; Comparing | Web-R Notebook"
+        head = f"""<head><title>{title}</title>
+            <link rel="canonical" href="{canonical}"><meta property="og:url" content="{canonical}">
+            <meta property="og:title" content="{title}"><meta name="twitter:title" content="{title}">
+            <meta name="description" content="Compare three groups.">
+            <meta property="og:description" content="Compare three groups.">
+            <meta name="twitter:description" content="Compare three groups."></head>"""
+        variants = (
+            (head, True),
+            (head.replace(title, "Web-R Notebook", 1), False),
+            (head.replace(f'property="og:title" content="{title}"',
+                          'property="og:title" content="Another Notebook"'), False),
+            (head.replace(canonical, origin + path), False),
+            ('<head><title>Web-R Notebook</title></head><h1>Counting &amp; Comparing</h1>', False),
+        )
+        for html, expected in variants:
+            with self.subTest(expected=expected), patch.object(publisher, "public_response", return_value=html.encode()) as read:
+                self.assertEqual(publisher.public_notebook_metadata(origin, row, path), expected)
+                read.assert_called_once_with(origin + path)
+
     def test_native_receipt_is_retried_until_publicly_visible(self):
         slug = "2026-12-13-centenarian-rankings"
         blob = "a" * 40
