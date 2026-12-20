@@ -332,7 +332,8 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(json.dumps(encrypt_document(document, self.key, path, language, "")))
         git("init", "-q")
-        git("remote", "add", "origin", "https://github.com/statground/web-r_CDN2_community.git")
+        checkout_origin = "https://github.com/statground/web-r_CDN2_community"
+        git("remote", "add", "origin", checkout_origin)
         git("add", "community")
         git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Known serving parent")
         parent_commit = git("rev-parse", "HEAD")
@@ -357,6 +358,13 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
             self.assertEqual(set(index["items"]), {kept, fresh})
             self.assertEqual(index["items"][kept], locale_documents[index_path(language)][1]["items"][kept])
             self.assertEqual(set(after_documents[bodies_path(language, kept[:2])][1]["items"]), {kept, fresh})
+        for other_origin in (checkout_origin + "-fork", checkout_origin + "?ref=main",
+                             checkout_origin.replace("github.com", "example.invalid")):
+            with self.subTest(origin=other_origin):
+                git("remote", "set-url", "origin", other_origin)
+                with self.assertRaisesRegex(Blocked, "source_repository_mismatch"):
+                    retained_locale_documents(self.root, self.key, parent, after, fresh_documents)
+        git("remote", "set-url", "origin", checkout_origin + ".git")
         with self.assertRaisesRegex(Blocked, "parent_manifest"):
             retained_locale_documents(self.root, self.key, {**parent, "cdn_content_hash": "0" * 64}, after, fresh_documents)
         self.proof.write_text(json.dumps({**{field: after[field] for field in verifier.PROOF_KEYS},
