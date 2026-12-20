@@ -139,12 +139,33 @@ def main() -> int:
         default="",
         help="optional exact previous commit base URL recorded for rollback",
     )
-    parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
+    parser.add_argument("--dry-run", action="store_true", help="validate and encrypt without writing files")
+    parser.add_argument("--approved-package-editions", type=Path, help="owner-reviewed locale selection JSON")
+    parser.add_argument("--approved-package-editions-sha256", help="SHA-256 of the reviewed selection")
+    parser.add_argument("--base-package-cdn", type=Path, help="Korean package CDN Git checkout")
+    parser.add_argument("--base-package-commit", help="full approved Korean CDN commit")
     args = parser.parse_args()
 
     language = normalize_language(args.language)
     if language != "ko":
-        raise SystemExit("R package CDN export has no verified localized source rows; only ko may be published")
+        if not all((args.approved_package_editions, args.approved_package_editions_sha256,
+                    args.base_package_cdn, args.base_package_commit)):
+            raise SystemExit("R package CDN export has no verified localized source rows; provide the approved selection and base commit")
+        from export_r_package_locale_editions import export_approved_editions
+
+        try:
+            result = export_approved_editions(
+                args.base_package_cdn, args.base_package_commit, args.approved_package_editions,
+                args.approved_package_editions_sha256, language, Path(args.cdn_root),
+                derive_key(content_secret(load_env(Path(args.env)))), dry_run=args.dry_run,
+            )
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    if any((args.approved_package_editions, args.approved_package_editions_sha256,
+            args.base_package_cdn, args.base_package_commit)):
+        parser.error("the approved locale selection requires a non-Korean language")
     repo_root = Path.cwd()
     env = package_export_env(load_env(repo_root / args.env))
     key = derive_key(content_secret(env))
