@@ -85,6 +85,46 @@ class ProjectionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             protocol.verify(protocol.signed(self.signer, "load", changed), self.public)
 
+    def test_locale_projection_uses_its_separate_approval_and_exact_test_source(self):
+        slug = self.article["slug"]
+        approved_path = f"publication/owned-verified/notebook-locales/{slug}.json"
+        source = dict(self.article, id=slug, schema="owned", operation="locale_backfill",
+                      archive_sha256=self.article["artifact_sha256"])
+        doc = dict.fromkeys(protocol.NOTEBOOK_FIELDS)
+        row = {"uuid_share": self.article["uuid"]}
+        status = {"state": "unknown", "job_id": self.article["job_id"]}
+        publisher = SimpleNamespace(SOURCE="owner/repo", SHA=re.compile(r"[a-f0-9]{40}"),
+                                    MAX_BYTES=1000, OWNED_SCHEMA="owned", TESTGO="https://testgo.web-r.org",
+                                    PUBLIC_ORIGINS=("https://www.web-r.org", "https://web-r.org"),
+                                    load_bundle=lambda *_: (source, doc, None), native_row=lambda *_: row,
+                                    owned_request_path=lambda _: approved_path,
+                                    public_search_contains=lambda *_: False,
+                                    notebook_reader_matches=lambda *_: True)
+
+        def publisher_git(_repo, action, *args):
+            if action == "show":
+                self.assertEqual(args, (f"refs/remotes/origin/main:{approved_path}",))
+                return json.dumps(source)
+            return b"42"
+
+        publisher.git = publisher_git
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / (slug + ".json")).write_bytes(protocol.canonical({
+                "status": "pending_public_visibility", "native_status": "registered",
+                "blob": "1" * 40, "id": slug, "uuid": row["uuid_share"],
+            }))
+            with (patch.object(client, "git", return_value="git@github.com:owner/repo.git"),
+                  patch.object(client, "remote", return_value=status),
+                  patch.object(publisher, "notebook_reader_matches", return_value=True) as read):
+                chosen, checkpoint = client.pending_notebook(state, state, publisher)
+                self.assertEqual(chosen["uuid"], row["uuid_share"])
+                self.assertEqual(checkpoint, status)
+                read.assert_called_once_with(publisher.TESTGO, row)
+                read.return_value = False
+                with self.assertRaisesRegex(ValueError, "TEST Notebook locale source changed"):
+                    client.pending_notebook(state, state, publisher)
+
     def test_same_job_never_reloads_or_republishes_the_native_generation(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

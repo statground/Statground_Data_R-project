@@ -68,7 +68,9 @@ def pending_notebook(repo, state, publisher):
         source, record, published = publisher.load_bundle(publisher.git(repo, "cat-file", "blob", blob), current["id"])
         if source.get("schema") != publisher.OWNED_SCHEMA:
             continue
-        active = publisher.OWNED_REQUESTS + current["id"] + ".json"
+        is_locale_revision = source.get("operation") == "locale_backfill"
+        active = (publisher.owned_request_path(source) if is_locale_revision
+                  else publisher.OWNED_REQUESTS + current["id"] + ".json")
         if json.loads(publisher.git(repo, "show", f"refs/remotes/origin/main:{active}")) != source:
             raise ValueError("Notebook projection is no longer approved")
         row = publisher.native_row(source, record, published)
@@ -93,7 +95,12 @@ def pending_notebook(repo, state, publisher):
                    and publisher.notebook_reader_matches(origin, row)
                    for origin in publisher.PUBLIC_ORIGINS):
                 continue
-            publisher.require_testgo(row)
+            if is_locale_revision:
+                # The signed proof already binds the full locale readback to these bytes.
+                if not publisher.notebook_reader_matches(publisher.TESTGO, row):
+                    raise ValueError("TEST Notebook locale source changed after the signed readback")
+            else:
+                publisher.require_testgo(row)
         return article, status
     return None
 
