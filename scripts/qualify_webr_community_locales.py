@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import sqlite3
 import sys
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
+from zoneinfo import ZoneInfo
 
 from owned_publication import Blocked, HEX, Jobs, canonical, digest, matches, private_path, strict_json, verify_receipt
 from owned_publication_workers import Artifact, command, community_input, exact_repo, git, source_file, verify_community
@@ -89,6 +91,16 @@ def prove_articles(candidate, selection, test_artifact, review_artifact, readbac
     return hashes
 
 
+def publication_instant(value):
+    if not isinstance(value, str) or len(value) < 19 or value[10] not in ('T', ' '):
+        raise Blocked("community_locale_public_parent_time")
+    try:
+        instant = datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+    except ValueError:
+        raise Blocked("community_locale_public_parent_time") from None
+    return instant if instant.tzinfo is not None else instant.replace(tzinfo=ZoneInfo("Asia/Seoul"))
+
+
 def verify_public_parents(repo, tools_revision, articles, authority):
     if not matches(HEX, authority):
         raise Blocked("community_locale_public_authority")
@@ -101,10 +113,12 @@ def verify_public_parents(repo, tools_revision, articles, authority):
             "print(json.dumps([r['authority'],r['base_sha256'],t['source_id'],t['created_at']]))"
         )
         for row in articles:
-            expected = [authority, row["base_sha256"], row["source_id"], row["original_created_at"]]
+            expected = [authority, row["base_sha256"], row["source_id"]]
+            created = publication_instant(row["original_created_at"])
             for origin in PUBLIC_ORIGINS:
                 observed = strict_json(command([sys.executable, "-B", "-c", script, origin, row["uuid"]], cwd=path, timeout=30))
-                if observed != expected:
+                if (not isinstance(observed, list) or len(observed) != 4 or observed[:3] != expected
+                        or publication_instant(observed[3]) != created):
                     raise Blocked("community_locale_public_parent_changed")
 
 

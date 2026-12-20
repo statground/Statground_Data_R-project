@@ -266,6 +266,19 @@ class OwnedPublicationTests(unittest.TestCase):
                 locale_preflight.verify_public_parents(self.root, "c" * 40, [row], PARENT)
             self.assertEqual([args.args[0][-2] for args in read.call_args_list], list(locale_preflight.PUBLIC_ORIGINS))
 
+    def test_locale_public_parent_checks_same_instant_across_read_formats(self):
+        row = {"uuid": "b494a6e0-2428-241f-060a-d1bb814646d3", "base_sha256": "a" * 64,
+               "source_id": "source:example", "original_created_at": "2026-12-14T08:12:11+09:00"}
+        identity = [PARENT, row["base_sha256"], row["source_id"]]
+        local = canonical([*identity, "2026-12-14 08:12:11"])
+        utc = canonical([*identity, "2026-12-13T23:12:11Z"])
+        changed = canonical([*identity, "2026-12-14T08:12:12+09:00"])
+        with (patch.object(locale_preflight, "source_file", return_value=b""),
+              patch.object(locale_preflight, "command", side_effect=[local, utc, local, changed])):
+            locale_preflight.verify_public_parents(self.root, "c" * 40, [row], PARENT)
+            with self.assertRaisesRegex(Blocked, "community_locale_public_parent_changed"):
+                locale_preflight.verify_public_parents(self.root, "c" * 40, [row], PARENT)
+
     def test_community_handoff_requires_source_bound_locale_proof(self):
         uid = "b494a6e0-2428-241f-060a-d1bb814646d3"
         selection = {"community_uuids": [uid], "existing_workshop_cover_ids": []}
