@@ -184,7 +184,7 @@ def verify_saved_testgo(repo, archive_root, request, receipt, artifact, *, autho
     return readback
 
 
-def readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority, tools_commit):
+def readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority, tools_commit, *, future_tools=None):
     evidence = receipt["evidence"]
     previous = evidence["test_readback"]
     if previous["scope"] != "live-test":
@@ -192,6 +192,8 @@ def readback_for_authority(repo, state, key, archive_root, receipt, artifact, au
     if previous["generation"] == authority:
         return True
 
+    if future_tools and artifact.manifest["runtime"]["controller_commit"] == future_tools[1]:
+        tools_commit = future_tools[1]
     directory = state / "readbacks-by-authority"
     directory.mkdir(mode=0o700, exist_ok=True)
     private_path(directory, directory=True)
@@ -221,7 +223,7 @@ def readback_for_authority(repo, state, key, archive_root, receipt, artifact, au
     return True
 
 
-def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_signed=False):
+def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_signed=False, future_tools=None):
     receipts = signed_testgo_receipts(state, key)
     if not receipts:
         return False
@@ -239,7 +241,8 @@ def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_s
         exact_repo(repo, REPOSITORY, request["commit_sha"])
         reused = False
         if reuse_signed:
-            reused = readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority, tools_commit)
+            reused = readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority,
+                                            tools_commit, future_tools=future_tools)
         else:
             verify_saved_testgo(repo, archive_root, request, receipt, artifact)
         print(json.dumps({"state": "test_verified", "source_commit": request["commit_sha"],
@@ -249,8 +252,17 @@ def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_s
     return bool(checked)
 
 
+def selection_verifier(repo, revision, tools_commit, future_tools):
+    if future_tools:
+        cutoff, verifier = future_tools
+        after_cutoff = git(repo, "rev-list", "-1", "--ancestry-path", f"{cutoff}..{revision}").decode().strip()
+        if after_cutoff == revision:
+            return verifier
+    return tools_commit
+
+
 def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root,
-                  *, reuse_signed=False):
+                  *, reuse_signed=False, future_tools=None):
     proof = selection["owner_review"]
     review, artifact = receipt_artifact(state, key, proof["job_id"], {"validated", "test_verified"})
     reviewed = review["request"]
@@ -282,19 +294,21 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
     request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
                "target_environment": "testgo", "run_key": reviewed["run_key"], "repository": REPOSITORY,
                "commit_sha": revision, "content_ids": ids, "idempotency_key": "community:testgo:" + revision}
-    approval = {**request, "repository_path": str(repo), "tools_commit": tools_commit,
-                "selection_path": selection_path, "selection_commit": revision, "archive_root": str(archive_root)}
     jobs = Jobs(state)
     job, created = jobs.submit(request)
     if job["state"] == "test_verified":
         receipt, verified_artifact = receipt_artifact(state, key, job["job_id"], {"test_verified"})
         if reuse_signed:
             authority = current_testgo_authority(repo, tools_commit)
-            readback_for_authority(repo, state, key, archive_root, receipt, verified_artifact, authority, tools_commit)
+            readback_for_authority(repo, state, key, archive_root, receipt, verified_artifact, authority,
+                                   tools_commit, future_tools=future_tools)
             readback = {"generation": authority}
         else:
             readback = verify_saved_testgo(repo, archive_root, request, receipt, verified_artifact)
     else:
+        verifier = selection_verifier(repo, revision, tools_commit, future_tools)
+        approval = {**request, "repository_path": str(repo), "tools_commit": verifier,
+                    "selection_path": selection_path, "selection_commit": revision, "archive_root": str(archive_root)}
         job = Worker(jobs, {"webr": key}, [approval]).run(job["job_id"], retry=True)
         if job is None:
             return 0  # The identical owner job is already running.
@@ -313,9 +327,16 @@ def run(options):
         raise Blocked("community_review_config")
     if options.testgo_readback:
         reuse_signed = getattr(options, "reuse_signed_testgo", False)
+        future_tools = getattr(options, "future_testgo_tools", None)
         base = remote_revisions(options.repo)[MAIN]
         fetch(options.repo, MAIN, base)
         exact_repo(options.repo, REPOSITORY, options.tools_commit)
+        if future_tools:
+            cutoff, verifier = future_tools
+            if not reuse_signed or not all(SHA.fullmatch(value) for value in future_tools):
+                raise Blocked("community_review_config")
+            git(options.repo, "merge-base", "--is-ancestor", cutoff, base)
+            exact_repo(options.repo, REPOSITORY, verifier)
         registered = latest_testgo_selection(options.repo, base)
         selection = strict_json(registered[1]) if registered else {}
         if (reuse_signed or "owner_review" in selection) and options.archive_root is None:
@@ -326,9 +347,10 @@ def run(options):
                 raise Blocked("community_review_config")
             if "owner_review" in selection:
                 return record_testgo(options.repo, base, options.tools_commit, registered[0], selection,
-                                     options.state, key, options.archive_root, reuse_signed=reuse_signed)
+                                     options.state, key, options.archive_root,
+                                     reuse_signed=reuse_signed, future_tools=future_tools)
             if check_active_testgo(options.repo, options.tools_commit, options.state, key, options.archive_root,
-                                   reuse_signed=reuse_signed):
+                                   reuse_signed=reuse_signed, future_tools=future_tools):
                 return 0
         if reuse_signed:
             print(json.dumps({"state": "waiting_for_signed_selection", "source_commit": base}))
@@ -395,6 +417,8 @@ def main():
     parser.add_argument("--tools-commit", required=True)
     parser.add_argument("--testgo-readback", action="store_true")
     parser.add_argument("--reuse-signed-testgo", action="store_true")
+    parser.add_argument("--future-testgo-tools", nargs=2, metavar=("MAIN_CUTOFF", "VERIFIER_COMMIT"),
+                        help="use an approved verifier for selections introduced after this main commit")
     parser.add_argument("--archive-root", type=Path)
     options = parser.parse_args()
     try:

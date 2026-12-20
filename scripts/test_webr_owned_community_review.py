@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, canonical, signed_receipt, verify_receipt
-from webr_owned_community_review import discover, record_testgo, remote_revisions, review_ids, run
+from webr_owned_community_review import discover, record_testgo, remote_revisions, review_ids, run, selection_verifier
 
 
 class CommunityReviewTest(unittest.TestCase):
@@ -51,6 +51,13 @@ class CommunityReviewTest(unittest.TestCase):
         with patch("webr_owned_community_review.git", return_value=path):
             self.assertEqual(review_ids("repo", "base", "head"), ([uid], []))
 
+    def test_new_metadata_verifier_starts_after_the_approved_selection_cutoff(self):
+        old, new, cutoff, revision = (c * 40 for c in "abcd")
+        with patch("webr_owned_community_review.git", side_effect=[b"", revision.encode()]) as git:
+            self.assertEqual(selection_verifier("repo", cutoff, old, (cutoff, new)), old)
+            self.assertEqual(selection_verifier("repo", revision, old, (cutoff, new)), new)
+            git.assert_called_with("repo", "rev-list", "-1", "--ancestry-path", f"{cutoff}..{revision}")
+
     def test_scheduled_readback_uses_existing_signed_jobs_for_the_live_authority(self):
         base, tools = "a" * 40, "b" * 40
         key = b"k" * 32
@@ -83,6 +90,7 @@ class CommunityReviewTest(unittest.TestCase):
                                       receipt_key=key_path, archive_root=state / "archive", testgo_readback=True)
             with (patch("webr_owned_community_review.remote_revisions", return_value={"refs/heads/main": base}),
                   patch("webr_owned_community_review.fetch"),
+                  patch("webr_owned_community_review.git"),
                   patch("webr_owned_community_review.exact_repo"),
                   patch("webr_owned_community_review.latest_testgo_selection", return_value=("legacy", b"{}")),
                   patch("webr_owned_community_review.current_testgo_authority", return_value=current),
@@ -95,6 +103,7 @@ class CommunityReviewTest(unittest.TestCase):
                 self.assertEqual(run(options), 0)
                 self.assertEqual(verify.call_count, 2)
                 options.reuse_signed_testgo = True
+                options.future_testgo_tools = (base, "f" * 40)
                 verify.reset_mock()
                 output.seek(0)
                 output.truncate(0)
