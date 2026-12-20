@@ -158,7 +158,9 @@ class CommunityReviewTest(unittest.TestCase):
                            "X-Webr-Publication-Phase-Community": "steady", "X-Webr-Publication-Transition-Community": transition,
                            "Content-Language": language, EDITION_CAPABILITY_HEADER: capability}
                 variant = variants[language]
-                row = {"uuid": uid, "slug": uid, "active": True, **variant, "cover_image_alt": variant["cover_alt"]}
+                cover_url = "https://cdn.example.test/workshop.webp"
+                row = {"uuid": uid, "slug": uid, "active": True, **variant, "cover_image_alt": variant["cover_alt"],
+                       "cover_image_url": cover_url}
                 if url.path == "/workshop/ajax_list/":
                     return headers, canonical({"ok": True, "complete": True, "workshops": [row]})
                 if url.path == "/workshop/ajax_read/":
@@ -174,14 +176,21 @@ class CommunityReviewTest(unittest.TestCase):
                     entries = "".join(f"<url><loc>{address}</loc>{alternates}</url>" for address in urls.values())
                     return headers, (f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
                                      f'xmlns:xhtml="http://www.w3.org/1999/xhtml">{entries}</urlset>').encode()
-                urls = workshop_urls(origin, uid)
-                self.assertEqual(origin + path, urls[language])
+                self.assertEqual(origin + path, workshop_urls(origin, uid)[language])
+                urls = workshop_urls(TESTGO if origin == TESTGO else SITEMAP_ORIGIN, uid)
                 title = escape(variant["title"]) + " | Web-R Workshop"
                 alternates = "".join(f'<link rel="alternate" hreflang="{code}" href="{address}">'
                                      for code, address in {**urls, "x-default": urls["ko"]}.items())
                 return headers, (f'<title>{title}</title><meta property="og:title" content="{title}">'
+                                 f'<meta name="twitter:title" content="{title}">'
                                  f'<meta name="description" content="{variant["summary"]}">'
+                                 f'<meta property="og:description" content="{variant["summary"]}">'
+                                 f'<meta name="twitter:description" content="{variant["summary"]}">'
+                                 f'<meta property="og:url" content="{urls[language]}">'
+                                 f'<meta property="og:image" content="{cover_url}">'
+                                 f'<meta name="twitter:image" content="{cover_url}">'
                                  f'<meta property="og:image:alt" content="{variant["cover_alt"]}">'
+                                 f'<meta name="twitter:image:alt" content="{variant["cover_alt"]}">'
                                  f'<link rel="canonical" href="{urls[language]}">{alternates}{variant["description"]}').encode()
 
             args = (repo, selection_head, head, source, selected, state, key, root / "archive")

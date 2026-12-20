@@ -172,22 +172,33 @@ def check_detail(fetch, origin, uid, expected, language):
     result = strict_json(raw)
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise Blocked("workshop_edition_testgo_detail")
-    check_display(result.get("workshop"), expected, variant)
+    workshop = result.get("workshop")
+    check_display(workshop, expected, variant)
 
-    urls = workshop_urls(origin, uid)
-    headers, raw = fetch(urls[language].removeprefix(origin))
+    path = workshop_urls(origin, uid)[language].removeprefix(origin)
+    urls = workshop_urls(TESTGO if origin == TESTGO else SITEMAP_ORIGIN, uid)
+    headers, raw = fetch(path)
     if headers.get("Content-Language") != language:
         raise Blocked("workshop_edition_content_language")
     page = raw.decode()
     head = WorkshopHead()
     head.feed(page)
-    title = variant["title"].strip()
+    title = " ".join(variant["title"].split())
     description = " ".join(unescape(variant["summary"]).split())[:155].strip() or title
+    expected_meta = {"description": description, "og:description": description, "twitter:description": description,
+                     "og:title": head.title, "twitter:title": head.title, "og:url": urls[language]}
+    if variant.get("cover_alt"):
+        cover = workshop.get("cover_image_url")
+        if not cover:
+            raise Blocked("workshop_edition_cover_missing")
+        alt = " ".join(unescape(variant["cover_alt"]).split())
+        if len(alt) > 200:
+            alt = alt[:200] + "..."
+        expected_meta.update({"og:image": cover, "twitter:image": cover, "og:image:alt": alt, "twitter:image:alt": alt})
     if (head.canonical != [urls[language]] or head.alternates != {**urls, "x-default": urls["ko"]}
-            or not head.title.startswith(title + " | Web-R") or head.meta.get("og:title") != head.title
-            or head.meta.get("description") != description
+            or not head.title.startswith(title + " | Web-R")
+            or any(head.meta.get(key) != value for key, value in expected_meta.items())
             or origin != TESTGO and re.search(r"\b(?:noindex|none)\b", head.meta.get("robots", ""), re.IGNORECASE)
-            or variant.get("cover_alt") and head.meta.get("og:image:alt") != variant["cover_alt"].strip()
             or variant["description"].strip() not in page):
         raise Blocked("workshop_edition_testgo_seo")
 
