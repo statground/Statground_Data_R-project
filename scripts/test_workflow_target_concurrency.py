@@ -19,7 +19,7 @@ PUBLICATION_ADMISSION_CONDITION = (
     f"github.ref == '{EDITORIAL_PUBLICATION_TAG}' || "
     "github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) && "
     "((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') || "
-    "((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))"
+    "(inputs.scope == 'all' && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))"
 )
 def evaluate(expression: str, scope: str, run_id: int, **values):
     """Evaluate the small expression subset used by actual queue/needs rules."""
@@ -116,11 +116,10 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         return evaluate(group, scope, run_id, **values) if "${{" in group else group
 
     def test_waiting_publisher_does_not_hold_next_daily_cdn_export(self):
-        # The previous export finished; its downstream dedicated runner is
-        # still unassigned. Keep that workflow and publication owner held.
+        # The dedicated publisher is queued while the next daily export is eligible.
         held = {
-            self.group(None, "cdn", 100),
-            self.group("community-publication", "cdn", 100),
+            self.group(None, "publication", 100),
+            self.group("community-publication", "publication", 100),
         }
         for scope, run_id in (("cdn", 101), ("all", 102)):
             with self.subTest(scope=scope):
@@ -136,16 +135,17 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
                 held.add(export)
                 held.remove(export)  # Next export is admitted after completion.
                 held.remove(outer)
-        self.assertIn(self.group("community-publication", "cdn", 100), held)
+        self.assertIn(self.group("community-publication", "publication", 100), held)
 
     def test_all_and_cdn_exports_have_one_owner_without_parent_self_deadlock(self):
         export = self.group("cdn-export", "all", 100)
         self.assertEqual(export, self.group("cdn-export", "cdn", 101))
         publication = self.group("community-publication", "all", 100)
         self.assertNotEqual(export, publication)
-        for scope in ("all", "cdn", "publication"):
+        for scope in ("all", "publication"):
             self.assertEqual(publication, self.group("community-publication", scope, 101))
             self.assertNotIn(self.group(None, scope, 101), (export, publication))
+        self.assertNotIn(self.group(None, "cdn", 101), (export, publication))
         siblings = [WORKFLOWS / "r-project-community-bootstrap.yml"]
         notice_workflow = WORKFLOWS / "web-r-notice-cdn.yml"
         if notice_workflow.exists():
@@ -170,7 +170,7 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
             ("publication", "success", "skipped", False),
             ("publication", "failure", "skipped", False),
             ("publication", "skipped", "success", False),
-            ("cdn", "success", "success", True),
+            ("cdn", "success", "success", False),
             ("all", "success", "success", True),
             ("cdn", "success", "failure", False),
             ("all", "success", "cancelled", False),
@@ -191,6 +191,26 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
                     "needs.cdn-export.result": export,
                     "cancelled": True,
                 }))
+
+    def test_overlapping_daily_schedule_admits_exactly_one_community_publisher(self):
+        daily = yaml.load((WORKFLOWS / "r-project-cdn.yml").read_text(), Loader=yaml.BaseLoader)
+        dedicated = yaml.load((WORKFLOWS / "r-project-community-publication.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(daily["on"]["schedule"], [{"cron": "7 14 * * *"}])
+        self.assertEqual(dedicated["on"]["schedule"], [{"cron": "7,37 * * * *"}])
+        cdn_scope = daily["jobs"]["cdn"]["with"]["scope"]
+        publication_scope = dedicated["jobs"]["publication"]["with"]["scope"]
+        self.assertTrue(evaluate(self.jobs["collect"]["if"], cdn_scope, 100))
+        self.assertTrue(evaluate(self.jobs["cdn-export"]["if"], cdn_scope, 100))
+        self.assertFalse(evaluate(self.jobs["collect"]["if"], publication_scope, 101))
+        self.assertFalse(evaluate(self.jobs["cdn-export"]["if"], publication_scope, 101))
+        admission = self.jobs["community-publication"]["if"]
+        daily_admitted = evaluate(admission, cdn_scope, 100, **{
+            "needs.collect.result": "success", "needs.cdn-export.result": "success",
+        })
+        publication_admitted = evaluate(admission, publication_scope, 101, **{
+            "needs.collect.result": "skipped", "needs.cdn-export.result": "skipped",
+        })
+        self.assertEqual((daily_admitted, publication_admitted), (False, True))
 
     def test_publication_requires_first_scheduled_run_on_main(self):
         condition = self.jobs["community-publication"]["if"]
