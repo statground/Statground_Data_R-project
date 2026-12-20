@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import stat
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 import webr_owned_projection_protocol as protocol
 import webr_owned_projection_server as server
+import webr_owned_projection_client as client
 
 
 class ProjectionTest(unittest.TestCase):
@@ -24,6 +26,47 @@ class ProjectionTest(unittest.TestCase):
                         "artifact_sha256": "c" * 64, "manifest_sha256": "d" * 64,
                         "document_sha256": "e" * 64, "rendered_sha256": "f" * 64,
                         "published_at": "2026-12-16T09:30:00+09:00"}
+
+    def test_released_projection_does_not_block_the_next_approved_notebook(self):
+        old = self.article
+        slug = "2026-12-17-next"
+        new = {**old, "slug": slug, "uuid": protocol.identity(slug), "job_id": "f" * 64}
+        document = dict.fromkeys(protocol.NOTEBOOK_FIELDS)
+        articles = {a["slug"]: dict(a, id=a["slug"], archive_sha256=a["artifact_sha256"], schema="owned")
+                    for a in (old, new)}
+        publisher = SimpleNamespace(SOURCE="owner/repo", SHA=re.compile(r"[a-f0-9]{40}"), MAX_BYTES=1000,
+                                    OWNED_SCHEMA="owned", OWNED_REQUESTS="requests/",
+                                    load_bundle=lambda _raw, slug: (articles[slug], document, None),
+                                    native_row=lambda request, *_args: {"uuid_share": request["uuid"]},
+                                    public_visibility=lambda _row: {"public": {"search": False}},
+                                    require_testgo=lambda _row: None)
+
+        def publisher_git(_repo, action, *args):
+            if action == "show":
+                return json.dumps(articles[Path(args[0]).stem])
+            return b"42"
+
+        article = {**old, "rendered_sha256": protocol.sha(protocol.canonical(document))}
+        released = {"state": "released", "job_id": old["job_id"],
+                    "article_sha256": protocol.sha(protocol.canonical(article))}
+        unknown = {"state": "unknown", "job_id": new["job_id"]}
+        with TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            for item in (old, new):
+                (state / (item["slug"] + ".json")).write_bytes(protocol.canonical({
+                    "status": "pending_public_visibility", "native_status": "already_registered",
+                    "blob": "1" * 40, "id": item["slug"], "uuid": item["uuid"],
+                }))
+            publisher.git = publisher_git
+            with (patch.object(client, "git", return_value="git@github.com:owner/repo.git"),
+                  patch.object(client, "remote", side_effect=[released, unknown]),
+                  patch.object(publisher, "public_visibility", wraps=publisher.public_visibility) as visibility,
+                  patch.object(publisher, "require_testgo", wraps=publisher.require_testgo) as testgo):
+                chosen, checkpoint = client.pending_notebook(state, state, publisher)
+        self.assertEqual(chosen["job_id"], new["job_id"])
+        self.assertEqual(checkpoint, unknown)
+        visibility.assert_called_once_with({"uuid_share": new["uuid"]})
+        testgo.assert_called_once_with({"uuid_share": new["uuid"]})
 
     def test_signed_handoff_binds_the_original_notebook_and_exact_generation(self):
         candidate = {"generation": "2026-12-16 01:00:00.123456", "cdn_commit": "4" * 40,

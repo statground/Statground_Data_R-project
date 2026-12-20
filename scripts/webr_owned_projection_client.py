@@ -74,15 +74,25 @@ def pending_notebook(repo, state, publisher):
         row = publisher.native_row(source, record, published)
         if row["uuid_share"] != current["uuid"]:
             raise ValueError("Notebook projection identity differs")
-        visibility = publisher.public_visibility(row)
-        if all(all(checks.values()) for checks in visibility.values()):
-            continue
-        publisher.require_testgo(row)
         rendered = {field: record[field] for field in NOTEBOOK_FIELDS}
-        return {"job_id": source["job_id"], "slug": source["id"], "uuid": row["uuid_share"],
-                "commit": source["commit"], "artifact_sha256": source["archive_sha256"],
-                "manifest_sha256": source["manifest_sha256"], "document_sha256": source["document_sha256"],
-                "rendered_sha256": sha(canonical(rendered)), "published_at": source["published_at"]}
+        article = {"job_id": source["job_id"], "slug": source["id"], "uuid": row["uuid_share"],
+                   "commit": source["commit"], "artifact_sha256": source["archive_sha256"],
+                   "manifest_sha256": source["manifest_sha256"], "document_sha256": source["document_sha256"],
+                   "rendered_sha256": sha(canonical(rendered)), "published_at": source["published_at"]}
+        status = remote("status", article["job_id"])
+        if status["job_id"] != article["job_id"] or (status["state"] != "unknown"
+                and status["article_sha256"] != sha(canonical(article))):
+            raise ValueError("Notebook projection status identity differs")
+        if status["state"] == "released":
+            # The visibility reconciler owns readback for released jobs. A slow or
+            # incomplete public readback must not queue their data again.
+            continue
+        if status["state"] == "unknown":
+            visibility = publisher.public_visibility(row)
+            if all(all(checks.values()) for checks in visibility.values()):
+                continue
+            publisher.require_testgo(row)
+        return article, status
     return None
 
 
@@ -219,17 +229,16 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
 
 def reconcile(args):
     publisher = load_module("projection_notebook_publisher", args.publisher)
-    article = pending_notebook(args.repository, args.state, publisher)
-    if article is None:
+    pending = pending_notebook(args.repository, args.state, publisher)
+    if pending is None:
         return {"state": "nothing_due"}
-    private = Ed25519PrivateKey.from_private_bytes(read_bounded(args.signer, 32, os.geteuid()))
-    job_id = article["job_id"]
-    status = remote("status", job_id)
-    if status["state"] in {"released", "reconcile_required", "loading", "publishing"}:
+    article, status = pending
+    if status["state"] in {"reconcile_required", "loading", "publishing"}:
         return status
+    private = Ed25519PrivateKey.from_private_bytes(read_bounded(args.signer, 32, os.geteuid()))
     if status["state"] != "candidate_loaded":
         return remote("submit", data=signed(private, "load", article))
-    store = args.workspace / job_id
+    store = args.workspace / article["job_id"]
     store.mkdir(mode=0o700, exist_ok=True)
     handoff = export_candidate(article, status, store, args.cdn, args.export_scripts, args.env_file, args.locale_parent)
     return remote("submit", data=signed(private, "publish", article, handoff))
