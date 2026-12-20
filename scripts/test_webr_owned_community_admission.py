@@ -3,12 +3,13 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import Mock
 
-from owned_publication import Conflict, Jobs, RequestError, normalize, verify_receipt
+from owned_publication import Blocked, Conflict, Jobs, RequestError, normalize, verify_receipt
 from webr_community_publication_fallback import ReaderQualificationError
-from webr_owned_community_admission import active_slot, admit, request_for
+from webr_owned_community_admission import active_slot, admit, candidate_plan, request_for
 
 
 SOURCE = "a" * 40
@@ -75,6 +76,30 @@ class NativeAdmissionTest(TestCase):
         self.assertEqual("qualified_reader_epoch_changed", result["reason"])
         self.assertEqual((result, False), admit(self.jobs, KEY, SOURCE, self.slot, self.slot, read))
         read.assert_called_once()
+
+    def test_candidate_admission_reads_once_and_never_calls_loader_write(self):
+        loader = Mock()
+        loader.publisher.database_now.return_value = self.slot
+        generation = "2026-12-20 09:07:00.000000"
+        publisher = SimpleNamespace(format_time=lambda _: generation)
+        loader.candidate.return_value = SimpleNamespace(
+            generation=generation, previous_generation="previous", rows=({"identity": "post"},),
+            source_sha256="d" * 64, dimension=SimpleNamespace(refresh_batch="batch"),
+        )
+        sql = SimpleNamespace(Loader=Mock(return_value=loader),
+                              candidate_public_breakdown=Mock(return_value={"counts": {"visible": 1, "cdn_visible": 1}}))
+        check = Mock(side_effect=lambda: {**PROOF, "candidate_plan": candidate_plan(
+            sql, publisher, "client", ("endpoints",), {"generation": "previous"})})
+        planned, _ = admit(self.jobs, KEY, SOURCE, self.slot, self.slot, check)
+        self.assertEqual((planned, False), admit(self.jobs, KEY, SOURCE, self.slot, self.slot, check))
+        evidence = verify_receipt(KEY, planned["receipt"])["evidence"]
+        self.assertEqual(generation, evidence["candidate_plan"]["generation"])
+        self.assertEqual(1, evidence["candidate_plan"]["cdn_item_count"])
+        loader.candidate.assert_called_once_with(generation)
+        loader.load.assert_not_called()
+        with self.assertRaisesRegex(Blocked, "candidate_parent_changed"):
+            candidate_plan(sql, publisher, "client", ("endpoints",), {"generation": "changed"})
+        loader.load.assert_not_called()
 
 
 if __name__ == "__main__":

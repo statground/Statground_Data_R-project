@@ -16,7 +16,7 @@ from owned_publication import (
 )
 from webr_community_publication_fallback import (
     FallbackError, ReaderQualificationError, capture_locale_parent,
-    require_qualified_reader_epochs,
+    require_live_locale_parent, require_qualified_reader_epochs,
 )
 
 
@@ -40,6 +40,23 @@ def request_for(source_sha, slot):
     }
 
 
+def candidate_plan(loader_module, publisher, client, endpoints, parent):
+    loader = loader_module.Loader(client, endpoints)
+    generation = publisher.format_time(loader.publisher.database_now())
+    candidate = loader.candidate(generation)
+    if candidate.generation != generation or candidate.previous_generation != parent["generation"]:
+        raise Blocked("candidate_parent_changed")
+    counts = loader_module.candidate_public_breakdown(candidate)["counts"]
+    if not counts["cdn_visible"]:
+        raise Blocked("candidate_visible_rows_missing")
+    return {
+        "generation": generation, "source_sha256": candidate.source_sha256,
+        "previous_generation": candidate.previous_generation, "row_count": len(candidate.rows),
+        "visible_row_count": counts["visible"], "cdn_item_count": counts["cdn_visible"],
+        "userinfo_batch": candidate.dimension.refresh_batch,
+    }
+
+
 def observe(source_sha, state, client_archive):
     selected = runtime.prelease_source_selection(source_sha)
     configs, inventory, tokens, bundle = runtime.native_owner_input_bundles(source_sha, runtime.SQL_SHA)
@@ -53,16 +70,28 @@ def observe(source_sha, state, client_archive):
         client = inputs / "clickhouse-client" / "bin" / "clickhouse-client"
         client.parent.mkdir(parents=True, mode=0o700)
         runtime.install_native_preflight_client(client_archive, client)
-        with runtime.checked_sql_publisher(recheck=lambda: runtime.prelease_source_selection(source_sha) == selected) as publisher:
+        with runtime.checked_sql_publisher(
+                recheck=lambda: runtime.prelease_source_selection(source_sha) == selected,
+                include_loader=True) as publisher:
+            import webr_community_generation_loader as loader_module
+
             require_qualified_reader_epochs(inputs, sql, source_sha=source_sha)
             parent = capture_locale_parent(inputs, sql)
             parent_hash = publisher.canonical_json_hash(parent)
+            endpoints = [publisher.Endpoint(name, inputs / "endpoints" / f"{name}.xml")
+                         for name in publisher.ENDPOINT_NAMES]
+            try:
+                plan = candidate_plan(loader_module, publisher, publisher.Client(client, endpoints), endpoints, parent)
+            except publisher.PublishError:
+                raise Blocked("native_candidate_preflight_failed") from None
+            require_live_locale_parent(parent_hash)
     return {
         "scope": "native-read-only", "source_sha": source_sha, "sql_sha": runtime.SQL_SHA,
         "reader_bundle_sha256": selected["bundle_sha256"], "reader_count": len(inventory["readers"]),
         "reader_inventory_revision": inventory["reader_inventory_revision"],
         "parent_generation": parent["generation"], "parent_authority_sha256": parent_hash,
         "parent_cdn_base_url": parent["cdn_base_url"],
+        "candidate_plan": plan,
     }
 
 
@@ -96,7 +125,7 @@ def admit(jobs, key, source_sha, slot, current, read):
         if job["state"] == "running":
             try:
                 evidence = read()
-            except ReaderQualificationError as error:
+            except (Blocked, ReaderQualificationError) as error:
                 return jobs.advance(job, "blocked", reason=str(error)), created
             except (FallbackError, OSError, ValueError, KeyError, runtime.RuntimeInputError):
                 return jobs.advance(job, "blocked", reason="native_admission_read_unavailable"), created

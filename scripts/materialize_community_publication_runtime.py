@@ -307,12 +307,14 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
 
 
 @contextlib.contextmanager
-def checked_sql_publisher(*, recheck: Callable[[], bool]):
+def checked_sql_publisher(*, recheck: Callable[[], bool], include_loader: bool = False):
     source_root = Path(__file__).resolve().parents[1]
     sql_root = source_root / "statground-sql"
     directory = sql_root / "docker-compose/50005_Clickhouse_Statground"
-    names = ("webr_community_prelease_runtime_proof", "webr_community_prelease_artifacts",
-             "webr_community_generation_publisher")
+    publisher_name = "webr_community_generation_publisher"
+    names = ("webr_community_prelease_runtime_proof", "webr_community_prelease_artifacts", publisher_name)
+    if include_loader:
+        names += ("webr_community_generation_loader",)
     bodies = {}
     metadata = {}
     try:
@@ -347,7 +349,7 @@ def checked_sql_publisher(*, recheck: Callable[[], bool]):
             module.__file__ = str(directory / (name + ".py"))
             sys.modules[name] = module
             exec(compile(bodies[name], module.__file__, "exec", dont_inherit=True), vars(module))
-        yield sys.modules[names[-1]]
+        yield sys.modules[publisher_name]
         if (not recheck() or any(
                 stable_fields((directory / (name + ".py")).lstat()) != metadata[name] for name in names)):
             raise RuntimeInputError("source-qualified publisher source custody changed")
