@@ -306,9 +306,8 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
     return run_signed_publication(runtime, argv, publish)
 
 
-def invoke_checked_sql_publisher(
-    argv: list[str], *, recheck: Callable[[], bool], prelease_selection: dict | None = None,
-) -> int:
+@contextlib.contextmanager
+def checked_sql_publisher(*, recheck: Callable[[], bool]):
     source_root = Path(__file__).resolve().parents[1]
     sql_root = source_root / "statground-sql"
     directory = sql_root / "docker-compose/50005_Clickhouse_Statground"
@@ -348,11 +347,10 @@ def invoke_checked_sql_publisher(
             module.__file__ = str(directory / (name + ".py"))
             sys.modules[name] = module
             exec(compile(bodies[name], module.__file__, "exec", dont_inherit=True), vars(module))
-        result = sys.modules[names[-1]].main(argv, prelease_source_selection=prelease_selection)
+        yield sys.modules[names[-1]]
         if (not recheck() or any(
                 stable_fields((directory / (name + ".py")).lstat()) != metadata[name] for name in names)):
             raise RuntimeInputError("source-qualified publisher source custody changed")
-        return result
     finally:
         sys.path[:] = previous_path
         for name in names:
@@ -360,6 +358,13 @@ def invoke_checked_sql_publisher(
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = previous[name]
+
+
+def invoke_checked_sql_publisher(
+    argv: list[str], *, recheck: Callable[[], bool], prelease_selection: dict | None = None,
+) -> int:
+    with checked_sql_publisher(recheck=recheck) as publisher:
+        return publisher.main(argv, prelease_source_selection=prelease_selection)
 
 
 def invoke_source_selected_publisher(argv: list[str]) -> int:

@@ -216,11 +216,11 @@ def native_publisher(runtime: Path, sql: Path):
     return native, native.Publisher(client, endpoints)
 
 
-def require_qualified_reader_epochs(runtime: Path, sql: Path) -> None:
+def require_qualified_reader_epochs(runtime: Path, sql: Path, *, source_sha: str | None = None) -> None:
     """Check the active reader epochs before the job loads or exports a candidate."""
     native, publisher = native_publisher(runtime, sql)
     try:
-        selection = prelease_source_selection()
+        selection = prelease_source_selection(source_sha)
         inventory = native.parse_reader_inventory(runtime / "reader-inventory.json")
         bundle = validate_prelease_bundle(public_owner_bytes(runtime / PRELEASE_BUNDLE_FILE), {
             "schema": native.READER_CONFIG_SCHEMA,

@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 
 REQUEST_SCHEMA = "owned-publication.request.v1"
 RECEIPT_SCHEMA = "owned-publication.receipt.v1"
+COMMUNITY_ADMISSION_JOB = "community.scheduled-admission"
+COMMUNITY_ADMISSION_MINUTES = (7, 37)
 RULES = {
     ("webr", "notebook.preview"): ("testgo", "statground/web-r_contents", "09:30"),
     ("webr", "notebook.publish"): ("testgo", "statground/web-r_contents", "09:30"),
@@ -83,11 +85,14 @@ def matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-def normalize(body):
+def normalize(body, *, native_admission=False):
     if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in REQUEST_FIELDS - {"content_ids"}):
         raise RequestError("invalid_request")
     app, kind = body["app"], body["job_type"]
-    rule = RULES.get((app, kind))
+    if native_admission and (app, kind) == ("webr", COMMUNITY_ADMISSION_JOB):
+        rule = ("testgo", "statground/Statground_Data_R-project", None)
+    else:
+        rule = RULES.get((app, kind))
     fields = REQUEST_FIELDS | PUBLICATION_FIELDS if kind in SOURCE_JOB else REQUEST_FIELDS
     if rule is None or set(body) != fields or body["schema"] != REQUEST_SCHEMA:
         raise RequestError("unregistered_job")
@@ -99,7 +104,7 @@ def normalize(body):
         run_at = datetime.fromisoformat(body["run_key"]).astimezone(ZoneInfo("Asia/Seoul"))
     except ValueError:
         raise RequestError("invalid_run_key") from None
-    if run_at.strftime("%H:%M") != rule[2]:
+    if rule[2] is not None and run_at.strftime("%H:%M") != rule[2]:
         raise RequestError("unregistered_schedule")
     ids = body["content_ids"]
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 100 or not all(matches(ID, item) for item in ids)
@@ -111,6 +116,11 @@ def normalize(body):
             ids != ["r-community-daily-digest"]
             or body["idempotency_key"] != f"{kind.replace('.', '-')}:{run_at.date().isoformat()}"):
         raise RequestError("invalid_digest_slot_identity")
+    if kind == COMMUNITY_ADMISSION_JOB and (
+            run_at.minute not in COMMUNITY_ADMISSION_MINUTES
+            or ids != ["community-generation"]
+            or body["idempotency_key"] != "community-admission:" + run_at.strftime("%Y-%m-%dT%H:%M")):
+        raise RequestError("invalid_community_admission_slot")
     if kind in SOURCE_JOB and not all(matches(HEX, body[name]) for name in PUBLICATION_FIELDS):
         raise RequestError("invalid_publication_hashes")
     return {**body, "content_ids": sorted(ids)}
@@ -144,8 +154,9 @@ def private_path(path, *, directory=False):
 
 
 class Jobs:
-    def __init__(self, root):
+    def __init__(self, root, *, native_admission=False):
         self.root = Path(root)
+        self.native_admission = native_admission
         self.root.mkdir(mode=0o700, exist_ok=True)
         private_path(self.root, directory=True)
         self.db = self.root / "jobs.sqlite3"
@@ -192,7 +203,7 @@ class Jobs:
         }
 
     def submit(self, request):
-        body = normalize(request)
+        body = normalize(request, native_admission=self.native_admission)
         key = body.pop("idempotency_key")
         job_id = digest(canonical(body))
         with closing(self.connect()) as db, db:
