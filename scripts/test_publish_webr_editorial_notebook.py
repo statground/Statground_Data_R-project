@@ -18,19 +18,20 @@ class EditorialPublicationTest(unittest.TestCase):
                "updated_log": publisher.encode({publisher.LOCALE_BASE: "a" * 64}),
                "data_meta": publisher.encode({"editorial_locales": {}})}
         with (patch.object(publisher, "public_sitemap_contains", return_value=False) as sitemap,
-              patch.object(publisher, "public_response", return_value=b"html") as response,
+              patch.object(publisher, "public_notebook_metadata", return_value=True) as metadata,
               patch.object(publisher, "notebook_reader_matches", return_value=True),
               patch.object(publisher, "localized_notebook_reader_matches", return_value=True),
               patch.object(publisher, "notebook_title_search_matches", return_value=True) as search,
               patch.object(publisher, "public_list_contains") as recent):
             result = publisher.public_visibility(row)
             self.assertEqual(result, {origin: {"sitemap": False} for origin in publisher.PUBLIC_ORIGINS})
-            response.assert_not_called()
+            metadata.assert_not_called()
             search.assert_not_called()
             sitemap.return_value = True
             result = publisher.public_visibility(row)
             for checks in result.values():
                 self.assertEqual(checks, {"sitemap": True, "detail": True, "search": True, "list": True})
+            self.assertEqual(metadata.call_count, len(publisher.PUBLIC_ORIGINS))
             self.assertEqual(search.call_count, len(publisher.PUBLIC_ORIGINS))
             recent.assert_not_called()
 
@@ -205,6 +206,36 @@ class EditorialPublicationTest(unittest.TestCase):
             self.assertTrue(publisher.notebook_reader_matches(publisher.TESTGO, row))
             item["data_rcode_result"] = [{"id": 1, "output": "different output"}]
             self.assertFalse(publisher.notebook_reader_matches(publisher.TESTGO, row))
+
+    def test_notebook_detail_metadata_must_match_the_approved_item(self):
+        path = "/webr/notebook/view/same-id/"
+        origin = publisher.PUBLIC_ORIGINS[1]
+        canonical = publisher.PUBLIC_CANONICAL + path
+        row = {"title": "Counting & Comparing"}
+        title = "Counting &amp; Comparing | Web-R Notebook"
+        head = f"""<head><title>{title}</title>
+            <link rel="canonical" href="{canonical}"><meta property="og:url" content="{canonical}">
+            <meta property="og:title" content="{title}"><meta name="twitter:title" content="{title}">
+            <meta name="description" content="Compare three groups.">
+            <meta property="og:description" content="Compare three groups.">
+            <meta name="twitter:description" content="Compare three groups."></head>"""
+        variants = (
+            (head, True),
+            (head.replace(title, "Web-R Notebook", 1), False),
+            (head.replace(f'property="og:title" content="{title}"',
+                          'property="og:title" content="Another Notebook"'), False),
+            (head.replace(canonical, origin + path), False),
+            ('<head><title>Web-R Notebook</title></head><h1>Counting &amp; Comparing</h1>', False),
+        )
+        for html, expected in variants:
+            with self.subTest(expected=expected), patch.object(publisher, "public_response", return_value=html.encode()) as read:
+                self.assertEqual(publisher.public_notebook_metadata(origin, row, path), expected)
+                read.assert_called_once_with(origin + path)
+        localized = {"title": "Source title", "data_meta": publisher.encode(
+            {"editorial_locales": {"variants": {"ko": row}}}
+        )}
+        with patch.object(publisher, "public_response", return_value=head.encode()):
+            self.assertTrue(publisher.public_notebook_metadata(origin, localized, path))
 
     def test_native_receipt_is_retried_until_publicly_visible(self):
         slug = "2026-12-13-centenarian-rankings"

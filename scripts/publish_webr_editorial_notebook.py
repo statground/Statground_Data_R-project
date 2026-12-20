@@ -4,6 +4,8 @@ import argparse
 from datetime import datetime
 import fcntl
 import hashlib
+from html import unescape
+from html.parser import HTMLParser
 from io import BytesIO
 import json
 from pathlib import Path
@@ -401,6 +403,55 @@ def public_response(url, fields=None, *, limit=MAX_BYTES):
     return body
 
 
+class NotebookHead(HTMLParser):
+    def __init__(self, body):
+        super().__init__(convert_charrefs=True)
+        self.in_head = self.in_title = False
+        self.title = []
+        self.meta = {}
+        self.canonical = ""
+        self.feed(body.decode("utf-8"))
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "head":
+            self.in_head = True
+        if not self.in_head:
+            return
+        attrs = dict(attrs)
+        if tag == "title":
+            self.in_title = True
+        elif tag == "meta":
+            self.meta[attrs.get("property") or attrs.get("name")] = attrs.get("content", "")
+        elif tag == "link" and attrs.get("rel") == "canonical":
+            self.canonical = attrs.get("href", "")
+
+    def handle_endtag(self, tag):
+        if tag == "title" or tag == "head":
+            self.in_title = False
+        if tag == "head":
+            self.in_head = False
+
+    def handle_data(self, value):
+        if self.in_title:
+            self.title.append(value)
+
+
+def public_notebook_metadata(origin, row, path):
+    head = NotebookHead(public_response(origin + path))
+    locales = json.loads(row.get("data_meta", "{}")).get("editorial_locales")
+    expected = locales["variants"]["ko"]["title"] if locales else row["title"]
+    title = " ".join(unescape(expected).split())
+    observed = " ".join("".join(head.title).split())
+    description = head.meta.get("description")
+    canonical_origins = (PUBLIC_CANONICAL, TESTGO) if origin == TESTGO else (PUBLIC_CANONICAL,)
+    return (bool(title) and observed in (title, title + " | Web-R Notebook")
+            and head.meta.get("og:title") == observed and head.meta.get("twitter:title") == observed
+            and bool(description) and head.meta.get("og:description") == description
+            and head.meta.get("twitter:description") == description
+            and head.canonical in {base + path for base in canonical_origins}
+            and head.meta.get("og:url") == head.canonical)
+
+
 def public_list_contains(origin, row, path, *, page_size=None, language=None, search=False):
     title = row["title"]
     fields = {"tag": "notebook", "page": 1}
@@ -504,7 +555,7 @@ def notebook_title_search_matches(origin, row, path):
 def require_testgo(row):
     path = f"/webr/notebook/view/{row['uuid_share']}/"
     checks = (
-        ("detail", lambda: bool(public_response(TESTGO + path))),
+        ("detail_metadata", lambda: public_notebook_metadata(TESTGO, row, path)),
         ("reader_output", lambda: notebook_reader_matches(TESTGO, row)),
         ("title_search", lambda: notebook_title_search_matches(TESTGO, row, path)),
         ("sitemap", lambda: public_sitemap_contains(TESTGO, path, notebook_sitemap_languages(row))),
@@ -528,7 +579,7 @@ def public_visibility(row):
         checks = {}
         for name, verify in (
             ("sitemap", lambda: public_sitemap_contains(origin, path, languages)),
-            ("detail", lambda: (bool(public_response(origin + path)) and notebook_reader_matches(origin, row)
+            ("detail", lambda: (public_notebook_metadata(origin, row, path) and notebook_reader_matches(origin, row)
                                 and localized_notebook_reader_matches(origin, row))),
             ("search", lambda: notebook_title_search_matches(origin, row, path)),
             ("list", lambda: checks["search"] if locale_revision
