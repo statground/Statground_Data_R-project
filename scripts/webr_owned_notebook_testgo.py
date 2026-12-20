@@ -24,6 +24,10 @@ TARGET = Path("/home/.webr-testgo-hdd/operations/notebook-native-overlay-retirem
 SCHEMA = "webr.test-editorial-catalog.v1"
 STAGE = "webr.owned-notebook-testgo-stage.v1"
 RETIRE = "webr.owned-notebook-testgo-retire.v1"
+STAGE_LOCALES = "webr.owned-notebook-testgo-stage-locales.v1"
+RETIRE_LOCALES = "webr.owned-notebook-testgo-retire-locales.v1"
+LOCALE_BASE = "original_notebook_sha256"
+PREVIOUS_LOCALES = "previous_locales_sha256"
 PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
 READER_FIELDS = ("title", "description", "data_markdown", "data_rcode", "data_rcode_result",
                  "data_rpackage", "data_meta")
@@ -37,6 +41,22 @@ def canonical(value):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def source_digest(record):
+    return digest(canonical({field: record[field] for field in READER_FIELDS if field != "data_meta"}))
+
+
+def locale_digest(record):
+    return digest(canonical(record["data_meta"].get("editorial_locales")))
+
+
+def source_document(origin, identity):
+    document = post(origin, "/webr/ajax_get_notebook_data/", {"notebook_id": identity, "source_only": "true"})
+    record = document.get("item", {})
+    if document.get("ok") is not True or document.get("can_edit") is not False or record.get("uuid_share") != identity:
+        raise ValueError("public Notebook source changed")
+    return record
 
 
 def docker(*args, timeout=20):
@@ -127,7 +147,8 @@ def candidate(config, envelope):
     slug, = request["content_ids"]
     catalog = envelope["catalog"]
     record, = catalog["entries"]
-    if (envelope["schema"] not in {STAGE, RETIRE} or digest(canonical(request)) != envelope["job_id"]
+    if (envelope["schema"] not in {STAGE, RETIRE, STAGE_LOCALES, RETIRE_LOCALES}
+            or digest(canonical(request)) != envelope["job_id"]
             or not re.fullmatch("[a-f0-9]{64}", envelope["artifact_sha256"])
             or request["app"] != "webr" or request["job_type"] != "notebook.preview"
             or request["target_environment"] != "testgo" or request["repository"] != "statground/web-r_contents"
@@ -135,6 +156,12 @@ def candidate(config, envelope):
             or request["run_key"] != slug[:10] + "T09:30:00+09:00"
             or catalog["schema"] != SCHEMA or record["id"] != slug or record["created_at"] != request["run_key"]):
         raise ValueError("invalid signed testgo request")
+    if envelope["schema"] in {STAGE_LOCALES, RETIRE_LOCALES}:
+        locales = record["data_meta"].get("editorial_locales", {})
+        if (locales.get("schema") != "webr.editorial-notebook-locales.v1"
+                or len(locales.get("variants", {})) != 23 or envelope.get(LOCALE_BASE) != source_digest(record)
+                or not re.fullmatch("[a-f0-9]{64}", envelope.get(PREVIOUS_LOCALES, ""))):
+            raise ValueError("invalid signed testgo locale revision")
     return slug, record
 
 
@@ -167,6 +194,18 @@ def retire(config, before, catalog, record, existing, started, retired):
 def apply(config, envelope):
     action = envelope["schema"]
     slug, record = candidate(config, envelope)
+    locale_revision = action in {STAGE_LOCALES, RETIRE_LOCALES}
+    if locale_revision:
+        identity = str(uuid5(NAMESPACE_URL, "https://github.com/statground/web-r_contents/notebooks/" + slug))
+        public = [source_document(origin, identity) for origin in PUBLIC_ORIGINS]
+        original_metadata = {key: value for key, value in record["data_meta"].items() if key != "editorial_locales"}
+        if any(source_digest(document) != envelope[LOCALE_BASE]
+               or {key: value for key, value in document["data_meta"].items() if key != "editorial_locales"} != original_metadata
+               for document in public):
+            raise ValueError("public source differs from the signed testgo locale revision")
+        if action == STAGE_LOCALES and {locale_digest(document) for document in public} not in (
+                {envelope[PREVIOUS_LOCALES]}, {locale_digest(record)}):
+            raise ValueError("public locale revision differs from the signed testgo parent")
     with (TARGET.parent / "owned-test-editorial.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = inspect(config)
@@ -179,21 +218,27 @@ def apply(config, envelope):
         if len(before) > MAX_BYTES or catalog["schema"] != SCHEMA:
             raise ValueError("invalid installed testgo catalog")
         existing = [row for row in catalog["entries"] if row["id"] == slug]
-        backup = TARGET.parent / (slug + ".owned-testgo-before.json")
-        retired = TARGET.parent / (slug + ".owned-testgo-retired.sha256")
-        if existing and existing != [record]:
+        local_key = slug + "." + digest(canonical(record)) if locale_revision else slug
+        backup = TARGET.parent / (local_key + ".owned-testgo-before.json")
+        retired = TARGET.parent / (local_key + ".owned-testgo-retired.sha256")
+        if existing and existing != [record] and not (
+                action == STAGE_LOCALES and len(existing) == 1 and source_digest(existing[0]) == envelope[LOCALE_BASE]
+                and locale_digest(existing[0]) == envelope[PREVIOUS_LOCALES]
+                and {k: v for k, v in existing[0]["data_meta"].items() if k != "editorial_locales"}
+                == {k: v for k, v in record["data_meta"].items() if k != "editorial_locales"}):
             raise ValueError("testgo candidate requires reconciliation")
-        if action == RETIRE:
+        if action in {RETIRE, RETIRE_LOCALES}:
             return retire(config, before, catalog, record, existing, state["StartedAt"], retired)
         if retired.exists():
             if retired.read_text().strip() != digest(canonical(record)) or existing:
                 raise ValueError("retired Notebook requires reconciliation")
             verify_reader(config, state["StartedAt"], digest(before), record, native=True)
             return {"state": "already_native", "id": slug, "sha256": digest(before)}
-        if existing:
-            verify_reader(config, state["StartedAt"], digest(before), record)
+        if existing == [record]:
+            verify_reader(config, state["StartedAt"], digest(before), record, native=locale_revision)
             return {"state": "already_present", "id": slug, "sha256": digest(before)}
-        updated = canonical({**catalog, "entries": catalog["entries"] + [record]})
+        entries = [record if item["id"] == slug else item for item in catalog["entries"]] if existing else catalog["entries"] + [record]
+        updated = canonical({**catalog, "entries": entries})
         if len(updated) > MAX_BYTES:
             raise ValueError("testgo catalog size limit")
         if backup.exists() and backup.read_bytes() != before:
@@ -205,7 +250,7 @@ def apply(config, envelope):
                 os.fsync(out.fileno())
         write_catalog(updated, before)
         try:
-            verify_reader(config, state["StartedAt"], digest(updated), record)
+            verify_reader(config, state["StartedAt"], digest(updated), record, native=locale_revision)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             write_catalog(before, updated)
             raise
