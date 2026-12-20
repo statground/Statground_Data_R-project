@@ -181,6 +181,7 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
                                 env={**os.environ, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN": "false"}))
         if (report["generation"] != generation or report["export_deferred"] or not report["generation_complete"]
                 or not report["workshop_complete"] or report["workshop_export"] != report["workshop_item_count"]
+                or report.get("notebook_display_locales") != 23
                 or not (tree / note).is_file()):
             raise ValueError("certified Community export is incomplete")
         if preserve_locales and (report.get("locale_count") != 23
@@ -220,6 +221,8 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
                               env={**os.environ, "R_ECOSYSTEM_CONTENT_KEY": key}))
     if preserve_locales and verified.get("locale_complete") is not True:
         raise Pending("immutable_locale_readback")
+    if verified.get("notebook_display_verified_objects") != 23:
+        raise Pending("immutable_notebook_display_readback")
     with urlopen(base + "/" + note, timeout=15) as retrieved:
         if retrieved.geturl() != base + "/" + note or retrieved.read(8 << 20) != (tree / note).read_bytes():
             raise ValueError("Notebook immutable CDN bytes differ")
