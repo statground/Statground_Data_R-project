@@ -26,7 +26,8 @@ from qualify_webr_community_locales import COMMIT, LOCALES, PUBLIC_ORIGINS, REPO
 from webr_community_publication_fallback import FallbackError, require_live_locale_parent
 
 
-VERIFIER_COMMIT = "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"
+VERIFIER_COMMIT = "6b12c8793c8500ba2cdc5378404df70a30169929"
+RECORDED_VERIFIER_COMMITS = frozenset({VERIFIER_COMMIT, "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"})
 TOOLS = ("verify_testgo.py", "inventory.py", "prepare.py")
 PLAN = "editorial-readback-plan.json"
 SCHEMA = "webr.r-community.editorial-postflight.v1"
@@ -405,7 +406,8 @@ def publication_status(journal, intent_sha256):
         except FileNotFoundError:
             return {**status, "status": "not_submitted"}
         raise Blocked("community_publication_intent_changed") from None
-    if plan["schema"] != SCHEMA or plan["verifier_commit"] != VERIFIER_COMMIT or plan["journal"] != binding:
+    if (plan["schema"] != SCHEMA or plan["verifier_commit"] not in RECORDED_VERIFIER_COMMITS
+            or plan["journal"] != binding):
         raise Blocked("community_postflight_journal_changed")
     try:
         receipt, receipt_sha = read_record(root / NATIVE_RECEIPT)
@@ -568,7 +570,7 @@ def verify_checkpoint(checkpoint, incoming=None):
         checkpoint_data, checksum = read_record(request_path)
         plan, release = checkpoint_data["plan"], checkpoint_data["release"]
         transition = nonzero_uuid(release["transition_id"])
-        if root.name != transition or plan["schema"] != SCHEMA or plan["verifier_commit"] != VERIFIER_COMMIT:
+        if root.name != transition or plan["schema"] != SCHEMA or plan["verifier_commit"] not in RECORDED_VERIFIER_COMMITS:
             raise Blocked("community_postflight_checkpoint")
         if incoming is not None and (plan, release) != (incoming["plan"], incoming["release"]):
             raise Blocked("community_postflight_transition_conflict")
