@@ -1,7 +1,8 @@
 """Exercise the real SQL loader against its isolated four-endpoint fixture."""
 
-from contextlib import redirect_stdout
-from datetime import datetime
+from contextlib import nullcontext, redirect_stdout
+from datetime import datetime, timedelta
+from functools import partial
 from hashlib import sha256
 from io import StringIO
 import json
@@ -17,7 +18,7 @@ from unittest.mock import Mock, patch
 from export_community_cdn import GENERATION_ROW_FIELDS, derive_key, main as export_cdn
 from owned_publication import Blocked, Conflict, Jobs
 from verify_community_generation_cdn import decrypt_document
-from webr_owned_community_admission import admit, captured_candidate
+from webr_owned_community_admission import admit, captured_candidate, main as admit_cli
 from webr_owned_community_candidate import candidate_directory, require_isolated_network, resume_candidate, store_candidate
 
 
@@ -50,6 +51,17 @@ class CandidateStoreTest(TestCase):
         self.source = source
 
         class FixtureClient(SQL["FakeClient"]):
+            def query(self, endpoint, sql, params=None):
+                if sql == SQL["publisher"].EVIDENCE_SQL and endpoint not in self.proof_rows:
+                    return []
+                if sql == SQL["module"].CURRENT_SNAPSHOT_SQL and endpoint in self.snapshot_rows:
+                    return [
+                        {name: str(value) if type(value) is int else value for name, value in row.items()}
+                        for row in self.snapshot_rows[endpoint]
+                        if row["generation_id"] == params["generation"]
+                    ] or super().query(endpoint, sql, params)
+                return super().query(endpoint, sql, params)
+
             def snapshot_evidence(self, endpoint, generation):
                 evidence = super().snapshot_evidence(endpoint, generation)
                 evidence["cdn_identity_hash"] = sha256(source["uuid"].encode()).hexdigest()
@@ -79,6 +91,10 @@ class CandidateStoreTest(TestCase):
 
     def store(self, job):
         return store_candidate(self.jobs, KEY, job, self.evidence, self.candidate, self.loader,
+                               self.loader_module, self.publisher, self.client, self.config)
+
+    def recover(self, job):
+        return store_candidate(self.jobs, KEY, job, None, None, self.loader,
                                self.loader_module, self.publisher, self.client, self.config)
 
     def test_fixture_snapshot_and_public_handoff_are_loaded_once(self):
@@ -153,6 +169,52 @@ class CandidateStoreTest(TestCase):
                 self.store(admitted)
         recovered = resume_candidate(self.jobs, KEY, admitted)
         self.assertEqual("applied", recovered["state"])
+        self.assertEqual(8, sum(call[0] == "insert_local" for call in self.database.calls))
+
+    def test_completed_load_recovers_after_the_source_slot_without_rescanning(self):
+        read = Mock(return_value=self.evidence)
+        admitted, _ = admit(self.jobs, KEY, SOURCE, SLOT, SLOT, read)
+        with patch("webr_owned_community_candidate.dump_rows", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.store(admitted)
+        self.assertFalse(candidate_directory(self.jobs, admitted).exists())
+        before = len(self.database.calls)
+        key_path = self.config.with_name("receipt-key")
+        key_path.write_bytes(KEY)
+        key_path.chmod(0o600)
+        argv = ["webr_owned_community_admission.py", "--source-sha", SOURCE, "--state", str(self.jobs.root),
+                "--receipt-key", str(key_path), "--client-archive", str(self.client),
+                "--run-key", SLOT.isoformat(), "--prepare-isolated"]
+        output = StringIO()
+        stage = partial(store_candidate, admitted=None, candidate=None, loader=self.loader,
+                        loader_module=self.loader_module, publisher=self.publisher,
+                        client=self.client, config=self.config)
+        with (patch.object(sys, "argv", argv), redirect_stdout(output),
+              patch("webr_owned_community_admission.active_slot", return_value=SLOT + timedelta(minutes=30)),
+              patch("webr_owned_community_admission.observe", return_value=nullcontext((None, stage))) as observe):
+            self.assertEqual(0, admit_cli())
+        observe.assert_called_once_with(SOURCE, self.jobs.root, self.client, isolated=True, generation=None,
+                                        recovering=True)
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["created"])
+        self.assertEqual("applied", result["state"])
+        self.assertEqual("applied", self.jobs.get(admitted["job_id"])["state"])
+        read.assert_called_once_with()
+        after = self.database.calls[before:]
+        self.assertEqual(set(self.publisher.ENDPOINT_NAMES),
+                         {call[1] for call in after if call[2] == self.publisher.EVIDENCE_SQL})
+        self.assertNotIn(self.loader_module.SOURCE_SQL, [call[2] for call in after])
+        self.assertEqual(8, sum(call[0] == "insert_local" for call in self.database.calls))
+
+    def test_different_snapshot_bytes_cannot_resume_even_when_the_proofs_agree(self):
+        admitted, _ = admit(self.jobs, KEY, SOURCE, SLOT, SLOT, lambda: self.evidence)
+        with patch("webr_owned_community_candidate.dump_rows", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                self.store(admitted)
+        self.database.snapshot_rows[self.loader.coordinator][0]["title"] = "changed after storage"
+        with self.assertRaisesRegex(Blocked, "stored_snapshot_changed"):
+            self.recover(admitted)
+        self.assertFalse(candidate_directory(self.jobs, admitted).exists())
         self.assertEqual(8, sum(call[0] == "insert_local" for call in self.database.calls))
 
     def test_external_network_cannot_write_candidate(self):

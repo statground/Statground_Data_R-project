@@ -16,7 +16,9 @@ from owned_publication import (
     Blocked, COMMUNITY_ADMISSION_JOB, COMMUNITY_ADMISSION_MINUTES, Conflict, Jobs,
     REQUEST_SCHEMA, RequestError, canonical, digest, normalize, public_job, signed_receipt, verify_receipt,
 )
-from webr_owned_community_candidate import require_isolated_network, resume_candidate, store_candidate
+from webr_owned_community_candidate import (
+    candidate_attempted, require_isolated_network, resume_candidate, store_candidate,
+)
 from webr_community_publication_fallback import (
     FallbackError, ReaderQualificationError, capture_locale_parent,
     require_live_locale_parent, require_qualified_reader_epochs,
@@ -62,7 +64,7 @@ def captured_candidate(loader_module, publisher, client, endpoints, parent, gene
 
 
 @contextmanager
-def observe(source_sha, state, client_archive, *, isolated=False, generation=None):
+def observe(source_sha, state, client_archive, *, isolated=False, generation=None, recovering=False):
     if isolated:
         require_isolated_network()
     selected = runtime.prelease_source_selection(source_sha)
@@ -86,6 +88,14 @@ def observe(source_sha, state, client_archive, *, isolated=False, generation=Non
                          for name in publisher.ENDPOINT_NAMES]
             sql_client = publisher.Client(client, endpoints)
             require_qualified_reader_epochs(inputs, sql, source_sha=source_sha)
+            config = inputs / "endpoints" / "s1r1.xml"
+            if recovering:
+                if not isolated:
+                    raise Blocked("candidate_write_requires_isolated_admission")
+                loader = loader_module.Loader(sql_client, endpoints)
+                yield None, partial(store_candidate, admitted=None, candidate=None, loader=loader,
+                                    loader_module=loader_module, publisher=publisher, client=client, config=config)
+                return
             if isolated:
                 parent = publisher.Publisher(sql_client, endpoints).latest_state().authority()
             else:
@@ -107,8 +117,7 @@ def observe(source_sha, state, client_archive, *, isolated=False, generation=Non
                 "parent_cdn_base_url": parent["cdn_base_url"], "candidate_plan": plan,
             }
             yield evidence, partial(store_candidate, admitted=evidence, candidate=candidate, loader=loader,
-                                    loader_module=loader_module, publisher=publisher, client=client,
-                                    config=inputs / "endpoints" / "s1r1.xml")
+                                    loader_module=loader_module, publisher=publisher, client=client, config=config)
 
 
 def admit(jobs, key, source_sha, slot, current, read, *, prepare=None):
@@ -140,6 +149,8 @@ def admit(jobs, key, source_sha, slot, current, read, *, prepare=None):
             existing = resume_candidate(jobs, key, job)
             if existing is not None:
                 return existing, created
+            if candidate_attempted(jobs, job):
+                return prepare(job), created
         if job["state"] in ("failed", "blocked"):
             return job, created
         if slot != current:
@@ -185,16 +196,20 @@ def main():
         with ExitStack() as stack:
             stage = None
 
-            def read(generation=None):
+            def read(generation=None, *, recovering=False):
                 nonlocal stage
                 evidence, stage = stack.enter_context(observe(args.source_sha, args.state, args.client_archive,
-                                                               isolated=isolated, generation=generation))
+                                                               isolated=isolated, generation=generation,
+                                                               recovering=recovering))
                 return evidence
 
             def prepare(job):
                 if stage is None:
-                    admitted = verify_receipt(key, job["receipt"])["evidence"]
-                    read(admitted["candidate_plan"]["generation"])
+                    if candidate_attempted(jobs, job):
+                        read(recovering=True)
+                    else:
+                        admitted = verify_receipt(key, job["receipt"])["evidence"]
+                        read(admitted["candidate_plan"]["generation"])
                 return stage(jobs, key, job)
 
             job, created = admit(jobs, key, args.source_sha, slot, now, read,
