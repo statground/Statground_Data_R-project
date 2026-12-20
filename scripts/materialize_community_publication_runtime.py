@@ -7,15 +7,21 @@ import argparse
 import ast
 import base64
 import binascii
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 
@@ -27,12 +33,17 @@ MAX_BUNDLE_BYTES = 256 * 1024
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
 OWNER_INPUT_DIR = Path("/var/lib/webr-community-publication-inputs")
 RUNNER_NAME = "webr-community-publisher-local"
+DATA_REPOSITORY = "statground/Statground_Data_R-project"
 PUBLISHER_USER = "webr_community_generation_publisher"
-SQL_SHA = "c7e3c96d9417a00a18457dbd7ea62aee5938f581"
+SQL_SHA = "bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA64 = re.compile(r"^[0-9a-f]{64}$")
 OWNER_FILES = ("clickhouse-configs.json", "reader-inventory.json", "reader-tokens.json")
 PRELEASE_BUNDLE_FILE = "prelease-runtime-proof.json"
+NATIVE_CLIENT_ARCHIVE_SHA512 = "cdcb883b3ea3632434da3014bd8bca00a0ba1a5a50571fe14bddbf859ce31da3c43306e3bcee66185276cf8c05f4743730d2751dd6a86ac9ec6494d77f9cc0fb"
+NATIVE_CLIENT_MEMBER = "clickhouse-common-static-26.1.2.11/usr/bin/clickhouse"
+MAX_NATIVE_CLIENT_BYTES = 1024 * 1024 * 1024
+GENERATION = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}")
 
 
 class RuntimeInputError(RuntimeError):
@@ -191,14 +202,18 @@ def private_json(body: bytes) -> Any:
         raise RuntimeInputError("owner input JSON is invalid") from None
 
 
-def prelease_source_selection() -> dict:
-    selected = workflow_source_selection()
+def prelease_source_selection(source_sha: str | None = None) -> dict:
+    selected = workflow_source_selection() if source_sha is None else committed_source_selection(source_sha)
     if selected is None:
         raise RuntimeInputError("public runtime qualification source is unbound or invalid")
     return selected
 
 
 def workflow_source_selection() -> dict | None:
+    return committed_source_selection(os.environ.get("GITHUB_SHA", ""))
+
+
+def committed_source_selection(source_sha: str) -> dict | None:
     """Read literal source operands without executing an imported selector.
 
     None preserves the original workflow. Every selector must be a clean,
@@ -230,7 +245,6 @@ def workflow_source_selection() -> dict | None:
             selected = proof.validate_source_selection(selected)
     except (UnicodeError, SyntaxError, ValueError, TypeError):
         raise RuntimeInputError("public runtime qualification source is unbound or invalid") from None
-    source_sha = os.environ.get("GITHUB_SHA", "")
     if source_sha and not SHA40.fullmatch(source_sha) or selected is not None and not source_sha:
         raise RuntimeInputError("public qualification executing source is unavailable")
     try:
@@ -281,6 +295,20 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
     public_path = runtime / PRELEASE_BUNDLE_FILE
     if public_owner_bytes(public_path) != owned[3] or prelease_source_selection() != selected:
         raise RuntimeInputError("source-qualified publisher bundle changed")
+    from verify_community_editorial_release import run_signed_publication
+
+    def publish():
+        return invoke_checked_sql_publisher(
+            [*argv, "--prelease-runtime-proof-bundle", str(public_path)],
+            recheck=lambda: prelease_source_selection() == selected, prelease_selection=selected,
+        )
+
+    return run_signed_publication(runtime, argv, publish)
+
+
+def invoke_checked_sql_publisher(
+    argv: list[str], *, recheck: Callable[[], bool], prelease_selection: dict | None = None,
+) -> int:
     source_root = Path(__file__).resolve().parents[1]
     sql_root = source_root / "statground-sql"
     directory = sql_root / "docker-compose/50005_Clickhouse_Statground"
@@ -320,10 +348,8 @@ def invoke_prelease_publisher(argv: list[str]) -> int:
             module.__file__ = str(directory / (name + ".py"))
             sys.modules[name] = module
             exec(compile(bodies[name], module.__file__, "exec", dont_inherit=True), vars(module))
-        result = sys.modules[names[-1]].main(
-            [*argv, "--prelease-runtime-proof-bundle", str(public_path)],
-            prelease_source_selection=selected)
-        if (prelease_source_selection() != selected or any(
+        result = sys.modules[names[-1]].main(argv, prelease_source_selection=prelease_selection)
+        if (not recheck() or any(
                 stable_fields((directory / (name + ".py")).lstat()) != metadata[name] for name in names)):
             raise RuntimeInputError("source-qualified publisher source custody changed")
         return result
@@ -343,6 +369,108 @@ def invoke_source_selected_publisher(argv: list[str]) -> int:
     publisher = Path(__file__).resolve().parents[1] / "statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py"
     os.execv(sys.executable, [sys.executable, str(publisher), *argv])
     raise RuntimeInputError("legacy publisher did not execute")
+
+
+def install_native_preflight_client(archive: Path, target: Path) -> None:
+    """Extract just the verified workflow client into the private runtime."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with os.fdopen(os.open(archive, flags), "rb") as source:
+        original = os.fstat(source.fileno())
+        if (not archive.is_absolute() or archive.resolve() != archive or not stat.S_ISREG(original.st_mode) or
+                original.st_uid != os.geteuid() or original.st_mode & 0o022 or
+                not 0 < original.st_size <= MAX_NATIVE_CLIENT_BYTES):
+            raise RuntimeInputError("native preflight client package differs")
+        checksum = hashlib.sha512()
+        remaining = original.st_size
+        while remaining:
+            block = source.read(min(remaining, 1024 * 1024))
+            if not block:
+                raise RuntimeInputError("native preflight client package changed")
+            checksum.update(block)
+            remaining -= len(block)
+        if checksum.hexdigest() != NATIVE_CLIENT_ARCHIVE_SHA512:
+            raise RuntimeInputError("native preflight client package differs")
+        source.seek(0)
+        with tarfile.open(fileobj=source, mode="r|gz") as package:
+            member = next((entry for entry in package if entry.name.removeprefix("./") == NATIVE_CLIENT_MEMBER), None)
+            if member is None or not member.isfile() or not 0 < member.size <= MAX_NATIVE_CLIENT_BYTES:
+                raise RuntimeInputError("native preflight client member differs")
+            with package.extractfile(member) as binary, target.open("xb") as destination:
+                shutil.copyfileobj(binary, destination, 1024 * 1024)
+        if (target.stat().st_size != member.size or stable_fields(original) != stable_fields(os.fstat(source.fileno())) or
+                stable_fields(original) != stable_fields(archive.lstat())):
+            raise RuntimeInputError("native preflight client package changed")
+    target.chmod(0o700)
+
+
+def native_runtime_parent(path: Path) -> Path:
+    try:
+        if path != path.resolve(strict=True):
+            raise RuntimeInputError("native owner runtime parent is not canonical")
+        private_owner_directory(path)
+    except OSError:
+        raise RuntimeInputError("native owner runtime parent is unavailable") from None
+    return path
+
+
+def native_preflight(args: argparse.Namespace) -> dict:
+    if (not GENERATION.fullmatch(args.generation) or not GENERATION.fullmatch(args.expected_parent_generation) or
+            not SHA40.fullmatch(args.cdn_commit) or not SHA64.fullmatch(args.cdn_proof_sha256)):
+        raise RuntimeInputError("native preflight candidate identity differs")
+    selected = prelease_source_selection(args.source_sha)
+    configs, inventory, tokens, bundle = native_owner_input_bundles(args.source_sha, SQL_SHA)
+    proof = private_owner_bytes(args.cdn_proof, MAX_BUNDLE_BYTES)
+    if hashlib.sha256(proof).hexdigest() != args.cdn_proof_sha256:
+        raise RuntimeInputError("native preflight CDN proof differs")
+    parent = native_runtime_parent(args.runner_temp)
+    with TemporaryDirectory(prefix="community-preflight-", dir=parent) as scratch:
+        root = Path(scratch)
+        runtime = root / "inputs"
+        materialize(runtime, root, configs, inventory, tokens, prelease_runtime_proof=bundle,
+                    native_source_sha=args.source_sha)
+        proof_path = runtime / "generation-proof.json"
+        write_owner_only(proof_path, proof)
+        client = runtime / "clickhouse-client"
+        install_native_preflight_client(args.client_archive, client)
+        cdn_base = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{args.cdn_commit}"
+        argv = ["preflight", "--generation", args.generation, "--cdn-proof", str(proof_path),
+                "--cdn-base-url", cdn_base, "--reader-inventory", str(runtime / "reader-inventory.json"),
+                "--clickhouse-client", str(client)]
+        for name in ENDPOINTS:
+            argv.extend(("--endpoint", f"{name}={runtime / 'endpoints' / (name + '.xml')}"))
+        with contextlib.redirect_stdout(io.StringIO()) as response, contextlib.redirect_stderr(io.StringIO()):
+            status = invoke_checked_sql_publisher(argv, recheck=lambda: prelease_source_selection(args.source_sha) == selected)
+        if status != 0:
+            raise RuntimeInputError("native preflight candidate or reader verification failed")
+        report = private_json(response.getvalue().encode("utf-8"))
+        if (not isinstance(report, dict) or report.get("status") != "preflight_pass" or
+                report.get("generation") != args.generation or report.get("current_generation") != args.expected_parent_generation or
+                report.get("orphan_bootstrap_ready") is not False or
+                type(report.get("reader_count")) is not int or report["reader_count"] != len(inventory["readers"])):
+            raise RuntimeInputError("native preflight receipt or serving parent differs")
+    return {"status": "preflight_pass", "source_sha": args.source_sha, "sql_sha": SQL_SHA, "bundle_sha256": selected["bundle_sha256"],
+            "generation": args.generation, "current_generation": args.expected_parent_generation,
+            "cdn_commit": args.cdn_commit, "cdn_proof_sha256": args.cdn_proof_sha256, "reader_count": report["reader_count"]}
+
+
+def native_preflight_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="materialize_community_publication_runtime.py native-preflight")
+    parser.add_argument("--source-sha", required=True)
+    parser.add_argument("--runner-temp", required=True, type=Path)
+    parser.add_argument("--generation", required=True)
+    parser.add_argument("--expected-parent-generation", required=True)
+    parser.add_argument("--cdn-commit", required=True)
+    parser.add_argument("--cdn-proof", required=True, type=Path)
+    parser.add_argument("--cdn-proof-sha256", required=True)
+    parser.add_argument("--client-archive", required=True, type=Path)
+    try:
+        result = native_preflight(parser.parse_args(argv))
+    except (OSError, KeyError, tarfile.TarError, EOFError):
+        return report_blocked("native preflight runtime inputs unavailable")
+    except RuntimeInputError as exc:
+        return report_blocked(str(exc))
+    print(json.dumps(result, sort_keys=True))
+    return 0
 
 
 def stable_fields(entry: os.stat_result) -> tuple:
@@ -415,16 +543,42 @@ def owner_input_bundles(owner_dir: Path, source_sha: str, sql_sha: str, environm
 
     Environment/Git checks prove consistency, not protected-job authentication.
     """
-    selected = prelease_source_selection() if prelease_runtime_proof else None
-    if (owner_dir != OWNER_INPUT_DIR or os.geteuid() == 0 or
-            environment.get("RUNNER_NAME") != RUNNER_NAME or environment.get("RUNNER_ENVIRONMENT") != "self-hosted" or
-            environment.get("GITHUB_REPOSITORY") != "statground/Statground_Data_R-project" or
-            not SHA40.fullmatch(source_sha) or sql_sha != SQL_SHA):
+    if (environment.get("RUNNER_NAME") != RUNNER_NAME or environment.get("RUNNER_ENVIRONMENT") != "self-hosted" or
+            environment.get("GITHUB_REPOSITORY") != DATA_REPOSITORY or environment.get("GITHUB_SHA") != source_sha):
         raise RuntimeInputError("owner input runner or source context differs")
+    selector = prelease_source_selection if prelease_runtime_proof else None
+    return _sealed_owner_inputs(owner_dir, source_sha, sql_sha, selector)
+
+
+def native_owner_input_bundles(source_sha: str, sql_sha: str) -> tuple[Any, ...]:
+    """Load the same sealed, source-qualified inputs under the server owner."""
+    def selection() -> dict:
+        return prelease_source_selection(source_sha)
+
+    try:
+        return _sealed_owner_inputs(OWNER_INPUT_DIR, source_sha, sql_sha, selection, native=True)
+    except (OSError, KeyError):
+        raise RuntimeInputError("native owner publication qualification unavailable; private details withheld") from None
+
+
+def _sealed_owner_inputs(
+    owner_dir: Path, source_sha: str, sql_sha: str,
+    select_source: Callable[[], dict] | None, *, native: bool = False,
+) -> tuple[Any, ...]:
+    if (owner_dir != OWNER_INPUT_DIR or os.geteuid() == 0 or
+            not SHA40.fullmatch(source_sha) or sql_sha != SQL_SHA):
+        raise RuntimeInputError("owner input identity or source context differs")
+    selected = select_source() if select_source is not None else None
+    prelease_runtime_proof = selected is not None
     source_root = Path(__file__).resolve().parents[1]
     try:
         actual_source = subprocess.check_output(["git", "-C", str(source_root), "rev-parse", "HEAD"],
                                                 stderr=subprocess.DEVNULL, timeout=5).decode().strip()
+        if native:
+            origin = subprocess.check_output(["git", "-C", str(source_root), "remote", "get-url", "origin"],
+                                             stderr=subprocess.DEVNULL, timeout=5).decode().strip()
+            if origin not in (f"git@github.com:{DATA_REPOSITORY}.git", f"https://github.com/{DATA_REPOSITORY}.git"):
+                raise RuntimeInputError("native owner repository identity differs")
         source_hashes = {}
         for name in ("scripts/materialize_community_publication_runtime.py", ".github/workflows/r-project-all.yml"):
             committed = subprocess.check_output(["git", "-C", str(source_root), "show", source_sha + ":" + name],
@@ -437,7 +591,7 @@ def owner_input_bundles(owner_dir: Path, source_sha: str, sql_sha: str, environm
             checked_prelease_parser_source(source_root, source_sha)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise RuntimeInputError("owner input source identity unavailable") from None
-    if actual_source != source_sha or environment.get("GITHUB_SHA") != source_sha:
+    if actual_source != source_sha:
         raise RuntimeInputError("owner input source identity differs")
     before = private_owner_directory(owner_dir)
     with os.scandir(owner_dir) as entries:
@@ -502,7 +656,7 @@ def owner_input_bundles(owner_dir: Path, source_sha: str, sql_sha: str, environm
         raise RuntimeInputError("owner input reader revision differs")
     if prelease_runtime_proof:
         validate_prelease_bundle(public_body, bundles[1], selected)
-        if stable_fields(before) != stable_fields(after) or prelease_source_selection() != selected:
+        if stable_fields(before) != stable_fields(after) or select_source() != selected:
             raise RuntimeInputError("owner public qualification custody differs")
         return (*bundles, public_body)
     return tuple(bundles)
@@ -544,9 +698,11 @@ def materialize(
     configs_bundle: Any,
     inventory_bundle: Any,
     tokens_bundle: Any,
-    *, prelease_runtime_proof: bytes | None = None,
+    *, prelease_runtime_proof: bytes | None = None, native_source_sha: str | None = None,
 ) -> dict[str, int | str]:
-    selected = prelease_source_selection() if prelease_runtime_proof is not None else None
+    if native_source_sha is not None and prelease_runtime_proof is None:
+        raise RuntimeInputError("native owner runtime requires a qualified prelease bundle")
+    selected = prelease_source_selection(native_source_sha) if prelease_runtime_proof is not None else None
     runtime_dir, _ = checked_destination(runtime_dir, runner_temp)
     configs, readers = validate_bundles(configs_bundle, inventory_bundle, tokens_bundle)
     if prelease_runtime_proof is not None:
@@ -600,28 +756,46 @@ def materialize(
     }
 
 
+def report_blocked(error: str) -> int:
+    print(json.dumps({"status": "blocked", "error": error}, sort_keys=True), file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["native-preflight"]:
+        return native_preflight_main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-dir", type=Path)
     parser.add_argument("--runner-temp", type=Path)
     parser.add_argument("--validate-inputs", action="store_true")
+    parser.add_argument("--native-owner", action="store_true", help="use the sealed inputs on the owner server")
     parser.add_argument("--owner-input-dir", type=Path)
     parser.add_argument("--source-sha", default="")
     parser.add_argument("--sql-sha", default="")
     parser.add_argument("--prelease-runtime-proof-bundle", type=Path)
     args = parser.parse_args(argv)
     try:
-        selected = workflow_source_selection()
         public_bundle = args.prelease_runtime_proof_bundle
-        if selected is not None:
-            expected_bundle = OWNER_INPUT_DIR / PRELEASE_BUNDLE_FILE
-            if args.owner_input_dir != OWNER_INPUT_DIR or public_bundle not in (None, expected_bundle):
-                raise RuntimeInputError("source-selected publication requires the fixed owner bundle")
-            public_bundle = expected_bundle
-        elif public_bundle is not None:
-            prelease_source_selection()
-        loaded = input_bundles(dict(os.environ), args.owner_input_dir, args.source_sha, args.sql_sha,
-                               prelease_runtime_proof_bundle=public_bundle)
+        native_source_sha = args.source_sha if args.native_owner else None
+        if args.native_owner:
+            public_bundle_path = OWNER_INPUT_DIR / PRELEASE_BUNDLE_FILE
+            if args.owner_input_dir not in (None, OWNER_INPUT_DIR) or public_bundle not in (None, public_bundle_path):
+                raise RuntimeInputError("native owner publication requires the fixed owner bundle")
+            selected = prelease_source_selection(native_source_sha)
+            public_bundle = public_bundle_path
+            loaded = native_owner_input_bundles(args.source_sha, args.sql_sha)
+        else:
+            selected = workflow_source_selection()
+            if selected is not None:
+                expected_bundle = OWNER_INPUT_DIR / PRELEASE_BUNDLE_FILE
+                if args.owner_input_dir != OWNER_INPUT_DIR or public_bundle not in (None, expected_bundle):
+                    raise RuntimeInputError("source-selected publication requires the fixed owner bundle")
+                public_bundle = expected_bundle
+            elif public_bundle is not None:
+                prelease_source_selection()
+            loaded = input_bundles(dict(os.environ), args.owner_input_dir, args.source_sha, args.sql_sha,
+                                   prelease_runtime_proof_bundle=public_bundle)
         bundles = loaded[:3]
         public_body = loaded[3] if public_bundle is not None else None
         if args.validate_inputs:
@@ -630,12 +804,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if args.runtime_dir is None or args.runner_temp is None:
                 raise RuntimeInputError("runtime-dir and runner-temp are required")
-            result = materialize(args.runtime_dir, args.runner_temp, *bundles, prelease_runtime_proof=public_body)
-        if workflow_source_selection() != selected:
+            if args.native_owner:
+                native_runtime_parent(args.runner_temp)
+            result = materialize(args.runtime_dir, args.runner_temp, *bundles, prelease_runtime_proof=public_body,
+                                 native_source_sha=native_source_sha)
+        current = prelease_source_selection(native_source_sha) if args.native_owner else workflow_source_selection()
+        if current != selected:
             raise RuntimeInputError("source-selected workflow mode changed")
     except RuntimeInputError as exc:
-        print(json.dumps({"status": "blocked", "error": str(exc)}, sort_keys=True), file=sys.stderr)
-        return 2
+        return report_blocked(str(exc))
     print(json.dumps(result, sort_keys=True))
     return 0
 

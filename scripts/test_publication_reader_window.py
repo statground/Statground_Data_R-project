@@ -28,8 +28,8 @@ import uuid
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-SQL_SHA = "c7e3c96d9417a00a18457dbd7ea62aee5938f581"
-PUBLISHER_SHA256 = "aef0589bb259e249be4cba50705b86b87d0dc59f6a6e06609010f2f499d65bfb"
+SQL_SHA = "bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c"
+PUBLISHER_SHA256 = "1c8d0d944bcfb6aa98e8d6f401ced646325b47b8d6acaac4598e7fd043104ac5"
 
 
 def scheduled_arguments():
@@ -48,6 +48,9 @@ def scheduled_arguments():
         executable = tmp / "python"
         executable.write_text(
             "#!" + sys.executable + "\nimport json,os,sys\n"
+            "if 'locale_parent_authority' in sys.argv[2]:\n"
+            "    print('b' * 64)\n"
+            "    sys.exit(0)\n"
             "open(os.environ['WINDOW_ARGV_CAPTURE'],'w').write(json.dumps(sys.argv[1:]))\n"
             "print('{}')\n")
         executable.chmod(0o700)
@@ -80,14 +83,14 @@ def checked(path, size, digest):
 
 
 def pinned_fixtures(path):
-    raw = checked(path, 199709, PUBLISHER_SHA256)
+    raw = checked(path, 201961, PUBLISHER_SHA256)
     module = types.ModuleType("natural_reader95_pinned_sql")
     module.__file__ = str(path)
     sys.modules[module.__name__] = module
     exec(compile(raw, str(path), "exec"), vars(module))
     source = Path(path).parent / "tests/test_webr_community_generation_publisher.py"
-    raw = checked(source, 119241,
-                  "050b2b5cfc8215c5568e67f2285d7a08ce169c83ffe652e02d4576fa72e88adb")
+    raw = checked(source, 120204,
+                  "9ef3046f463f3945aba90bd0d8ccfe6fa67028aa02acf56d0be151588457fb47")
     constants = {"GENERATION", "OLD_GENERATION", "CDN_BASE_URL", "OLD_CDN_BASE_URL",
                  "INVENTORY_UUID", "EPOCH_UUID", "RESTARTED_EPOCH_UUID", "READER_ENDPOINT",
                  "TRANSITION_ENDPOINT", "ACK_PRIVILEGE_SQL"}
@@ -124,8 +127,9 @@ class ScheduledCommandTests(unittest.TestCase):
         self.assertEqual(args[1], "publish")
         self.assertEqual(args[args.index("--reader-timeout-seconds") + 1], "90")
         self.assertEqual(args.count("--reader-timeout-seconds"), 1)
+        self.assertEqual(args[args.index("--expected-parent-authority-sha256") + 1], "b" * 64)
 
-    def test_schedule_and_protected_sql_pin_are_unchanged(self):
+    def test_schedule_is_unchanged_and_protected_sql_pins_match(self):
         wrapper = ROOT / ".github/workflows/r-project-community-publication.yml"
         self.assertEqual(hashlib.sha256(wrapper.read_bytes()).hexdigest(),
                          "22e76db7d5c8bf127f79740dc9573e1275bcacbc84e12273ac98832f1a850871")
@@ -148,6 +152,9 @@ class PinnedPublisherWindowTests(unittest.TestCase):
     def run_cli(self, harness, *, use_default=False):
         m, f = self.m, self.fixture
         args = scheduled_arguments()[1:]
+        args[args.index("--expected-parent-authority-sha256") + 1] = m.canonical_json_hash(
+            harness.client.current_authority(),
+        )
         if use_default:
             index = args.index("--reader-timeout-seconds")
             del args[index:index + 2]

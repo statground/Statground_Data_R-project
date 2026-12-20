@@ -8,6 +8,35 @@ import publish_webr_editorial_notebook as publisher
 
 
 class EditorialPublicationTest(unittest.TestCase):
+    def test_first_insert_requires_matching_testgo(self):
+        row = {"uuid": "same-id"}
+        with (patch.object(publisher, "readback", return_value=False),
+              patch.object(publisher, "require_testgo", side_effect=ValueError("testgo failed")),
+              patch.object(publisher, "insert_json_each_row") as insert):
+            with self.assertRaisesRegex(ValueError, "testgo failed"):
+                publisher.register({}, row, True)
+            insert.assert_not_called()
+
+    def test_first_insert_follows_matching_testgo(self):
+        row = {"uuid": "same-id"}
+        events = []
+        with (patch.object(publisher, "readback", side_effect=[False, True]),
+              patch.object(publisher, "require_testgo", side_effect=lambda _: events.append("testgo")),
+              patch.object(publisher, "insert_json_each_row", side_effect=lambda *_: events.append("insert"))):
+            self.assertEqual(publisher.register({}, row, True), "registered")
+        self.assertEqual(events, ["testgo", "insert"])
+
+    def test_testgo_reader_rejects_different_r_output(self):
+        row = {"uuid_share": "same-id", "title": "Notebook", "description": "Details",
+               **{name: "[]" for name in publisher.FIELDS}}
+        item = {"title": row["title"], "description": row["description"],
+                **{name: [] for name in publisher.FIELDS}}
+        response = {"ok": True, "can_edit": False, "item": item}
+        with patch.object(publisher, "public_response", side_effect=lambda *_: json.dumps(response)):
+            self.assertTrue(publisher.notebook_reader_matches(publisher.TESTGO, row))
+            item["data_rcode_result"] = [{"id": 1, "output": "different output"}]
+            self.assertFalse(publisher.notebook_reader_matches(publisher.TESTGO, row))
+
     def test_native_receipt_is_retried_until_publicly_visible(self):
         slug = "2026-12-13-centenarian-rankings"
         blob = "a" * 40

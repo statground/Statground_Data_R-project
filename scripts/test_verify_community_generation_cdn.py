@@ -103,6 +103,7 @@ class CommunityGenerationCDNVerifyTest(unittest.TestCase):
                 result = verifier.verify(base, proof_path, [(path, index_path)], 1, 0)
             self.assertEqual(result["status"], "verified")
             self.assertEqual(result["asset_count"], 1)
+            self.assertEqual(result["proof_sha256"], hashlib.sha256(proof_bytes).hexdigest())
 
             corrupted_index = index_bytes.replace(b'"ciphertext":"', b'"ciphertext":"X', 1)
             with mock.patch.object(
@@ -151,8 +152,7 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
             'withdrawal_revision': 1, 'account_authority_revision': 2, 'category_authority_revision': 3,
         }))
         index = self.root / 'community/ko/index.json'
-        index.parent.mkdir(parents=True, exist_ok=True)
-        index.write_bytes(b'{"existing":"index"}')
+        self.write_document('community/ko/index.json', {'schema': GENERATION_MANIFEST_SCHEMA, 'items': {}})
         self.assets = [('community/ko/index.json', index),
                        ('community/ko/workshop/index.json', self.root / 'community/ko/workshop/index.json')]
         self.refresh_remote()
@@ -184,6 +184,189 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
         kwargs = {'workshop_root': self.root, 'workshop_key': self.key} if 'workshop_root' in inspect.signature(verifier.verify).parameters else {}
         with mock.patch.object(verifier.urllib.request, 'build_opener', return_value=opener or FakeOpener(self.remote, self.commit)):
             return verifier.verify(self.base, self.proof, self.assets, 1, 0, **kwargs)
+
+    def test_covers_require_exact_webp_bytes_mime_and_commit(self) -> None:
+        cover = b'RIFF0000WEBPworkshop-cover'
+        path = f'community/ko/workshop/covers/{hashlib.sha256(cover).hexdigest()}.webp'
+        target = self.root / path
+        target.parent.mkdir()
+        target.write_bytes(cover)
+        item = self.items['rconf-source-0']
+        item.update(cover_image_path=path, cover_image_alt='A speaker at the Workshop')
+        self.write_catalog()
+        self.refresh_remote()
+        image_url = self.base + '/' + path
+        self.remote[image_url] = cover
+        class ImageOpener(FakeOpener):
+            mode = ''
+
+            def open(self, request, timeout):
+                response = super().open(request, timeout)
+                if request.full_url == image_url:
+                    response.headers['Content-Type'] = 'image/webp'
+                    if self.mode == 'mime':
+                        response.headers['Content-Type'] = 'application/octet-stream'
+                    elif self.mode == 'version':
+                        response.headers['x-jsd-version'] = 'f' * 40
+                    elif self.mode == 'bytes':
+                        response.body += b'changed'
+                return response
+
+        opener = ImageOpener(self.remote, self.commit)
+        self.run_verify(opener)
+        for mode in ('mime', 'version', 'bytes'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'Workshop complete immutable inventory'):
+                opener.mode = mode
+                self.run_verify(opener)
+        target.write_bytes(cover + b'changed')
+        with self.assertRaisesRegex(ValueError, 'WebP content address'):
+            self.run_verify(opener)
+
+    def test_notebook_display_checks_all_23_committed_objects(self) -> None:
+        from export_community_cdn import (
+            NOTEBOOK_BOT_UUID, NOTEBOOK_LIST_LOCALE_SCHEMA, community_document_bytes,
+        )
+        from owned_publication import digest
+        from r_ecosystem_locales import SUPPORTED_LANGUAGES
+
+        uid = "00000000-0000-0000-0000-000000000003"
+        proof = json.loads(self.proof.read_bytes())
+        item = {"uuid": uid, "source": "notebook", "user_uuid": NOTEBOOK_BOT_UUID}
+        manifest = {**proof, "schema": GENERATION_MANIFEST_SCHEMA, "items": {uid: item}, "notebook_display": {}}
+        for lang in SUPPORTED_LANGUAGES:
+            document = {
+                "schema": NOTEBOOK_LIST_LOCALE_SCHEMA, "language": lang, "generation": proof["generation"],
+                "content_hash": proof["content_hash"],
+                "items": {uid: {"title": f"{lang} title", "summary": f"{lang} summary", "source_sha256": "a" * 64}},
+            }
+            manifest["notebook_display"][lang] = digest(community_document_bytes(document))
+            path = f"community/notebook-display/{lang}.json"
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(encrypt_document(document, self.key, path, lang, "")))
+        self.write_document("community/ko/index.json", manifest)
+        self.refresh_remote()
+        receipt = self.run_verify()
+        self.assertEqual(receipt["notebook_display_verified_objects"], 23)
+        self.assertNotIn("locale_complete", receipt)
+
+        remote_path = self.base + "/community/notebook-display/ru.json"
+        original = self.remote[remote_path]
+        self.remote[remote_path] = original + b"\n"
+        with self.assertRaisesRegex(ValueError, "Notebook display locales complete immutable inventory is unavailable"):
+            self.run_verify()
+
+    def test_locale_generation_requires_each_exact_index_and_body_shard(self) -> None:
+        from community_locale_cdn import LOCALES, bodies_path, build_documents
+        from owned_publication import Blocked, canonical, digest
+
+        uid = 'b494a6e0-2428-241f-060a-d1bb814646d3'
+        proof = json.loads(self.proof.read_bytes())
+        item = {'uuid': uid, 'source': 'rcommunity', 'category_url': 'rcommunity', 'source_id': 'community:test'}
+        manifest = {**proof, 'schema': GENERATION_MANIFEST_SCHEMA, 'items': {uid: item}}
+        variants = {locale: {'title': f'Title {locale}', 'summary': f'Summary {locale}', 'body_markdown': 'Body'}
+                    for locale in LOCALES}
+        hashes = {uid: {locale: digest(canonical(fields)) for locale, fields in variants.items()}}
+        article = {'uuid': uid, 'source_id': item['source_id'], 'base_sha256': 'd' * 64,
+                   'locales': {'variants': variants}}
+        html = {uid: {locale: f'<p>Body {locale}</p>' for locale in LOCALES}}
+        with self.assertRaisesRegex(Blocked, 'community_locale_export_parent'):
+            build_documents({**manifest, 'items': {}}, [article], html, hashes)
+        indexes, documents = build_documents(manifest, [article], html, hashes)
+        self.assertEqual(set(indexes), LOCALES)
+        self.assertEqual(len(documents), 46)
+        self.write_document('community/ko/index.json', {**manifest, 'locale_indexes': indexes})
+        for path, (locale, document) in documents.items():
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(encrypt_document(document, self.key, path, locale, '')))
+        self.refresh_remote()
+        self.assertEqual(self.run_verify()['locale_verified_objects'], 46)
+
+        path = bodies_path('uk', uid[:2])
+        corrupt = dict(self.remote)
+        corrupt[self.base + '/' + path] += b' '
+        with self.assertRaisesRegex(ValueError, 'Community locales complete immutable inventory'):
+            self.run_verify(FakeOpener(corrupt, self.commit))
+
+        language, shard = documents[path]
+        altered = {**shard, 'items': {uid: '<p>Updated after TEST</p>'}}
+        (self.root / path).write_text(json.dumps(encrypt_document(altered, self.key, path, language, '')))
+        with self.assertRaisesRegex(ValueError, 'translations do not match their index hash'):
+            self.run_verify()
+
+    def test_locale_export_rebinds_all_verified_variants_from_the_active_commit(self) -> None:
+        import subprocess
+
+        from community_locale_cdn import LOCALES, bodies_path, build_documents, index_path, retained_locale_documents
+        from owned_publication import Blocked, canonical, digest
+
+        kept, changed, withdrawn, fresh = [f"b4000000-0000-0000-0000-{n:012d}" for n in range(1, 5)]
+        before_items = {uid: {"uuid": uid, "source": "rcommunity", "category_url": "rcommunity",
+                              "source_id": "community:test", "title": f"Original {uid}", "content": "Original body"}
+                        for uid in (kept, changed, withdrawn, fresh)}
+        variants = {code: {"title": f"Title {code}", "summary": f"Summary {code}", "body_markdown": "Body"}
+                    for code in LOCALES}
+        hashes = {code: digest(canonical(fields)) for code, fields in variants.items()}
+
+        def documents_for(manifest, ids):
+            articles = [{"uuid": uid, "source_id": "community:test", "base_sha256": digest(uid.encode()),
+                         "locales": {"variants": variants}} for uid in ids]
+            html = {uid: {code: f"<p>{uid} {code}</p>" for code in LOCALES} for uid in ids}
+            return build_documents(manifest, articles, html, {uid: hashes for uid in ids})
+
+        def manifest_for(generation, items):
+            return {"schema": GENERATION_MANIFEST_SCHEMA, "complete": True, "generation": generation,
+                    "item_count": len(items), "identity_hash": digest("\n".join(sorted(items)).encode()),
+                    "content_hash": digest(go_canonical_json_bytes(items)), "items": items,
+                    "withdrawal_revision": 1, "account_authority_revision": 2, "category_authority_revision": 3}
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", self.root, *args], stderr=subprocess.PIPE).decode().strip()
+
+        before = manifest_for("2026-12-15 00:00:00.123456", before_items)
+        indexes, locale_documents = documents_for(before, [kept, changed, withdrawn])
+        self.write_document("community/ko/index.json", {**before, "locale_indexes": indexes})
+        for path, (language, document) in locale_documents.items():
+            dest = self.root / path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(encrypt_document(document, self.key, path, language, "")))
+        git("init", "-q")
+        git("remote", "add", "origin", "https://github.com/statground/web-r_CDN2_community.git")
+        git("add", "community")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Known serving parent")
+        parent_commit = git("rev-parse", "HEAD")
+        parent = {"complete": True, "cdn_base_url": f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{parent_commit}",
+                  "cdn_content_hash": before["content_hash"], "cdn_identity_hash": before["identity_hash"],
+                  "cdn_item_count": before["item_count"], "generation": before["generation"],
+                  **{key: before[key] for key in ("withdrawal_revision", "account_authority_revision", "category_authority_revision")}}
+        # A staged or uncommitted file at the same checkout is not the serving parent.
+        (self.root / index_path("uk")).write_text("uncommitted replacement")
+        after_items = {kept: before_items[kept], changed: {**before_items[changed], "content": "Updated body"},
+                       fresh: before_items[fresh]}
+        after = manifest_for("2026-12-16 00:00:00.123456", after_items)
+        _, fresh_documents = documents_for(after, [fresh])
+        after_indexes, after_documents, counts = retained_locale_documents(self.root, self.key, parent, after, fresh_documents)
+        self.assertEqual(set(after_indexes), LOCALES)
+        self.assertEqual(counts, {"locale_retained_article_count": 1, "locale_changed_article_count": 1,
+                                  "locale_removed_article_count": 1})
+        for language in LOCALES:
+            index = after_documents[index_path(language)][1]
+            self.assertEqual(index["generation"], after["generation"])
+            self.assertEqual(index["base_content_hash"], after["content_hash"])
+            self.assertEqual(set(index["items"]), {kept, fresh})
+            self.assertEqual(index["items"][kept], locale_documents[index_path(language)][1]["items"][kept])
+            self.assertEqual(set(after_documents[bodies_path(language, kept[:2])][1]["items"]), {kept, fresh})
+        with self.assertRaisesRegex(Blocked, "parent_manifest"):
+            retained_locale_documents(self.root, self.key, {**parent, "cdn_content_hash": "0" * 64}, after, fresh_documents)
+        self.proof.write_text(json.dumps({**{field: after[field] for field in verifier.PROOF_KEYS},
+                                         "schema": GENERATION_PROOF_SCHEMA}))
+        self.write_document("community/ko/index.json", {**after, "locale_indexes": after_indexes})
+        for path, (language, document) in after_documents.items():
+            target = self.root / path
+            target.write_text(json.dumps(encrypt_document(document, self.key, path, language, "")))
+        self.refresh_remote()
+        self.assertEqual(self.run_verify()["locale_verified_objects"], 46)
 
     def test_index_success_cannot_hide_missing_unchanged_detail(self) -> None:
         import urllib.error

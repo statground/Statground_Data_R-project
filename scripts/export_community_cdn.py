@@ -24,7 +24,9 @@ from typing import Any
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from clickhouse_http import build_clickhouse_url
+from community_workshop_cover_assets import WORKSHOP_COVER_DIR
 from workspace_paths import workspace_repo
+from r_ecosystem_locales import SUPPORTED_LANGUAGES
 from export_r_ecosystem_cdn import (
     ClickHouseExportError,
     clickhouse_error_category,
@@ -46,6 +48,7 @@ GENERATION_ROW_FIELDS = frozenset({
     "account_authority_revision", "category_authority_revision",
 })
 CONTENT_SCHEMA = "web-r.community.content.plain.v1"
+NOTEBOOK_LIST_LOCALE_SCHEMA = "webr.notebook.list-locale.v1"
 WORKSHOP_MANIFEST_SCHEMA = "web-r.community.workshop.manifest.plain.v1"
 WORKSHOP_CONTENT_SCHEMA = "web-r.community.workshop.content.plain.v1"
 KEY_PURPOSE = "web-r:community-content:v1"
@@ -123,6 +126,10 @@ def main() -> int:
         "--generation-rows-file", type=Path,
         help="owner-only exact public-serving JSONEachRow output from the SQL publisher principal",
     )
+    parser.add_argument("--locale-input", type=Path, help="owner-only input for signed and verified Community translations")
+    parser.add_argument("--locale-parent", type=Path, help="owner-only current native authority for retaining Community locales")
+    parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
+    parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified locale and cover inputs")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -143,10 +150,29 @@ def main() -> int:
         candidate_receipt = load_candidate_json(args.candidate_receipt, 64 * 1024)
         candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
     else:
-        if args.candidate_receipt or args.candidate_projection or args.generation_rows_file or args.require_editorial_workshop:
+        if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
+                or args.require_editorial_workshop or args.locale_input or args.locale_parent or args.workshop_cover_input
+                or args.editorial_handoff):
             raise SystemExit("candidate evidence requires --generation")
         candidate_receipt = None
         candidate_projection = None
+
+    authority = load_candidate_json(args.locale_parent, 64 * 1024, owner_only=True) if args.locale_parent else None
+    authority_hash = hashlib.sha256(go_canonical_json_bytes(authority)).hexdigest() if authority is not None else ""
+    editorial, editorial_result = {}, {}
+    if args.editorial_handoff:
+        if authority is None or args.locale_input or args.workshop_cover_input:
+            raise SystemExit("--editorial-handoff requires --locale-parent and a single input path")
+        from community_editorial_handoff import read_handoff
+        from owned_publication import Blocked
+
+        try:
+            editorial, editorial_result = read_handoff(args.editorial_handoff, authority_hash)
+        except Blocked as exc:
+            raise SystemExit(f"Community editorial handoff blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Community editorial handoff is unavailable or invalid") from None
+    expected_candidates = editorial_result.get("editorial_packet_candidate_sha256", {})
 
     try:
         if generation:
@@ -318,6 +344,43 @@ def main() -> int:
     add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
     apply_reviewed_workshop_covers(workshop_manifest_items)
 
+    cover_documents, cover_result = {}, {}
+    cover_settings = editorial.get("covers")
+    if authority is not None or args.workshop_cover_input or cover_settings is not None or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
+        from community_locale_cdn import PARENT_BASE
+        from community_workshop_cdn import workshop_cover_documents
+        from owned_publication import Blocked
+        from qualify_webr_workshop_covers import qualify as qualify_workshop_covers
+
+        try:
+            approved_covers = {}
+            if args.workshop_cover_input:
+                cover_settings = load_candidate_json(args.workshop_cover_input, 64 * 1024, owner_only=True)
+            if cover_settings is not None:
+                approved_covers, cover_result = qualify_workshop_covers(
+                    cover_settings, expected_candidate_sha256=expected_candidates.get("covers"),
+                )
+            parent_revision = None
+            expected_parent = cover_result.get("workshop_cover_public_parent")
+            if authority is not None:
+                base = PARENT_BASE.fullmatch(authority.get("cdn_base_url", ""))
+                if base is None or expected_parent not in (None, authority_hash):
+                    raise Blocked("workshop_cover_inheritance_parent_changed")
+                parent_revision = base[1]
+                expected_parent = authority_hash
+            cover_documents = workshop_cover_documents(
+                cdn_root, workshop_manifest_items, approved_covers, expected_parent,
+                parent_revision=parent_revision,
+            )
+            if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
+                raise Blocked("workshop_cover_output_path")
+        except Blocked as exc:
+            raise SystemExit(f"Workshop cover export blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Workshop cover source, parent or publication evidence is invalid") from None
+    if cover_documents:
+        cover_result["workshop_cover_asset_count"] = len(cover_documents)
+
     generation_proof: dict[str, Any] | None = None
     if generation:
         if args.require_editorial_workshop:
@@ -356,6 +419,68 @@ def main() -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "items": manifest_items,
         }
+    notebook_locale_documents = {}
+    if generation:
+        notebook_ids = sorted(
+            uuid for uuid, item in manifest_items.items()
+            if item["source"] == "notebook" and item["user_uuid"] == NOTEBOOK_BOT_UUID
+        )
+        notebook_display_rows = []
+        try:
+            for offset in range(0, len(notebook_ids), 256):
+                notebook_display_rows.extend(fetch_json_rows(
+                    env, notebook_sql(0, display_ids=notebook_ids[offset:offset + 256]),
+                    query_name="community_notebook_display",
+                ))
+        except ClickHouseExportError as exc:
+            if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
+                print(json.dumps(deferred_community_export_result(exc), ensure_ascii=False))
+                return 0
+            raise SystemExit(str(exc)) from exc
+        notebook_locale_documents = notebook_display_documents(manifest, notebook_display_rows)
+        if notebook_locale_documents:
+            manifest["notebook_display"] = {
+                locale: hashlib.sha256(community_document_bytes(document)).hexdigest()
+                for locale, document in notebook_locale_documents.items()
+            }
+    locale_documents, locale_result = {}, dict(editorial_result)
+    if generation:
+        locale_result["notebook_display_locales"] = len(notebook_locale_documents)
+        locale_result["notebook_display_items"] = len(notebook_locale_documents.get("ko", {}).get("items", {}))
+    locale_settings = editorial.get("locales")
+    if args.locale_input or locale_settings is not None or authority is not None or generation and (cdn_root / "community/locales").is_dir():
+        from community_locale_cdn import index_path, qualified_documents, retained_locale_documents
+        from owned_publication import Blocked
+
+        try:
+            indexes, proof = {}, {}
+            if args.locale_input:
+                locale_settings = load_candidate_json(args.locale_input, 64 * 1024, owner_only=True)
+            if locale_settings is not None:
+                indexes, locale_documents, proof = qualified_documents(
+                    locale_settings, manifest, expected_candidate_sha256=expected_candidates.get("locales"),
+                )
+                locale_result.update(locale_test_job_id=proof["test_job_id"],
+                                     locale_candidate_sha256=proof["candidate_sha256"])
+            if authority is not None:
+                parent_matches = not proof or proof["public_parent"] == authority_hash
+                cover_matches = cover_result.get("workshop_cover_public_parent", authority_hash) == authority_hash
+                if not parent_matches or not cover_matches:
+                    raise Blocked("community_locale_export_parent_changed")
+                indexes, locale_documents, retained = retained_locale_documents(cdn_root, key, authority, manifest, locale_documents)
+                locale_result.update(retained, locale_parent_generation=authority["generation"],
+                                     locale_parent_authority=authority_hash)
+            elif (cdn_root / "community/locales").is_dir():
+                raise Blocked("community_locale_parent_required")
+        except Blocked as exc:
+            raise SystemExit(f"Community locale export blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Community locale export input or evidence is invalid") from None
+        if indexes:
+            manifest["locale_indexes"] = indexes
+        localized = locale_documents.get(index_path("ko"), (None, {"items": {}}))[1]["items"]
+        locale_result.update(locale_artifact_count=len(locale_documents), locale_count=len(indexes),
+                             locale_article_count=len(localized))
     workshop_manifest = {
         "schema": WORKSHOP_MANIFEST_SCHEMA,
         "language": language,
@@ -380,12 +505,26 @@ def main() -> int:
         if generation_proof is not None:
             dry_result.update(generation_export_result(generation_proof))
         dry_result.update(workshop_export_result(workshop_proof))
+        dry_result.update(locale_result)
+        dry_result.update(cover_result)
         print(json.dumps(dry_result, ensure_ascii=False))
         return 0
 
     for uuid, (rel_path, payload) in payloads.items():
         encrypted = encrypt_document(payload, key, rel_path, language, encrypted_doc_uuid(payload, uuid))
         write_json_atomic(cdn_root / rel_path, encrypted)
+
+    for path, (locale, document) in locale_documents.items():
+        write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
+
+    for locale, document in notebook_locale_documents.items():
+        path = f"community/notebook-display/{locale}.json"
+        write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
+
+    for path, body in cover_documents.items():
+        target = cdn_root / path
+        if not target.is_file() or target.stat().st_size != len(body) or target.read_bytes() != body:
+            write_bytes_atomic(target, body)
 
     manifest_path = f"community/{language}/index.json"
     encrypted_manifest = encrypt_document(manifest, key, manifest_path, language, "")
@@ -410,6 +549,8 @@ def main() -> int:
         duplicate_count,
     )
     result["pruned_payloads"] = pruned_payloads
+    result.update(locale_result)
+    result.update(cover_result)
     if generation_proof is not None:
         result.update(generation_export_result(generation_proof))
     result.update(workshop_export_result(workshop_proof))
@@ -558,6 +699,40 @@ def generation_community_item(row: dict[str, Any], language: str) -> dict[str, A
         "source_items_json": "",
         "url": text(row.get("url")),
         "deduped_item_count": int_value(row.get("deduped_item_count")),
+    }
+
+
+def notebook_display_documents(manifest: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    indexes: dict[str, dict[str, Any]] = {locale: {} for locale in SUPPORTED_LANGUAGES}
+    seen = set()
+    for row in sorted(rows, key=lambda row: text(row.get("uuid"))):
+        uid = normalize_uuid(row.get("uuid"))
+        item = manifest["items"].get(uid, {})
+        if (item.get("source") != "notebook" or item.get("user_uuid") != NOTEBOOK_BOT_UUID
+                or any(item.get(field) != text(row.get(field)) for field in ("title", "published_at", "updated_at", "url"))
+                or item.get("content") != text(row.get("description"))):
+            continue
+        source_sha = text(row.get("editorial_source_sha256"))
+        if not source_sha and not row.get("editorial_schema"):
+            continue
+        editions = row.get("editorial_display")
+        if (uid in seen or not re.fullmatch(r"[0-9a-f]{64}", source_sha)
+                or row.get("editorial_schema") != "webr.editorial-notebook-locales.v1"
+                or not isinstance(editions, list)
+                or any(not isinstance(edition, list) or len(edition) != 3 for edition in editions)
+                or len(editions) != len(SUPPORTED_LANGUAGES)
+                or {text(edition[0]) for edition in editions} != set(SUPPORTED_LANGUAGES)
+                or any(not isinstance(value, str) or not value.strip()
+                       for edition in editions for value in edition)):
+            raise SystemExit("Notebook display editions do not match the complete locale contract")
+        seen.add(uid)
+        for locale, title, summary in editions:
+            indexes[locale][uid] = {"title": title, "summary": summary, "source_sha256": source_sha}
+    return {
+        locale: {"schema": NOTEBOOK_LIST_LOCALE_SCHEMA, "language": locale,
+                 "generation": manifest["generation"], "content_hash": manifest["content_hash"],
+                 "items": items}
+        for locale, items in indexes.items() if items
     }
 
 
@@ -801,17 +976,33 @@ SELECT toString(digest_uuid) AS uuid,
 """
 
 
-def notebook_sql(limit: int) -> str:
+def notebook_sql(limit: int, *, display_ids: list[str] | None = None) -> str:
     suffix = f"\nLIMIT {int(limit)}" if limit and limit > 0 else ""
+    display = display_ids is not None
+    source_display = ", JSONExtractRaw(ifNull(data_meta, '{}'), 'editorial_locales') AS editorial_locales" if display else ""
+    if display:
+        if not display_ids or any(normalize_uuid(uid) != uid for uid in display_ids):
+            raise ValueError("Notebook display query requires canonical Notebook IDs")
+        notebook_ids = ", ".join(f"toUUID('{uid}')" for uid in display_ids)
+        source_scope = f"AND uuid IN ({notebook_ids})"
+        display_fields = """,
+       JSONExtractString(n.editorial_locales, 'schema') AS editorial_schema,
+       JSONExtractString(n.editorial_locales, 'source_sha256') AS editorial_source_sha256,
+       arrayMap(edition -> [edition.1, JSONExtractString(edition.2, 'title'),
+                            JSONExtractString(edition.2, 'description')],
+                JSONExtractKeysAndValuesRaw(n.editorial_locales, 'variants')) AS editorial_display"""
+    else:
+        source_scope = display_fields = ""
+    time_zone = ", 'Asia/Seoul'" if display else ""
     return f"""
 SELECT toString(n.uuid) AS uuid,
        toString(n.uuid_user) AS user_uuid,
        if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)) AS share_uuid,
        coalesce(nullIf(n.title, ''), '제목 없음') AS title,
        coalesce(n.description, '') AS description,
-       formatDateTime(n.created_at, '%Y-%m-%d %H:%i:%S') AS published_at,
-       if(isNull(n.updated_at), '', formatDateTime(n.updated_at, '%Y-%m-%d %H:%i:%S')) AS updated_at,
-       concat('/webr/notebook/view/', if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)), '/') AS url
+       formatDateTime(n.created_at, '%Y-%m-%d %H:%i:%S'{time_zone}) AS published_at,
+       if(isNull(n.updated_at), '', formatDateTime(n.updated_at, '%Y-%m-%d %H:%i:%S'{time_zone})) AS updated_at,
+       concat('/webr/notebook/view/', if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)), '/') AS url{display_fields}
   FROM
   (
       SELECT *
@@ -835,9 +1026,10 @@ SELECT toString(n.uuid) AS uuid,
                   -- replica must not make a newly published Notebook disappear.
                   SELECT DISTINCT
                          uuid, uuid_share, uuid_user, title, description,
-                         share, active, created_at, updated_at, updated_log
+                         share, active, created_at, updated_at, updated_log{source_display}
                     FROM clusterAllReplicas('statground_cluster', 'webr_webr', 'notebook_local')
                    WHERE uuid_user = toUUID('{NOTEBOOK_BOT_UUID}')
+                         {source_scope}
               ) AS replica_versions
         ) AS ranked_versions
        WHERE rn = 1
@@ -1437,8 +1629,12 @@ def derive_key(secret: str) -> bytes:
     return hashlib.sha256((secret.strip() + "\0" + KEY_PURPOSE).encode("utf-8")).digest()
 
 
+def community_document_bytes(plain: dict[str, Any]) -> bytes:
+    return json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def encrypt_document(plain: dict[str, Any], key: bytes, rel_path: str, language: str, uuid: str) -> dict[str, Any]:
-    plaintext = json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    plaintext = community_document_bytes(plain)
     nonce = hmac.new(key, normalize_path(rel_path).encode("utf-8") + b"\0" + plaintext, hashlib.sha256).digest()[:12]
     ciphertext = AESGCM(key).encrypt(nonce, plaintext, normalize_path(rel_path).encode("utf-8"))
     doc = {
@@ -1495,8 +1691,12 @@ def fetch_json_rows(env: dict[str, str], sql: str, query_name: str = "community"
 
 
 def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    write_bytes_atomic(path, body)
+
+
+def write_bytes_atomic(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("wb", dir=path.parent, delete=False) as tmp:
         tmp.write(body)
         tmp_path = Path(tmp.name)

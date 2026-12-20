@@ -240,6 +240,29 @@ def require_qualified_reader_epochs(runtime: Path, sql: Path) -> None:
         raise ReaderQualificationError("qualified_reader_epoch_changed")
 
 
+def capture_locale_parent(runtime: Path, sql: Path) -> dict:
+    native, publisher = native_publisher(runtime, sql)
+    try:
+        authority = publisher.latest_state().authority()
+    except native.PublishError:
+        raise FallbackError("the publisher could not verify the active Community locale parent") from None
+    require_live_locale_parent(native.canonical_json_hash(authority))
+    return authority
+
+
+def require_live_locale_parent(token: str) -> None:
+    from qualify_webr_community_locales import PUBLIC_ORIGINS
+
+    for origin in PUBLIC_ORIGINS:
+        url = origin + "/community/ajax_list/?page=1&lang=ko"
+        request = urllib.request.Request(url, headers={"Accept": "application/json", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(request, timeout=8) as response:
+            if (response.status != 200 or response.geturl() != url
+                    or response.headers.get("X-WebR-Publication-Phase-Community") != "steady"
+                    or response.headers.get("X-WebR-Publication-Authority-Community") != token):
+                raise FallbackError("the active Community locale parent differs across public hosts")
+
+
 def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
     native, publisher = native_publisher(runtime, sql)
     try:
@@ -273,10 +296,15 @@ def main() -> int:
     qualify = modes.add_parser("qualify")
     qualify.add_argument("--runtime-dir", type=Path, required=True)
     qualify.add_argument("--sql-source", type=Path, required=True)
+    parent = modes.add_parser("locale-parent")
+    parent.add_argument("--runtime-dir", type=Path, required=True)
+    parent.add_argument("--sql-source", type=Path, required=True)
     args = cli.parse_args()
     try:
         if args.mode == "request":
             result = request_fallback(args.repo, dt.datetime.now(tz=dt.timezone.utc), apply=args.apply)
+        elif args.mode == "locale-parent":
+            result = capture_locale_parent(args.runtime_dir, args.sql_source)
         else:
             source = verify_workflow_identity(Path.cwd(), dict(os.environ))
             result = {"status": source}

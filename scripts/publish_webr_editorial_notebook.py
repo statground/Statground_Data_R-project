@@ -4,13 +4,12 @@ import argparse
 from datetime import datetime
 import fcntl
 import hashlib
-from html import unescape
 from io import BytesIO
 import json
 from pathlib import Path
 import re
 import subprocess
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import NAMESPACE_URL, uuid5
 from xml.etree import ElementTree
@@ -34,6 +33,7 @@ FIELDS = ("data_markdown", "data_rcode", "data_rcode_result", "data_rpackage", "
 KST = ZoneInfo("Asia/Seoul")
 PUBLIC_ORIGINS = ("https://www.web-r.org", "https://web-r.org")
 PUBLIC_CANONICAL = PUBLIC_ORIGINS[0]
+TESTGO = "https://testgo.web-r.org"
 SITEMAP_NAMESPACE = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 
 
@@ -51,7 +51,6 @@ def bounded_entry(archive, name):
 def load_bundle(data, slug):
     if not ID.fullmatch(slug) or len(data) > MAX_BYTES:
         raise ValueError("invalid Notebook identity or oversized bundle")
-    date = datetime.fromisoformat(slug[:10]).date()
     with ZipFile(BytesIO(data)) as bundle:
         prefix = slug + "/"
         request = json.loads(bounded_entry(bundle, prefix + "request.json"))
@@ -62,6 +61,15 @@ def load_bundle(data, slug):
             or not SHA.fullmatch(request["commit"]) or any(
                 type(request[k]) is not int or request[k] < 1 for k in ("pr", "run", "artifact"))):
         raise ValueError("missing immutable Notebook source provenance")
+    return check_preview(request, compiled, prepared, preview_bytes)
+
+
+def check_preview(request, compiled, prepared, preview_bytes):
+    slug = request["id"]
+    if not ID.fullmatch(slug) or len(preview_bytes) > MAX_BYTES:
+        raise ValueError("invalid Notebook identity or oversized preview")
+    date = datetime.fromisoformat(slug[:10]).date()
+    prefix = slug + "/"
     if hashlib.sha256(preview_bytes).hexdigest() != request["archive_sha256"]:
         raise ValueError("Notebook preview ZIP does not match the approved request")
     with ZipFile(BytesIO(preview_bytes)) as preview:
@@ -99,7 +107,11 @@ def native_row(request, document, published):
     timestamp = published.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     provenance = {"action": "publish_webr_editorial_notebook", "source_repo": SOURCE,
                   "editorial_id": slug, "source_commit": request["commit"],
-                  "artifact_id": request["artifact"], "document_sha256": request["document_sha256"]}
+                  "document_sha256": request["document_sha256"]}
+    if request.get("schema") == "webr.owned-notebook-shadow.v1":
+        provenance["owned_archive_sha256"] = request["archive_sha256"]
+    else:
+        provenance["artifact_id"] = request["artifact"]
     return {"uuid": identity, "uuid_share": identity, "uuid_user": NOTEBOOK_BOT_UUID,
             "active": 1, "share": 1, "title": document["title"], "description": document["description"],
             "created_at": timestamp, "updated_at": timestamp, "created_log": encode(provenance),
@@ -129,6 +141,7 @@ def register(env, row, apply):
         return "already_registered"
     if not apply:
         return "ready_to_register"
+    require_testgo(row)
     result = insert_json_each_row(env, TABLE, row)
     if not readback(env, row):
         raise RuntimeError(f"Notebook writer returned without native readback ({result.get('reason', 'unknown')})")
@@ -137,6 +150,9 @@ def register(env, row, apply):
 
 def public_response(url, fields=None):
     headers = {"Cache-Control": "no-cache", "X-Statground-Synthetic-Probe": "true"}
+    if fields is not None:
+        target = urlsplit(url)
+        headers["Origin"] = f"{target.scheme}://{target.netloc}"
     request = Request(url, data=None if fields is None else urlencode(fields).encode(), headers=headers)
     with urlopen(request, timeout=12) as response:
         if response.status != 200 or response.geturl() != url:
@@ -162,7 +178,10 @@ def public_sitemap_contains(origin, path):
     index = ElementTree.fromstring(public_response(origin + "/sitemap_notebook_index.xml"))
     links = [loc.text for loc in index.iter(SITEMAP_NAMESPACE + "loc")]
     # Only the registered canonical Notebook shards may be followed.
-    shard_pattern = re.escape(PUBLIC_CANONICAL) + r"(/sitemap_notebook(?:_[0-9]+)?\.xml)"
+    canonical = (PUBLIC_CANONICAL, TESTGO) if origin == TESTGO else (PUBLIC_CANONICAL,)
+    origins = "(?:" + "|".join(map(re.escape, canonical)) + ")"
+    suffix = r"(?:_[0-9]+|_editorial)?" if origin == TESTGO else r"(?:_[0-9]+)?"
+    shard_pattern = origins + rf"(/sitemap_notebook{suffix}\.xml)"
     shards = [match[1] for link in links if link and (match := re.fullmatch(shard_pattern, link))]
     if index.tag != SITEMAP_NAMESPACE + "sitemapindex" or not shards or len(shards) != len(set(shards)):
         return False
@@ -171,8 +190,36 @@ def public_sitemap_contains(origin, path):
         sitemap = ElementTree.fromstring(public_response(origin + shard))
         if sitemap.tag != SITEMAP_NAMESPACE + "urlset":
             return False
-        matches += sum(loc.text == PUBLIC_CANONICAL + path for loc in sitemap.iter(SITEMAP_NAMESPACE + "loc"))
+        matches += sum(loc.text in {host + path for host in canonical}
+                       for loc in sitemap.iter(SITEMAP_NAMESPACE + "loc"))
     return matches == 1
+
+
+def notebook_reader_matches(origin, row):
+    response = json.loads(public_response(origin + "/webr/ajax_get_notebook_data/", {
+        "notebook_id": row["uuid_share"],
+    }))
+    expected = {"title": row["title"], "description": row["description"],
+                **{key: json.loads(row[key]) for key in FIELDS}}
+    return (response.get("ok") is True and response.get("can_edit") is False
+            and all(response["item"].get(key) == value for key, value in expected.items()))
+
+
+def require_testgo(row):
+    path = f"/webr/notebook/view/{row['uuid_share']}/"
+    checks = (
+        ("detail", lambda: bool(public_response(TESTGO + path))),
+        ("reader_output", lambda: notebook_reader_matches(TESTGO, row)),
+        ("title_search", lambda: public_search_contains(TESTGO, row, path)),
+        ("sitemap", lambda: public_sitemap_contains(TESTGO, path)),
+    )
+    for name, verify in checks:
+        try:
+            passed = verify()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ElementTree.ParseError):
+            passed = False
+        if not passed:
+            raise ValueError(f"testgo Notebook verification failed before registration: {name}")
 
 
 def public_visibility(row):
@@ -181,7 +228,7 @@ def public_visibility(row):
     for origin in PUBLIC_ORIGINS:
         checks = {}
         for name, verify in (
-            ("detail", lambda: row["title"] in unescape(public_response(origin + path).decode("utf-8"))),
+            ("detail", lambda: bool(public_response(origin + path)) and notebook_reader_matches(origin, row)),
             ("search", lambda: public_search_contains(origin, row, path)),
             ("sitemap", lambda: public_sitemap_contains(origin, path)),
         ):
@@ -258,6 +305,8 @@ def main():
     args = parser.parse_args()
     if bool(args.bundle) != bool(args.id):
         parser.error("--id is required with --bundle")
+    if args.apply and args.bundle:
+        parser.error("publication requires the verified Notebook queue")
     try:
         with args.lock.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

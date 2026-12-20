@@ -1297,7 +1297,7 @@ jobs:
     environment: web-r-community-publication
     timeout-minutes: 45
     env:
-      STATGROUND_SQL_COMMIT_SHA: c7e3c96d9417a00a18457dbd7ea62aee5938f581
+      STATGROUND_SQL_COMMIT_SHA: bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c
       CLICKHOUSE_CLIENT_VERSION: 26.1.2.11
       CLICKHOUSE_CLIENT_SHA512: 10a8e6bf05ddbbfeeedbf6fae7050b84e0104962a0ab8bf324b8bd83bf779fb87c00602e3660dc462d01b91b9f53c530498be32ba652e13a01cf86fd3edc33cc
       CLICKHOUSE_COMMON_STATIC_SHA512: cdcb883b3ea3632434da3014bd8bca00a0ba1a5a50571fe14bddbf859ce31da3c43306e3bcee66185276cf8c05f4743730d2751dd6a86ac9ec6494d77f9cc0fb
@@ -1357,7 +1357,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: statground/Statground_SQL
-          ref: c7e3c96d9417a00a18457dbd7ea62aee5938f581
+          ref: bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c
           path: statground-sql
           token: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
           persist-credentials: false
@@ -1471,6 +1471,30 @@ jobs:
           token: ${{ secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
           persist-credentials: false
 
+      - name: Pin and verify the active Community CDN parent
+        if: steps.publication_admission.outputs.publish == 'true'
+        run: |
+          parent="$COMMUNITY_RUNTIME_DIR/locale-parent.json"
+          (umask 077; python scripts/webr_community_publication_fallback.py locale-parent \
+            --runtime-dir "$COMMUNITY_RUNTIME_DIR" --sql-source statground-sql > "$parent")
+          parent_commit="$(python - "$parent" <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          authority = json.loads(Path(sys.argv[1]).read_bytes())
+          base = re.fullmatch(r"https://cdn[.]jsdelivr[.]net/gh/statground/web-r_CDN2_community@([a-f0-9]{40})",
+                            authority["cdn_base_url"])
+          if not base:
+            raise SystemExit("invalid active Community CDN commit")
+          print(base[1])
+          PY
+          )"
+          if ! git -C web-r_CDN2_community cat-file -e "$parent_commit^{commit}"; then
+            GIT_TERMINAL_PROMPT=0 git -C web-r_CDN2_community fetch --depth=1 --no-tags origin "$parent_commit"
+          fi
+
       - name: Preflight and load exact community generation
         if: steps.publication_admission.outputs.publish == 'true'
         id: community_loader
@@ -1504,9 +1528,11 @@ jobs:
           from pathlib import Path
 
           receipt = json.loads((Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "loader-receipt.json").read_text(encoding="utf-8"))
+          parent = json.loads((Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "locale-parent.json").read_bytes())
           if (
               receipt.get("status") != "candidate_loaded"
               or receipt.get("generation") != os.environ["GENERATION"]
+              or receipt.get("previous_generation") != parent["generation"]
               or int(receipt.get("row_count") or 0) <= 0
               or int(receipt.get("visible_row_count") or 0) <= 0
               or int(receipt.get("cdn_item_count") or 0) <= 0
@@ -1533,6 +1559,7 @@ jobs:
           WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN: "false"
           GENERATION: ${{ steps.community_loader.outputs.generation }}
         run: |
+          umask 077
           python scripts/test_export_community_cdn.py
           python scripts/test_verify_community_generation_cdn.py
           python scripts/test_dump_community_generation_rows.py
@@ -1547,6 +1574,7 @@ jobs:
               --verify-candidate "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl"
             editorial_gate+=(--require-editorial-workshop)
           fi
+          parent="$COMMUNITY_RUNTIME_DIR/locale-parent.json"
           python scripts/export_community_cdn.py \
             --cdn-root web-r_CDN2_community \
             --language ko \
@@ -1554,7 +1582,7 @@ jobs:
             --candidate-receipt "$COMMUNITY_RUNTIME_DIR/loader-receipt.json" \
             --candidate-projection "$COMMUNITY_RUNTIME_DIR/candidate-cdn-projection.json" \
             --generation-rows-file "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl" \
-            "${editorial_gate[@]}" \
+            "${editorial_gate[@]}" --locale-parent "$parent" \
             > "$COMMUNITY_RUNTIME_DIR/community-export.json"
           python - <<'PY'
           import json
@@ -1568,6 +1596,11 @@ jobs:
           hashes = re.compile(r"[0-9a-f]{64}")
           if report.get("export_deferred") or report.get("generation") != generation or report.get("generation_complete") is not True:
               raise SystemExit("community export did not complete the exact loader generation")
+          if "editorial_handoff_status" in report:
+              status = report["editorial_handoff_status"]
+              if status not in {"selected", "parent_changed"}:
+                  raise SystemExit("community editorial handoff state is invalid")
+              print("Community editorial handoff " + status)
           if (
               report.get("workshop_complete") is not True
               or int(report.get("workshop_item_count") or 0) <= 0
@@ -1627,6 +1660,7 @@ jobs:
         env:
           R_ECOSYSTEM_CONTENT_KEY: ${{ secrets.R_ECOSYSTEM_CONTENT_KEY }}
         run: |
+          umask 077
           python scripts/verify_community_generation_cdn.py \
             --base-url "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@${{ steps.web_r_cdn2_community.outputs.commit_sha }}" \
             --proof web-r_CDN2_community/community/ko/generation-proof.json \
@@ -1634,7 +1668,8 @@ jobs:
             --asset community/ko/workshop/index.json web-r_CDN2_community/community/ko/workshop/index.json \
             --workshop-root web-r_CDN2_community \
             --attempts 8 \
-            --backoff-seconds 5
+            --backoff-seconds 5 > "$COMMUNITY_RUNTIME_DIR/community-cdn-verified.json"
+          cat "$COMMUNITY_RUNTIME_DIR/community-cdn-verified.json"
 
       - name: Preflight exact application reader transition
         if: steps.publication_admission.outputs.publish == 'true'
@@ -1665,13 +1700,19 @@ jobs:
               raise SystemExit("community publisher preflight receipt is incomplete")
           if receipt.get("current_generation") is None:
               raise SystemExit("bootstrap_required: dispatch R Project Community Bootstrap")
+          parent = Path(os.environ["COMMUNITY_RUNTIME_DIR"]) / "locale-parent.json"
+          if parent.exists() and receipt["current_generation"] != json.loads(parent.read_bytes())["generation"]:
+              raise SystemExit("the active Community locale parent changed during staging")
           PY
 
       - name: Publish and reopen exact application readers
         if: steps.publication_admission.outputs.publish == 'true'
         run: |
+          umask 077
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
           publisher="statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py"
+          parent_sha256="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["locale_parent_authority"])' \
+            "$COMMUNITY_RUNTIME_DIR/community-export.json")"
           endpoints=(
             --endpoint "s1r1=$COMMUNITY_RUNTIME_DIR/endpoints/s1r1.xml"
             --endpoint "s1r2=$COMMUNITY_RUNTIME_DIR/endpoints/s1r2.xml"
@@ -1683,6 +1724,7 @@ jobs:
             --cdn-proof web-r_CDN2_community/community/ko/generation-proof.json \
             --cdn-base-url "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@${{ steps.web_r_cdn2_community.outputs.commit_sha }}" \
             --reader-inventory "$COMMUNITY_RUNTIME_DIR/reader-inventory.json" \
+            --expected-parent-authority-sha256 "$parent_sha256" \
             --reader-timeout-seconds 90 \
             --clickhouse-client "$client" "${endpoints[@]}" \
             > "$COMMUNITY_RUNTIME_DIR/community-publish-receipt.json"

@@ -1,0 +1,124 @@
+from datetime import datetime
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from owned_publication import Blocked, canonical, digest
+import webr_owned_notebook_daily as daily
+import webr_owned_notebook_testgo as testgo
+
+
+SLUG = "2026-12-16-reviewed-notebook"
+SLOT = "2026-12-16T09:30:00+09:00"
+SHA = "a" * 40
+BRANCH = "refs/heads/dot/notebook-" + SLUG
+
+
+class DailyNotebookTest(unittest.TestCase):
+    def test_owner_intake_keeps_the_existing_schedule_and_requires_ready_pr(self):
+        now = datetime.fromisoformat(SLOT)
+        remote = {BRANCH: SHA, "refs/pull/7/head": SHA, "refs/pull/7/merge": "b" * 40}
+        marker = {"schema": "webr.owned-notebook-ready.v1", "id": SLUG, "published_at": SLOT}
+        with (patch.object(daily, "refs", return_value=remote) as refs,
+              patch.object(daily, "exact_repo"),
+              patch.object(daily, "git", side_effect=[b"", SHA.encode(), b"publish-ready.json", canonical(marker)])):
+            self.assertIsNone(daily.discover(Path("/private"), now.replace(minute=29)))
+            refs.assert_not_called()
+            pr, body = daily.discover(Path("/private"), now)
+            self.assertEqual((pr, body["content_ids"], body["run_key"]), (7, [SLUG], SLOT))
+            remote.pop("refs/pull/7/merge")
+            self.assertIsNone(daily.discover(Path("/private"), now))
+
+    def test_signed_testgo_replay_does_not_restart_or_replace_an_existing_record(self):
+        key = Ed25519PrivateKey.generate()
+        config = {"public_key": key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()}
+        request = {"app": "webr", "job_type": "notebook.preview", "repository": daily.SOURCE,
+                   "target_environment": "testgo", "content_ids": [SLUG], "run_key": SLOT}
+        record = {"id": SLUG, "created_at": SLOT, "title": "Verified Notebook"}
+        candidate = {"schema": testgo.SCHEMA, "entries": [record]}
+        envelope = {"schema": "webr.owned-notebook-testgo-stage.v1", "request": request,
+                    "job_id": digest(canonical(request)), "catalog": candidate, "artifact_sha256": "c" * 64}
+        signed = {**envelope, "signature": key.sign(canonical(envelope)).hex()}
+        with TemporaryDirectory() as tab:
+            catalog = Path(tab) / "catalog.json"
+            other = {"id": "existing-other-id"}
+            catalog.write_bytes(canonical({"schema": testgo.SCHEMA, "entries": [other]}))
+            with (patch.object(testgo, "TARGET", catalog),
+                  patch.object(testgo, "inspect", return_value={
+                      "Health": {"Status": "healthy"}, "StartedAt": "same-process",
+                  }),
+                  patch.object(testgo, "verify_reader") as verify_reader,
+                  patch.object(testgo, "docker") as docker):
+                self.assertEqual(testgo.apply(config, dict(signed))["state"], "applied")
+                self.assertEqual(testgo.apply(config, dict(signed))["state"], "already_present")
+                with self.assertRaises(InvalidSignature):
+                    testgo.apply(config, {**signed, "artifact_sha256": "d" * 64})
+                self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other, record])
+                self.assertEqual(verify_reader.call_count, 2)
+                docker.assert_not_called()
+
+    def test_retire_exact_native_notebook_only_after_both_readers_pass(self):
+        key = Ed25519PrivateKey.generate()
+        config = {"public_key": key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()}
+        request = {"app": "webr", "job_type": "notebook.preview", "repository": daily.SOURCE,
+                   "target_environment": "testgo", "content_ids": [SLUG], "run_key": SLOT}
+        record = {"id": SLUG, "created_at": SLOT, "title": "Verified Notebook"}
+        other = {"id": "another-existing-notebook"}
+        original = canonical({"schema": testgo.SCHEMA, "entries": [other, record]})
+        envelope = {"request": request, "job_id": digest(canonical(request)),
+                    "catalog": {"schema": testgo.SCHEMA, "entries": [record]}, "artifact_sha256": "d" * 64}
+
+        def input_for(action):
+            body = {**envelope, "schema": action}
+            return {**body, "signature": key.sign(canonical(body)).hex()}
+
+        with TemporaryDirectory() as work:
+            catalog = Path(work) / "catalog.json"
+            catalog.write_bytes(original)
+            with (patch.object(testgo, "TARGET", catalog),
+                  patch.object(testgo, "inspect", return_value={
+                      "Health": {"Status": "healthy"}, "StartedAt": "same-process",
+                  }),
+                  patch.object(testgo, "reader_has_notebook", side_effect=[True, False]) as readers,
+                  patch.object(testgo, "verify_reader") as verify_reader):
+                with self.assertRaisesRegex(RuntimeError, "both public readers"):
+                    testgo.apply(config, input_for(testgo.RETIRE))
+                self.assertEqual(catalog.read_bytes(), original)
+                readers.side_effect = None
+                readers.return_value = True
+                verify_reader.side_effect = RuntimeError("testgo reader did not reload")
+                with self.assertRaisesRegex(RuntimeError, "did not reload"):
+                    testgo.apply(config, input_for(testgo.RETIRE))
+                self.assertEqual(catalog.read_bytes(), original)
+                verify_reader.side_effect = None
+                self.assertEqual(testgo.apply(config, input_for(testgo.RETIRE))["state"], "retired")
+                self.assertEqual(testgo.apply(config, input_for(testgo.RETIRE))["state"], "already_native")
+                self.assertEqual(testgo.apply(config, input_for(testgo.STAGE))["state"], "already_native")
+                self.assertEqual(json.loads(catalog.read_bytes())["entries"], [other])
+
+    def test_pending_day_recovers_without_reopening_the_next_slot(self):
+        config = {"repository_path": "/owner/source"}
+        now = datetime.fromisoformat(SLOT)
+        body = {"commit_sha": SHA, "run_key": SLOT, "content_ids": [SLUG]}
+        with (TemporaryDirectory() as work,
+              patch.object(daily, "git", return_value=f"git@github.com:{daily.SOURCE}.git".encode()),
+              patch.object(daily, "discover", side_effect=[(7, body), None, None]),
+              patch.object(daily, "process", side_effect=[Blocked("notebook_owner_git_unavailable"),
+                                                        {"state": "queued"}]) as process):
+            state = Path(work)
+            with self.assertRaisesRegex(Blocked, "git_unavailable"):
+                daily.run(state, config, None, now)
+            self.assertEqual(daily.run(state, config, None, now.replace(day=17)), {"state": "queued"})
+            self.assertEqual(daily.run(state, config, None, now.replace(day=17)), {"state": "nothing_due"})
+            self.assertEqual(process.call_count, 2)
+            process.assert_called_with(state, config, None, 7, body)
+
+
+if __name__ == "__main__":
+    unittest.main()

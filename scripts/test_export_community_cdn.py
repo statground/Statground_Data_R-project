@@ -24,6 +24,10 @@ from export_community_cdn import (
     load_candidate_json,
     load_generation_rows_file,
     main,
+    NOTEBOOK_BOT_UUID,
+    NOTEBOOK_LIST_LOCALE_SCHEMA,
+    notebook_display_documents,
+    notebook_sql,
     normalize_generation,
     verify_candidate_evidence,
     workshop_event_item,
@@ -33,6 +37,29 @@ from export_community_cdn import (
 
 
 class CommunityCDNExportTest(unittest.TestCase):
+    def test_retained_workshop_cover_uses_the_active_commit_when_worktree_has_no_assets(self):
+        from community_workshop_cdn import workshop_cover_documents
+        from owned_publication import Blocked
+
+        body = b"RIFFabcdWEBPapproved"
+        path = f"community/ko/workshop/covers/{hashlib.sha256(body).hexdigest()}.webp"
+        token = "a" * 64
+        parent_revision = "b" * 40
+        assets = {"event": {"uuid": "event", "path": path, "alt": "행사 표지"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            items = {"event": {"slug": "event", "uuid": "event", "active": True}}
+            with (patch("community_workshop_cdn.live_covers", return_value=(token, assets)) as live,
+                  patch("community_workshop_cdn.source_file", return_value=body) as blob):
+                self.assertEqual(workshop_cover_documents(
+                    root, items, {}, token, parent_revision=parent_revision,
+                ), {path: body})
+                self.assertEqual(items["event"]["cover_image_alt"], "행사 표지")
+                blob.assert_called_once_with(root, parent_revision, path)
+                live.side_effect = [(token, assets), ("c" * 64, assets)]
+                with self.assertRaisesRegex(Blocked, "inheritance_parent_changed"):
+                    workshop_cover_documents(root, items, {}, token, parent_revision=parent_revision)
+
     def test_reviewed_cover_updates_the_existing_item_and_detail_only(self) -> None:
         items = {}
         payloads = {}
@@ -51,6 +78,104 @@ class CommunityCDNExportTest(unittest.TestCase):
         self.assertEqual(items["rconf-r-summit-2015"]["cover_image_url"], "https://example.org/official.webp")
         self.assertEqual(items["rconf-user-2027"]["cover_image_url"], "")
         self.assertEqual(set(items), original_ids)
+
+
+    def test_notebook_display_is_complete_and_bound_to_the_admitted_source(self) -> None:
+        from r_ecosystem_locales import SUPPORTED_LANGUAGES
+
+        uid = "00000000-0000-0000-0000-000000000003"
+        item = {
+            "uuid": uid, "source": "notebook", "user_uuid": NOTEBOOK_BOT_UUID,
+            "title": "제목", "description": "요약", "content": "요약",
+            "published_at": "2026-12-16 03:00:00", "updated_at": "2026-12-16 03:05:00",
+            "url": f"/webr/notebook/view/{uid}/",
+        }
+        manifest = {"generation": "2026-12-15 18:10:00.000000", "content_hash": "b" * 64, "items": {uid: item}}
+        source = {
+            **item, "editorial_schema": "webr.editorial-notebook-locales.v1", "editorial_source_sha256": "a" * 64,
+            "editorial_display": [[lang, f"{lang} 제목", f"{lang} 요약"] for lang in SUPPORTED_LANGUAGES],
+        }
+        docs = notebook_display_documents(manifest, [source])
+        self.assertEqual(tuple(docs), SUPPORTED_LANGUAGES)
+        self.assertEqual(docs["ru"], {
+            "schema": NOTEBOOK_LIST_LOCALE_SCHEMA, "language": "ru", "generation": manifest["generation"],
+            "content_hash": manifest["content_hash"],
+            "items": {uid: {"source_sha256": "a" * 64, "title": "ru 제목", "summary": "ru 요약"}},
+        })
+        self.assertEqual(notebook_display_documents(manifest, [{**source, "updated_at": "different"}]), {})
+        self.assertEqual(notebook_display_documents({**manifest, "items": {}}, [source]), {})
+        with self.assertRaisesRegex(SystemExit, "complete locale"):
+            notebook_display_documents(manifest, [{**source, "editorial_display": source["editorial_display"][:-1]}])
+        query = notebook_sql(0, display_ids=[uid])
+        self.assertIn(f"AND uuid IN (toUUID('{uid}'))", query)
+        self.assertIn("JSONExtractKeysAndValuesRaw", query)
+        self.assertIn("AND coalesce(n.share, 0) = 1", query)
+        self.assertNotIn("editorial_locales", notebook_sql(0))
+
+    def test_editorial_handoff_uses_the_exact_current_parent_and_component_bytes(self) -> None:
+        from community_editorial_handoff import SCHEMA, read_handoff
+        from owned_publication import Blocked
+
+        original = {"locales": {"test_job_id": "a" * 64}, "covers": {"test_job_id": "b" * 64}}
+        current = "c" * 64
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            components = {}
+            for kind, settings in original.items():
+                path = root / (kind + ".json")
+                path.write_text(json.dumps(settings))
+                path.chmod(0o600)
+                components[kind] = {"file": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            manifest = {"schema": SCHEMA, "expected_community_authority": current, "inputs": components}
+            candidate = root / "editorial-handoff.json"
+            candidate.write_text(json.dumps(manifest))
+            candidate.chmod(0o600)
+
+            settings, report = read_handoff(candidate, current)
+            self.assertEqual(settings, original)
+            self.assertEqual(report["editorial_handoff_status"], "selected")
+            self.assertEqual(report["editorial_handoff_sha256"], hashlib.sha256(candidate.read_bytes()).hexdigest())
+
+            (root / "covers.json").write_text("{}")
+            with self.assertRaisesRegex(Blocked, "handoff_digest"):
+                read_handoff(candidate, current)
+            held, report = read_handoff(candidate, "d" * 64)
+            self.assertEqual(held, {})
+            self.assertEqual(report["editorial_handoff_status"], "parent_changed")
+
+            manifest["inputs"]["covers"]["file"] = "../covers.json"
+            candidate.write_text(json.dumps(manifest))
+            with self.assertRaisesRegex(Blocked, "handoff_selection"):
+                read_handoff(candidate, current)
+
+    def test_workshop_covers_stage_and_survive_subsequent_exports(self) -> None:
+        from community_workshop_cdn import workshop_cover_documents
+        from owned_publication import Blocked
+
+        uid = "rconf-user-2004"
+        cover = b"RIFF0000WEBPknown-cover"
+        path = f"community/ko/workshop/covers/{hashlib.sha256(cover).hexdigest()}.webp"
+        descriptor = {"uuid": uid, "path": path, "alt": "강연장 그림"}
+        original = {"uuid": uid, "slug": uid, "active": True, "title": "useR! 2004"}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            items = {uid: dict(original)}
+            approved = {uid: {**descriptor, "bytes": cover}}
+            self.assertEqual(workshop_cover_documents(root, items, approved), {path: cover})
+            self.assertEqual(items[uid], {**original, "cover_image_path": path, "cover_image_alt": descriptor["alt"]})
+            with self.assertRaisesRegex(Blocked, "existing_identity"):
+                workshop_cover_documents(root, {}, approved)
+            target = root / path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(cover)
+            items = {uid: dict(original)}
+            with patch("community_workshop_cdn.live_covers", return_value=("a" * 64, {uid: descriptor})) as parents:
+                self.assertEqual(workshop_cover_documents(root, items, {}), {path: cover})
+                self.assertEqual(items[uid]["cover_image_path"], path)
+                self.assertEqual(parents.call_count, 2)
+                parents.side_effect = [("a" * 64, {uid: descriptor}), ("b" * 64, {})]
+                with self.assertRaisesRegex(Blocked, "inheritance_parent_changed"):
+                    workshop_cover_documents(root, {uid: dict(original)}, {})
 
     def test_workshop_source_query_includes_exact_posit_event_tag(self) -> None:
         query = workshop_event_sql(0)
