@@ -1,4 +1,5 @@
 import hashlib
+from io import BytesIO
 import json
 import os
 import tempfile
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from export_community_cdn import (
     GENERATION_PROOF_SCHEMA,
     CANDIDATE_PROJECTION_SCHEMA,
+    ClickHouseExportError,
     POSIT_COMMUNITY_EVENTS_ID,
     R_PROJECT_CONFERENCE_ID,
     add_r_project_conference_fallbacks,
@@ -18,6 +20,7 @@ from export_community_cdn import (
     community_generation_proof,
     digest_sql,
     encrypt_document,
+    fetch_json_rows,
     generation_community_item,
     generation_community_sql,
     go_canonical_json_bytes,
@@ -37,6 +40,16 @@ from export_community_cdn import (
 
 
 class CommunityCDNExportTest(unittest.TestCase):
+    def test_captured_query_uses_read_only_transport_and_rejects_excess_bytes(self):
+        env = {"CLICKHOUSE_HOST": "localhost", "CLICKHOUSE_USER": "reader"}
+        with patch("export_community_cdn.urllib.request.urlopen", return_value=BytesIO(b'{"row":1}\n')) as connect:
+            self.assertEqual([{"row": 1}], fetch_json_rows(env, "SELECT 1", read_only=True, response_limit=16))
+            request = connect.call_args.args[0]
+            self.assertIn("readonly=1", request.full_url)
+        with (patch("export_community_cdn.urllib.request.urlopen", return_value=BytesIO(b'{"row":1}\n')),
+              self.assertRaises(ClickHouseExportError)):
+            fetch_json_rows(env, "SELECT 1", read_only=True, response_limit=4)
+
     def test_retained_workshop_cover_uses_the_active_commit_when_worktree_has_no_assets(self):
         from community_workshop_cdn import workshop_cover_documents
         from owned_publication import Blocked

@@ -15,13 +15,13 @@ from tempfile import TemporaryDirectory
 from unittest import SkipTest, TestCase, main
 from unittest.mock import Mock, patch
 
-from export_community_cdn import GENERATION_ROW_FIELDS, derive_key, main as export_cdn
+from export_community_cdn import GENERATION_ROW_FIELDS, NOTEBOOK_BOT_UUID, SUPPORTED_LANGUAGES, derive_key, main as export_cdn
 from owned_publication import Blocked, Conflict, Jobs
 from owned_publication_workers import git, source_file
 from verify_community_generation_cdn import decrypt_document
 from webr_owned_community_admission import admit, captured_candidate, main as admit_cli
 from webr_owned_community_candidate import candidate_directory, require_isolated_network, resume_candidate, store_candidate
-from webr_owned_community_export import CDN_ORIGIN, EXPORT_REF, prepare_export
+from webr_owned_community_export import CAPTURE_RECEIPT, CDN_ORIGIN, EXPORT_REF, capture_inputs, prepare_export
 
 
 SOURCE = "a" * 40
@@ -51,13 +51,22 @@ class CandidateStoreTest(TestCase):
         self.cdn_root.mkdir(mode=0o700)
         git(self.cdn_root, "init", "--initial-branch=main")
         git(self.cdn_root, "remote", "add", "origin", CDN_ORIGIN)
-        git(self.cdn_root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "--allow-empty", "-m", "Fixture parent")
+        self.cover_body = b"RIFFabcdWEBPcandidate-cover"
+        self.cover_path = f"community/ko/workshop/covers/{sha256(self.cover_body).hexdigest()}.webp"
+        cover = self.cdn_root / self.cover_path
+        cover.parent.mkdir(parents=True)
+        cover.write_bytes(self.cover_body)
+        git(self.cdn_root, "add", "--", self.cover_path)
+        git(self.cdn_root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.org", "commit", "-m", "Fixture parent")
         self.parent_revision = git(self.cdn_root, "rev-parse", "HEAD").decode().strip()
         parent_url = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{self.parent_revision}"
         source = SQL["source_row"](source="rcommunity", category_url="rcommunity",
                                    identity="rcommunity\x00stable", url="/community/read/example/")
-
         self.source = source
+        self.notebook = SQL["source_row"](source="notebook", category_url="notebook", user_uuid=NOTEBOOK_BOT_UUID,
+                                          uuid="00000000-0000-0000-0000-000000000006",
+                                          identity="notebook\x00stable", url="/notebook/read/example/")
+        ids = sorted((source["uuid"], self.notebook["uuid"]))
 
         class FixtureClient(SQL["FakeClient"]):
             def query(self, endpoint, sql, params=None):
@@ -75,11 +84,11 @@ class CandidateStoreTest(TestCase):
 
             def snapshot_evidence(self, endpoint, generation):
                 evidence = super().snapshot_evidence(endpoint, generation)
-                evidence["cdn_identity_hash"] = sha256(source["uuid"].encode()).hexdigest()
+                evidence["cdn_identity_hash"] = sha256("\n".join(ids).encode()).hexdigest()
                 return evidence
 
         self.database = FixtureClient()
-        self.database.source_scans = [[dict(source)] for _ in range(8)]
+        self.database.source_scans = [[dict(source), dict(self.notebook)] for _ in range(8)]
         endpoints = list(self.database.endpoints.values())
         parent = self.publisher.Publisher(self.database, endpoints).latest_state().authority()
         self.loader, self.candidate, plan = captured_candidate(
@@ -89,13 +98,17 @@ class CandidateStoreTest(TestCase):
             "parent_authority_sha256": self.publisher.canonical_json_hash(parent),
             "parent_cdn_base_url": parent_url,
         }
-        selected = next(row for row in self.candidate.rows if row["uuid"] == source["uuid"])
-        row = {name: selected[name] for name in GENERATION_ROW_FIELDS
-               if name not in {"published_at", "deduped_item_count", "updated_at"}}
-        row.update(published_at=selected["created_at"][:19], updated_at="",
-                   deduped_item_count=selected["cnt_read"])
+        rows = []
+        for selected in self.candidate.rows:
+            if selected["uuid"] in ids:
+                row = {name: selected[name] for name in GENERATION_ROW_FIELDS
+                       if name not in {"published_at", "deduped_item_count", "updated_at"}}
+                row.update(published_at=selected["created_at"][:19], updated_at="",
+                           deduped_item_count=selected["cnt_read"])
+                rows.append(row)
+        self.notebook_public = next(row for row in rows if row["uuid"] == self.notebook["uuid"])
         self.client = root / "clickhouse-client"
-        self.client.write_text("#!/usr/bin/python3\nprint(" + repr(json.dumps(row)) + ")\n")
+        self.client.write_text("#!/usr/bin/python3\nprint(" + repr("\n".join(map(json.dumps, rows))) + ")\n")
         self.client.chmod(0o700)
         self.config = root / "s1r1.xml"
         self.config.write_text("<test/>")
@@ -139,18 +152,45 @@ class CandidateStoreTest(TestCase):
                                     "title": "useR! 2026", "active": 1, "starts_at": "2026-07-01 00:00:00"}],
             "community_workshop_post": [{"external_id": "fixture", "title": "useR! 2026 update",
                                          "canonical_url": "https://example.org/user2026/"}],
+            "community_notebook_display": [{**self.notebook_public, "description": self.notebook_public["content"],
+                                            "editorial_source_sha256": "a" * 64,
+                                            "editorial_schema": "webr.editorial-notebook-locales.v1",
+                                            "editorial_display": [[lang, "title " + lang, "summary " + lang]
+                                                                  for lang in SUPPORTED_LANGUAGES]}],
         }
+        retained = {"rconf-user-2026": {"uuid": "rconf-user-2026", "path": self.cover_path, "alt": "행사 표지"}}
+        with (patch("community_workshop_cdn.live_covers", side_effect=[(parent_hash, retained), ("b" * 64, retained)]),
+              patch("webr_owned_community_export.fetch_json_rows", side_effect=AssertionError("stale parent queried")),
+              self.assertRaisesRegex(Blocked, "inheritance_parent_changed")):
+            capture_inputs(self.jobs.root, key_path, first["job_id"], env_file)
+        with (patch("webr_owned_community_export.fetch_json_rows",
+                    side_effect=lambda env, sql, query_name, **settings: workshop_rows.get(query_name, [])) as fetch,
+              patch("community_workshop_cdn.live_covers", return_value=(parent_hash, retained)) as covers):
+            captured = capture_inputs(self.jobs.root, key_path, first["job_id"], env_file)
+            self.assertTrue(captured["created"])
+            self.assertEqual({**captured, "created": False}, capture_inputs(self.jobs.root, key_path, first["job_id"], env_file))
+        self.assertEqual({"community_workshop", "community_workshop_event", "community_workshop_post", "community_notebook_display"},
+                         {call.kwargs["query_name"] for call in fetch.call_args_list})
+        self.assertEqual(4, fetch.call_count)
+        self.assertTrue(all(call.kwargs["read_only"] and call.kwargs["response_limit"] for call in fetch.call_args_list))
+        self.assertEqual(2, covers.call_count)
+        self.assertEqual(1, captured["counts"]["notebook_display"])
+        self.assertEqual(1, captured["counts"]["retained_covers"])
+        saved_inputs = self.jobs.root / first["job_id"] / CAPTURE_RECEIPT
+        original = saved_inputs.read_bytes()
+        saved_inputs.write_bytes(original.replace(b"summary en", b"changed en"))
+        with (patch("webr_owned_community_export.build_export", side_effect=AssertionError("tampered input exported")),
+              self.assertRaisesRegex(Blocked, "invalid_receipt_signature")):
+            prepare_export(self.jobs.root, key_path, first["job_id"], cdn_root, env_file)
+        saved_inputs.write_bytes(original)
         with (patch.dict(os.environ, {"R_ECOSYSTEM_CONTENT_KEY": "test-content-key"}),
-              patch("export_community_cdn.fetch_json_rows",
-                    side_effect=lambda env, sql, query_name: workshop_rows.get(query_name, [])) as fetch,
-              patch("community_workshop_cdn.live_covers", return_value=(parent_hash, {})) as covers,
+              patch("export_community_cdn.fetch_json_rows", side_effect=AssertionError("unexpected SQL fetch")),
+              patch("community_workshop_cdn.live_covers", side_effect=AssertionError("unexpected cover fetch")),
               patch("community_locale_cdn.retained_locale_documents", return_value=({}, {}, {}))):
             exported = prepare_export(self.jobs.root, key_path, first["job_id"], cdn_root, env_file)
         self.assertTrue(exported["created"])
-        self.assertEqual({"community_workshop", "community_workshop_event", "community_workshop_post"},
-                         {call.kwargs["query_name"] for call in fetch.call_args_list})
-        self.assertEqual(2, covers.call_count)
         self.assertEqual(parent_hash, exported["parent_authority_sha256"])
+        self.assertEqual(captured["input_sha256"], exported["input_sha256"])
         revision = exported["cdn_commit"]
         self.assertEqual(self.parent_revision, git(cdn_root, "rev-parse", "HEAD").decode().strip())
         self.assertEqual(b"", git(cdn_root, "status", "--porcelain"))
@@ -169,10 +209,16 @@ class CandidateStoreTest(TestCase):
         manifest = json.loads(decrypt_document(source_file(cdn_root, revision, index), derive_key("test-content-key"),
                                                index, "ko", 64 << 10))
         self.assertEqual(self.candidate.generation, manifest["generation"])
-        self.assertEqual({self.source["uuid"]}, manifest["items"].keys())
+        self.assertEqual({self.source["uuid"], self.notebook["uuid"]}, manifest["items"].keys())
+        self.assertEqual(set(SUPPORTED_LANGUAGES), set(manifest["notebook_display"]))
+        workshop = "community/ko/workshop/index.json"
+        workshop_manifest = json.loads(decrypt_document(source_file(cdn_root, revision, workshop),
+                                                        derive_key("test-content-key"), workshop, "ko", 64 << 10))
+        self.assertEqual("행사 표지", workshop_manifest["items"]["rconf-user-2026"]["cover_image_alt"])
+        self.assertEqual(self.cover_body, source_file(cdn_root, revision, self.cover_path))
         proof = json.loads(source_file(cdn_root, revision, "community/ko/generation-proof.json"))
         self.assertEqual(self.evidence["candidate_plan"]["cdn_item_count"], proof["item_count"])
-        self.assertEqual(1, exported["generation_item_count"])
+        self.assertEqual(2, exported["generation_item_count"])
         with (root / "candidate-public-rows.jsonl").open("ab") as changed:
             changed.write(b"\n")
         with (patch.object(sys, "argv", export_argv),

@@ -109,7 +109,7 @@ MONTH_LOOKUP = {
 }
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, captured_inputs=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env", default=".env", help="web_r_go .env path")
     parser.add_argument("--cdn-root", help="web-r_CDN2_community checkout path")
@@ -134,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="read the signed handoff for one applied isolated owner job")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args(argv)
+    if captured_inputs is not None and not args.owner_candidate:
+        parser.error("captured export inputs require the isolated owner candidate")
 
     language = normalize_language(args.language)
     # Every selected community generation, digest, notebook, and workshop row
@@ -215,9 +217,10 @@ def main(argv: list[str] | None = None) -> int:
             generation_rows = []
             digest_rows = fetch_json_rows(env, digest_sql(args.limit), query_name="community_digest")
             notebook_rows = fetch_json_rows(env, notebook_sql(args.limit), query_name="community_notebook")
-        workshop_rows = fetch_json_rows(env, workshop_sql(args.limit), query_name="community_workshop")
-        workshop_event_rows = fetch_json_rows(env, workshop_event_sql(args.limit), query_name="community_workshop_event")
-        workshop_post_rows = fetch_json_rows(env, workshop_post_sql(args.limit), query_name="community_workshop_post")
+        workshop = captured_inputs if captured_inputs is not None else fetch_workshop_rows(env, args.limit)
+        workshop_rows = workshop["workshop"]
+        workshop_event_rows = workshop["workshop_events"]
+        workshop_post_rows = workshop["workshop_posts"]
     except ClickHouseExportError as exc:
         if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
             print(
@@ -396,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
             cover_documents = workshop_cover_documents(
                 cdn_root, workshop_manifest_items, approved_covers, expected_parent,
                 parent_revision=parent_revision,
+                retained_covers=None if captured_inputs is None else captured_inputs["retained_covers"],
             )
             if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
                 raise Blocked("workshop_cover_output_path")
@@ -446,17 +450,9 @@ def main(argv: list[str] | None = None) -> int:
         }
     notebook_locale_documents = {}
     if generation:
-        notebook_ids = sorted(
-            uuid for uuid, item in manifest_items.items()
-            if item["source"] == "notebook" and item["user_uuid"] == NOTEBOOK_BOT_UUID
-        )
-        notebook_display_rows = []
         try:
-            for offset in range(0, len(notebook_ids), 256):
-                notebook_display_rows.extend(fetch_json_rows(
-                    env, notebook_sql(0, display_ids=notebook_ids[offset:offset + 256]),
-                    query_name="community_notebook_display",
-                ))
+            notebook_display_rows = (captured_inputs["notebook_display"] if captured_inputs is not None
+                                     else fetch_notebook_display_rows(env, manifest_items.values()))
         except ClickHouseExportError as exc:
             if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
                 print(json.dumps(deferred_community_export_result(exc), ensure_ascii=False))
@@ -758,6 +754,26 @@ def notebook_display_documents(manifest: dict[str, Any], rows: list[dict[str, An
                  "generation": manifest["generation"], "content_hash": manifest["content_hash"],
                  "items": items}
         for locale, items in indexes.items() if items
+    }
+
+
+def fetch_notebook_display_rows(env, items, *, fetch=None):
+    fetch = fetch or fetch_json_rows
+    ids = sorted({item["uuid"] for item in items
+                  if item.get("source") == "notebook" and item.get("user_uuid") == NOTEBOOK_BOT_UUID})
+    rows = []
+    for offset in range(0, len(ids), 256):
+        rows.extend(fetch(env, notebook_sql(0, display_ids=ids[offset:offset + 256]),
+                          query_name="community_notebook_display"))
+    return rows
+
+
+def fetch_workshop_rows(env, limit, *, fetch=None):
+    fetch = fetch or fetch_json_rows
+    return {
+        "workshop": fetch(env, workshop_sql(limit), query_name="community_workshop"),
+        "workshop_events": fetch(env, workshop_event_sql(limit), query_name="community_workshop_event"),
+        "workshop_posts": fetch(env, workshop_post_sql(limit), query_name="community_workshop_post"),
     }
 
 
@@ -1684,7 +1700,8 @@ def encrypt_document(plain: dict[str, Any], key: bytes, rel_path: str, language:
     return doc
 
 
-def fetch_json_rows(env: dict[str, str], sql: str, query_name: str = "community") -> list[dict[str, Any]]:
+def fetch_json_rows(env: dict[str, str], sql: str, query_name: str = "community", *,
+                    read_only=False, response_limit=None) -> list[dict[str, Any]]:
     user = env.get("CLICKHOUSE_USER", "").strip()
     password = env.get("CLICKHOUSE_PASSWORD", "")
     if not user:
@@ -1695,12 +1712,17 @@ def fetch_json_rows(env: dict[str, str], sql: str, query_name: str = "community"
         max_execution_time=env.get("WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME", "120"),
         max_threads=env.get("WEBR_COMMUNITY_CDN_CH_MAX_THREADS", "2"),
     )
+    if read_only:
+        url += "&readonly=1"
     request = urllib.request.Request(url, data=sql.encode("utf-8"), method="POST")
     request.add_header("Authorization", "Basic " + base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii"))
     request.add_header("Content-Type", "text/plain; charset=utf-8")
     try:
         with urllib.request.urlopen(request, timeout=int(env.get("WEBR_COMMUNITY_CDN_HTTP_TIMEOUT", "150"))) as response:
-            body = response.read().decode("utf-8")
+            payload = response.read() if response_limit is None else response.read(response_limit + 1)
+            if response_limit is not None and len(payload) > response_limit:
+                raise ClickHouseExportError(query_name, 0, "RESPONSE_SIZE", "configured export response limit exceeded")
+            body = payload.decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read(800).decode("utf-8", errors="replace")
         category = clickhouse_error_category(detail)

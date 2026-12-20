@@ -46,13 +46,20 @@ def live_covers(origin):
     return authority, covers
 
 
-def workshop_cover_documents(root: Path, items, approved, expected_parent=None, *, parent_revision=None):
-    retained = {}
-    if parent_revision is not None or (root / WORKSHOP_COVER_DIR).is_dir():
-        authority, retained = live_covers(PUBLIC_ORIGINS[0])
-        if ((authority, retained) != live_covers(PUBLIC_ORIGINS[1])
-                or expected_parent is not None and authority != expected_parent):
-            raise Blocked("workshop_cover_inheritance_parent_changed")
+def paired_live_covers(expected_parent):
+    authority, retained = live_covers(PUBLIC_ORIGINS[0])
+    if ((authority, retained) != live_covers(PUBLIC_ORIGINS[1])
+            or expected_parent is not None and authority != expected_parent):
+        raise Blocked("workshop_cover_inheritance_parent_changed")
+    return retained
+
+
+def workshop_cover_documents(root: Path, items, approved, expected_parent=None, *, parent_revision=None,
+                             retained_covers=None):
+    retained = retained_covers
+    if retained is None:
+        retained = (paired_live_covers(expected_parent)
+                    if parent_revision is not None or (root / WORKSHOP_COVER_DIR).is_dir() else {})
 
     covers = retained | approved
     if not covers:
