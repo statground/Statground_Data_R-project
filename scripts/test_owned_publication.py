@@ -14,11 +14,11 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Conflict, Credentials, Jobs, RequestError,
+from owned_publication import (API_PATH, MIRTYPE_PRODUCTION_READBACK, REQUEST_SCHEMA, Blocked, Conflict, Credentials, Jobs, RequestError,
                                canonical, digest, handler, signed_receipt, verify_receipt)
 from owned_publication_workers import (Worker, build_community_digest, discover_community_digest,
                                        discover_community_digest_application,
-                                       discover_mirtype, discover_notebook, scheduled_requests, stage_mirtype_test,
+                                       discover_mirtype, discover_mirtype_production, discover_notebook, scheduled_requests, stage_mirtype_test,
                                        verify_community, verify_community_digest,
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
@@ -84,6 +84,62 @@ class OwnedPublicationTests(unittest.TestCase):
     def effect_count(self):
         with closing(self.jobs.connect()) as db:
             return db.execute("SELECT count(*) FROM shadow_handoffs").fetchone()[0]
+
+    def test_mirtype_production_reuses_test_and_native_receipts(self):
+        body = request(app="mirtype", job_type="editorial.prepare", target_environment="test",
+                       repository="statground/mirtype_contents", run_key="2026-12-13T09:00:00+09:00",
+                       content_ids=["existing-mirtype-source"])
+        approval = {**body, "repository_path": str(self.root), "transform": "c" * 40, "selector_commit": "d" * 40}
+        descriptor = {"schema": "mirtype.test-publication.v1", "source": body["commit_sha"],
+                      "publication_stream": "dot-daily"}
+        builder = Mock(return_value=({"mirtype-test-selection.json": canonical({"request": descriptor,
+            "checks": [[{"id": body["content_ids"][0]}, {}]], "notice": None})}, {}))
+        verifier = Mock(return_value={"origin": "https://test.mirtype.com", "generation": PARENT})
+        controller = Mock()
+        controller.release_id.return_value = PARENT
+        controller.page.return_value = (PARENT, None)
+        worker = Worker(self.jobs, self.credentials.keys, [approval], {"editorial.prepare": verifier})
+        worker.proof_scope = "live-test"
+        key = self.credentials.keys["mirtype"]
+        native = {"source": body["commit_sha"], "generation": PARENT, "verified_ids": body["content_ids"]}
+        with (patch("owned_publication_workers.exact_repo"),
+              patch("owned_publication_workers.MIRTYPE_PUBLICATION_STATE", self.root),
+              patch("owned_publication_workers.source_file", return_value=canonical(descriptor)),
+              patch("owned_publication_workers.load_mirtype", return_value=controller),
+              patch.dict("owned_publication_workers.BUILD", {"editorial.prepare": builder})):
+            prepared, _ = self.jobs.submit(body)
+            self.assertIsNone(discover_mirtype_production(prepared, approval, key))
+            prepared = worker.run(prepared["job_id"])
+            live_request = discover_mirtype_production(prepared, approval, key)
+            self.assertEqual(live_request["job_type"], MIRTYPE_PRODUCTION_READBACK)
+            self.assertEqual(live_request["target_environment"], "production")
+            live, created = self.jobs.submit(live_request)
+            self.assertTrue(created)
+            job_id = live["job_id"]
+            self.assertEqual(worker.run(job_id)["state"], "test_verified")
+            controller.page.assert_not_called()
+            for environment in ("test", "production"):
+                folder = self.root / f"mirtype-{environment}-publication"
+                folder.mkdir(mode=0o700)
+                path = folder / "verified.json"
+                path.write_bytes(canonical(native))
+                path.chmod(0o600)
+            controller.page.side_effect = lambda _path, origin: ("f" * 64 if origin == "https://mirtype.com" else PARENT, None)
+            self.assertEqual(worker.run(job_id)["reason"], "mirtype_production_public_generation_mismatch")
+            controller.page.side_effect = None
+            controller.page.reset_mock()
+            verified = worker.run(job_id, retry=True)
+            self.assertEqual(verified["state"], "live_verified")
+            proof = verify_receipt(key, verified["receipt"])["evidence"]["production_readback"]
+            self.assertEqual(proof["native_production_receipt_sha256"], digest(canonical(native)))
+            self.assertEqual(proof["origins"], ["https://www.mirtype.com", "https://mirtype.com"])
+            self.assertEqual(controller.page.call_count, 3)
+            self.assertEqual(self.jobs.submit(live_request), (verified, False))
+            self.assertEqual(worker.run(job_id), verified)
+            self.assertEqual(controller.page.call_count, 3)
+            builder.assert_called_once()
+            verifier.assert_called_once()
+            self.assertEqual(self.effect_count(), 0)
 
     def test_community_handoff_requires_source_bound_locale_proof(self):
         uid = "b494a6e0-2428-241f-060a-d1bb814646d3"

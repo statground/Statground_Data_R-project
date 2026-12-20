@@ -1,4 +1,4 @@
-"""Owner-only, test-scoped publication requests and signed checkpoints."""
+"""Owner-only test publication requests and read-only live evidence."""
 
 import argparse
 from contextlib import closing
@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 REQUEST_SCHEMA = "owned-publication.request.v1"
 RECEIPT_SCHEMA = "owned-publication.receipt.v1"
+MIRTYPE_PRODUCTION_READBACK = "editorial.production.readback"
 RULES = {
     ("webr", "notebook.preview"): ("testgo", "statground/web-r_contents", "09:30"),
     ("webr", "notebook.publish"): ("testgo", "statground/web-r_contents", "09:30"),
@@ -27,13 +28,15 @@ RULES = {
     ("webr", "community.digest.apply"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
+    ("mirtype", MIRTYPE_PRODUCTION_READBACK): ("production", "statground/mirtype_contents", "09:00"),
 }
 SOURCE_JOB = {"notebook.publish": "notebook.preview", "community.publish": "community.review",
               "community.digest.apply": "community.digest",
-              "editorial.publish": "editorial.prepare"}
+              "editorial.publish": "editorial.prepare", MIRTYPE_PRODUCTION_READBACK: "editorial.prepare"}
 REQUEST_FIELDS = {"schema", "app", "job_type", "target_environment", "run_key", "repository",
                   "commit_sha", "content_ids", "idempotency_key"}
 PUBLICATION_FIELDS = {"artifact_sha256", "manifest_sha256", "expected_parent_generation"}
+LIVE_READBACK_FIELDS = {"artifact_sha256", "manifest_sha256", "expected_generation"}
 STATES = ("queued", "running", "validated", "test_verified", "applied", "live_verified")
 ID = re.compile(r"[a-z0-9][a-z0-9-]{0,159}")
 HEX = re.compile(r"[a-f0-9]{64}")
@@ -88,7 +91,9 @@ def normalize(body):
         raise RequestError("invalid_request")
     app, kind = body["app"], body["job_type"]
     rule = RULES.get((app, kind))
-    fields = REQUEST_FIELDS | PUBLICATION_FIELDS if kind in SOURCE_JOB else REQUEST_FIELDS
+    proof_fields = (LIVE_READBACK_FIELDS if kind == MIRTYPE_PRODUCTION_READBACK
+                    else PUBLICATION_FIELDS if kind in SOURCE_JOB else set())
+    fields = REQUEST_FIELDS | proof_fields
     if rule is None or set(body) != fields or body["schema"] != REQUEST_SCHEMA:
         raise RequestError("unregistered_job")
     if (body["target_environment"], body["repository"]) != rule[:2]:
@@ -111,7 +116,7 @@ def normalize(body):
             ids != ["r-community-daily-digest"]
             or body["idempotency_key"] != f"{kind.replace('.', '-')}:{run_at.date().isoformat()}"):
         raise RequestError("invalid_digest_slot_identity")
-    if kind in SOURCE_JOB and not all(matches(HEX, body[name]) for name in PUBLICATION_FIELDS):
+    if not all(matches(HEX, body[name]) for name in proof_fields):
         raise RequestError("invalid_publication_hashes")
     return {**body, "content_ids": sorted(ids)}
 
@@ -238,8 +243,12 @@ class Jobs:
         return self.get(job["job_id"])
 
     def evidence(self, request):
-        lookup = {name: value for name, value in request.items() if name not in PUBLICATION_FIELDS}
+        live_readback = request["job_type"] == MIRTYPE_PRODUCTION_READBACK
+        proof_fields = LIVE_READBACK_FIELDS if live_readback else PUBLICATION_FIELDS
+        lookup = {name: value for name, value in request.items() if name not in proof_fields}
         lookup["job_type"] = SOURCE_JOB[request["job_type"]]
+        if live_readback:
+            lookup["target_environment"] = "test"
         predecessor = self.get(digest(canonical(lookup)))
         if not predecessor or predecessor["state"] != "test_verified":
             raise Blocked("test_verification_missing")

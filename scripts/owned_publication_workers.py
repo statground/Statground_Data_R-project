@@ -22,7 +22,7 @@ from uuid import UUID
 from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile, ZipInfo
 from zoneinfo import ZoneInfo
 
-from owned_publication import (Blocked, Credentials, HEX, ID, Jobs, REQUEST_SCHEMA, SOURCE_JOB,
+from owned_publication import (Blocked, Credentials, HEX, ID, Jobs, MIRTYPE_PRODUCTION_READBACK, REQUEST_SCHEMA, SOURCE_JOB,
                                canonical, digest, matches, normalize, private_path,
                                signed_receipt, strict_json, verify_receipt)
 import publish_webr_editorial_notebook as notebook
@@ -35,6 +35,9 @@ MAX_TREE = 160 * 1024 * 1024
 MIRTYPE_TEST_CONFIG = Path("/etc/mirtype-publication-test/job.json")
 MIRTYPE_REPOSITORY = "statground/mirtype_contents"
 MIRTYPE_SELECTION = "publication/test.json"
+MIRTYPE_TEST_ORIGIN = "https://test.mirtype.com"
+MIRTYPE_PRODUCTION_ORIGINS = ("https://www.mirtype.com", "https://mirtype.com")
+MIRTYPE_PUBLICATION_STATE = Path.home() / ".local/state"
 GIT_SHA1 = re.compile(r"[a-f0-9]{40}")
 NO_ACTIONS = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -726,6 +729,65 @@ def verify_mirtype(request, approval, artifact):
             "selected_languages": sorted({row["language"] for row, _ in checks}), "generation": generation}
 
 
+def read_mirtype_native_receipt(environment):
+    state = MIRTYPE_PUBLICATION_STATE / f"mirtype-{environment}-publication"
+    if (state / "pending.json").exists() or not (state / "verified.json").is_file():
+        return None
+    body = private_path(state / "verified.json").read_bytes()
+    receipt = strict_json(body)
+    ids = receipt.get("verified_ids") if isinstance(receipt, dict) else None
+    if (not isinstance(ids, list) or not all(matches(ID, item) for item in ids)
+            or len(set(ids)) != len(ids) or not matches(GIT_SHA1, receipt.get("source"))
+            or not matches(HEX, receipt.get("generation"))):
+        raise Blocked("mirtype_native_receipt_invalid")
+    return receipt, digest(body)
+
+
+def read_mirtype_production(request, approval, artifact, evidence):
+    generation = request["expected_generation"]
+    source = request["commit_sha"]
+    selection = strict_json(artifact.files()["mirtype-test-selection.json"])
+    descriptor = selection["request"]
+    if descriptor.get("source") != source or descriptor.get("publication_stream") != "dot-daily":
+        raise Blocked("mirtype_production_selection")
+    if evidence["test_readback"].get("generation") != generation:
+        raise Blocked("mirtype_production_generation_binding")
+    ids = sorted(row["id"] for row, _ in selection["checks"])
+    notice = selection["notice"]["id"] if selection["notice"] else None
+    if sorted(ids + ([notice] if notice else [])) != request["content_ids"]:
+        raise Blocked("mirtype_production_selection")
+
+    def exact(receipt):
+        return (receipt.get("source") == source and receipt.get("generation") == generation
+                and sorted(receipt["verified_ids"]) == ids and receipt.get("verified_notice") == notice)
+
+    test = read_mirtype_native_receipt("test")
+    if test is None:
+        return None
+    if not exact(test[0]):
+        raise Blocked("mirtype_production_test_receipt_changed")
+    production = read_mirtype_native_receipt("production")
+    if production is None or production[0]["source"] != source:
+        return None
+    if not exact(production[0]):
+        raise Blocked("mirtype_production_native_receipt_mismatch")
+    controller = load_mirtype(approval)
+    if controller.release_id(source, approval["transform"]) != generation:
+        raise Blocked("mirtype_production_generation_binding")
+    try:
+        origins = (MIRTYPE_TEST_ORIGIN, *MIRTYPE_PRODUCTION_ORIGINS)
+        if any(controller.page("/notices/", origin=origin)[0] != generation for origin in origins):
+            raise Blocked("mirtype_production_public_generation_mismatch")
+    except (RuntimeError, OSError, ValueError, KeyError):
+        raise Blocked("mirtype_production_public_readback") from None
+    if (read_mirtype_native_receipt("test") != test
+            or read_mirtype_native_receipt("production") != production):
+        return None
+    return {"mode": "native-production-readback", "source_commit": source, "generation": generation,
+            "origins": list(MIRTYPE_PRODUCTION_ORIGINS), "native_test_receipt_sha256": test[1],
+            "native_production_receipt_sha256": production[1], "content_ids": request["content_ids"]}
+
+
 def verify_community_digest(request, _approval, artifact):
     files = artifact.files()
     plan = json.loads(files["community-digest-plan.json"])
@@ -944,6 +1006,8 @@ class Worker:
     def publish(self, job, key, approval):
         if job["request"]["job_type"] == "community.digest.apply":
             return self.apply_community_digest(job, key, approval)
+        if job["request"]["job_type"] == MIRTYPE_PRODUCTION_READBACK:
+            return self.observe_mirtype_production(job, key, approval)
         if not approval.get("shadow_handoff_approved"):
             raise Blocked("shadow_handoff_not_approved")
         request = job["request"]
@@ -971,6 +1035,30 @@ class Worker:
         # A shadow handoff writes only the local lane. Its readback comes from that lane.
         self.jobs.verify_shadow_handoff(request, handoff)
         return self.jobs.advance(job, "live_verified", signed_receipt(key, job, "live_verified", effective))
+
+    def observe_mirtype_production(self, job, key, approval):
+        request = job["request"]
+        artifact, evidence = self.artifact_for(request, key)
+        if job["checkpoint"] == "running":
+            job = self.jobs.advance(job, "validated", signed_receipt(key, job, "validated", evidence))
+        if job["checkpoint"] == "validated":
+            job = self.jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence))
+        if job["checkpoint"] == "test_verified":
+            observed = read_mirtype_production(request, approval, artifact, evidence)
+            if observed is None:
+                return job
+            evidence = {**evidence, "production_readback": observed}
+            job = self.jobs.advance(job, "applied", signed_receipt(key, job, "applied", evidence))
+        applied = verify_receipt(key, job["receipt"])
+        proof = applied["evidence"].get("production_readback", {})
+        if (applied["stage"] != "applied" or applied["job_id"] != job["job_id"]
+                or proof.get("mode") != "native-production-readback"
+                or proof.get("source_commit") != request["commit_sha"]
+                or proof.get("generation") != request["expected_generation"]
+                or proof.get("content_ids") != request["content_ids"]
+                or proof.get("origins") != list(MIRTYPE_PRODUCTION_ORIGINS)):
+            raise Blocked("mirtype_production_receipt_mismatch")
+        return self.jobs.advance(job, "live_verified", signed_receipt(key, job, "live_verified", applied["evidence"]))
 
     def apply_community_digest(self, job, key, approval):
         runtime = approval["digest_runtime"]
@@ -1069,6 +1157,26 @@ def discover_mirtype(approvals, now):
     })
     approval_for(approvals, request)
     return request if datetime.fromisoformat(request["run_key"]) <= now else None
+
+
+def discover_mirtype_production(prepared, approval, key):
+    if prepared["state"] != "test_verified":
+        return None
+    receipt = verify_receipt(key, prepared["receipt"])
+    evidence = receipt["evidence"]
+    readback = evidence.get("test_readback", {})
+    if (receipt["job_id"] != prepared["job_id"] or receipt["stage"] != "test_verified"
+            or readback.get("scope") != "live-test" or readback.get("origin") != MIRTYPE_TEST_ORIGIN
+            or not matches(HEX, readback.get("generation"))):
+        raise Blocked("mirtype_production_signed_test_receipt")
+    source = prepared["request"]
+    descriptor = strict_json(source_file(approval["repository_path"], approval["selector_commit"], MIRTYPE_SELECTION))
+    if descriptor.get("publication_stream") != "dot-daily":
+        return None
+    return normalize({**source, "job_type": MIRTYPE_PRODUCTION_READBACK, "target_environment": "production",
+                      "idempotency_key": f"mirtype-production:{source['commit_sha']}",
+                      "artifact_sha256": evidence["artifact_sha256"],
+                      "manifest_sha256": evidence["manifest_sha256"], "expected_generation": readback["generation"]})
 
 
 def discover_community_digest(approvals, now):
@@ -1231,12 +1339,17 @@ def main():
                 print(canonical({"state": "nothing_due"}).decode())
                 return
             job, created = jobs.submit(request)
+            result = {"job_id": job["job_id"], "job_type": job["request"]["job_type"],
+                      "state": job["state"], "created": created}
+            readback = discover_mirtype_production(job, approval_for(approvals, request), creds.keys["mirtype"])
+            if readback is not None:
+                observed, new = jobs.submit(readback)
+                result["production_readback"] = {"job_id": observed["job_id"], "state": observed["state"], "created": new}
         except (Blocked, ValueError, KeyError, OSError) as error:
             print(canonical({"state": "blocked", "reason": str(error) if isinstance(error, Blocked)
                              else "mirtype_owner_approval_invalid"}).decode())
             raise SystemExit(1) from None
-        print(canonical({"job_id": job["job_id"], "job_type": job["request"]["job_type"],
-                         "state": job["state"], "created": created}).decode())
+        print(canonical(result).decode())
         return
     if args.discover_community_digest:
         approvals = json.loads(private_path(args.approvals).read_bytes())
