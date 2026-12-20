@@ -9,7 +9,7 @@ from unittest.mock import Mock
 
 from owned_publication import Blocked, Conflict, Jobs, RequestError, normalize, verify_receipt
 from webr_community_publication_fallback import ReaderQualificationError
-from webr_owned_community_admission import active_slot, admit, candidate_plan, request_for
+from webr_owned_community_admission import active_slot, admit, captured_candidate, request_for
 
 
 SOURCE = "a" * 40
@@ -88,8 +88,8 @@ class NativeAdmissionTest(TestCase):
         )
         sql = SimpleNamespace(Loader=Mock(return_value=loader),
                               candidate_public_breakdown=Mock(return_value={"counts": {"visible": 1, "cdn_visible": 1}}))
-        check = Mock(side_effect=lambda: {**PROOF, "candidate_plan": candidate_plan(
-            sql, publisher, "client", ("endpoints",), {"generation": "previous"})})
+        check = Mock(side_effect=lambda: {**PROOF, "candidate_plan": captured_candidate(
+            sql, publisher, "client", ("endpoints",), {"generation": "previous"})[2]})
         planned, _ = admit(self.jobs, KEY, SOURCE, self.slot, self.slot, check)
         self.assertEqual((planned, False), admit(self.jobs, KEY, SOURCE, self.slot, self.slot, check))
         evidence = verify_receipt(KEY, planned["receipt"])["evidence"]
@@ -98,7 +98,7 @@ class NativeAdmissionTest(TestCase):
         loader.candidate.assert_called_once_with(generation)
         loader.load.assert_not_called()
         with self.assertRaisesRegex(Blocked, "candidate_parent_changed"):
-            candidate_plan(sql, publisher, "client", ("endpoints",), {"generation": "changed"})
+            captured_candidate(sql, publisher, "client", ("endpoints",), {"generation": "changed"})
         loader.load.assert_not_called()
 
 

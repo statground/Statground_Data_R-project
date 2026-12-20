@@ -1,7 +1,9 @@
 """Record the recurring Community publisher's read-only admission on its owner."""
 
 import argparse
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ from owned_publication import (
     Blocked, COMMUNITY_ADMISSION_JOB, COMMUNITY_ADMISSION_MINUTES, Conflict, Jobs,
     REQUEST_SCHEMA, RequestError, canonical, digest, normalize, public_job, signed_receipt, verify_receipt,
 )
+from webr_owned_community_candidate import require_isolated_network, resume_candidate, store_candidate
 from webr_community_publication_fallback import (
     FallbackError, ReaderQualificationError, capture_locale_parent,
     require_live_locale_parent, require_qualified_reader_epochs,
@@ -40,24 +43,28 @@ def request_for(source_sha, slot):
     }
 
 
-def candidate_plan(loader_module, publisher, client, endpoints, parent):
+def captured_candidate(loader_module, publisher, client, endpoints, parent, generation=None):
     loader = loader_module.Loader(client, endpoints)
-    generation = publisher.format_time(loader.publisher.database_now())
+    generation = generation or publisher.format_time(loader.publisher.database_now())
     candidate = loader.candidate(generation)
     if candidate.generation != generation or candidate.previous_generation != parent["generation"]:
         raise Blocked("candidate_parent_changed")
     counts = loader_module.candidate_public_breakdown(candidate)["counts"]
     if not counts["cdn_visible"]:
         raise Blocked("candidate_visible_rows_missing")
-    return {
+    plan = {
         "generation": generation, "source_sha256": candidate.source_sha256,
         "previous_generation": candidate.previous_generation, "row_count": len(candidate.rows),
         "visible_row_count": counts["visible"], "cdn_item_count": counts["cdn_visible"],
         "userinfo_batch": candidate.dimension.refresh_batch,
     }
+    return loader, candidate, plan
 
 
-def observe(source_sha, state, client_archive):
+@contextmanager
+def observe(source_sha, state, client_archive, *, isolated=False, generation=None):
+    if isolated:
+        require_isolated_network()
     selected = runtime.prelease_source_selection(source_sha)
     configs, inventory, tokens, bundle = runtime.native_owner_input_bundles(source_sha, runtime.SQL_SHA)
     sql = Path(runtime.__file__).resolve().parents[1] / "statground-sql"
@@ -75,27 +82,36 @@ def observe(source_sha, state, client_archive):
                 include_loader=True) as publisher:
             import webr_community_generation_loader as loader_module
 
-            require_qualified_reader_epochs(inputs, sql, source_sha=source_sha)
-            parent = capture_locale_parent(inputs, sql)
-            parent_hash = publisher.canonical_json_hash(parent)
             endpoints = [publisher.Endpoint(name, inputs / "endpoints" / f"{name}.xml")
                          for name in publisher.ENDPOINT_NAMES]
+            sql_client = publisher.Client(client, endpoints)
+            require_qualified_reader_epochs(inputs, sql, source_sha=source_sha)
+            if isolated:
+                parent = publisher.Publisher(sql_client, endpoints).latest_state().authority()
+            else:
+                parent = capture_locale_parent(inputs, sql)
+            parent_hash = publisher.canonical_json_hash(parent)
             try:
-                plan = candidate_plan(loader_module, publisher, publisher.Client(client, endpoints), endpoints, parent)
+                loader, candidate, plan = captured_candidate(
+                    loader_module, publisher, sql_client, endpoints, parent, generation)
             except publisher.PublishError:
                 raise Blocked("native_candidate_preflight_failed") from None
-            require_live_locale_parent(parent_hash)
-    return {
-        "scope": "native-read-only", "source_sha": source_sha, "sql_sha": runtime.SQL_SHA,
-        "reader_bundle_sha256": selected["bundle_sha256"], "reader_count": len(inventory["readers"]),
-        "reader_inventory_revision": inventory["reader_inventory_revision"],
-        "parent_generation": parent["generation"], "parent_authority_sha256": parent_hash,
-        "parent_cdn_base_url": parent["cdn_base_url"],
-        "candidate_plan": plan,
-    }
+            if not isolated:
+                require_live_locale_parent(parent_hash)
+            evidence = {
+                "scope": "native-isolated-test" if isolated else "native-read-only",
+                "source_sha": source_sha, "sql_sha": runtime.SQL_SHA,
+                "reader_bundle_sha256": selected["bundle_sha256"], "reader_count": len(inventory["readers"]),
+                "reader_inventory_revision": inventory["reader_inventory_revision"],
+                "parent_generation": parent["generation"], "parent_authority_sha256": parent_hash,
+                "parent_cdn_base_url": parent["cdn_base_url"], "candidate_plan": plan,
+            }
+            yield evidence, partial(store_candidate, admitted=evidence, candidate=candidate, loader=loader,
+                                    loader_module=loader_module, publisher=publisher, client=client,
+                                    config=inputs / "endpoints" / "s1r1.xml")
 
 
-def admit(jobs, key, source_sha, slot, current, read):
+def admit(jobs, key, source_sha, slot, current, read, *, prepare=None):
     request = request_for(source_sha, slot)
     if slot == current:
         job, created = jobs.submit(request)
@@ -110,12 +126,20 @@ def admit(jobs, key, source_sha, slot, current, read):
         return jobs.get(job["job_id"]), created
     with lock:
         job = jobs.get(job["job_id"])
+        if job["state"] == "applied":
+            return resume_candidate(jobs, key, job), created
         if job["state"] == "test_verified":
             receipt = verify_receipt(key, job["receipt"])
             if (receipt["job_id"] != job["job_id"] or receipt["stage"] != job["state"]
-                    or receipt["evidence"]["scope"] != "native-read-only"):
+                    or receipt["evidence"]["scope"] not in ("native-read-only", "native-isolated-test")):
                 raise Blocked("native_admission_receipt_mismatch")
-            return job, created
+            if prepare is None:
+                return job, created
+            if receipt["evidence"]["scope"] != "native-isolated-test":
+                raise Blocked("candidate_write_requires_isolated_admission")
+            existing = resume_candidate(jobs, key, job)
+            if existing is not None:
+                return existing, created
         if job["state"] in ("failed", "blocked"):
             return job, created
         if slot != current:
@@ -130,8 +154,10 @@ def admit(jobs, key, source_sha, slot, current, read):
             except (FallbackError, OSError, ValueError, KeyError, runtime.RuntimeInputError):
                 return jobs.advance(job, "blocked", reason="native_admission_read_unavailable"), created
             job = jobs.advance(job, "validated", signed_receipt(key, job, "validated", evidence))
-        evidence = verify_receipt(key, job["receipt"])["evidence"]
-        return jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence)), created
+        if job["state"] == "validated":
+            evidence = verify_receipt(key, job["receipt"])["evidence"]
+            job = jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", evidence))
+        return (prepare(job) if prepare is not None else job), created
 
 
 def main():
@@ -141,6 +167,7 @@ def main():
     cli.add_argument("--receipt-key", required=True, type=Path)
     cli.add_argument("--client-archive", required=True, type=Path)
     cli.add_argument("--run-key", help="exact KST slot for replay or status")
+    cli.add_argument("--prepare-isolated", action="store_true", help="store a TEST candidate on loopback only")
     args = cli.parse_args()
     os.umask(0o077)
     now = active_slot(datetime.now(timezone.utc))
@@ -151,13 +178,32 @@ def main():
         key = runtime.private_owner_bytes(args.receipt_key, 32)
         if len(key) != 32:
             raise RequestError("invalid_receipt_key")
-        job, created = admit(Jobs(args.state, native_admission=True), key, args.source_sha, slot, now,
-                             lambda: observe(args.source_sha, args.state, args.client_archive))
-    except (Blocked, Conflict, OSError, ValueError, runtime.RuntimeInputError):
+        isolated = args.prepare_isolated
+        if isolated:
+            require_isolated_network()
+        jobs = Jobs(args.state, native_admission=True)
+        with ExitStack() as stack:
+            stage = None
+
+            def read(generation=None):
+                nonlocal stage
+                evidence, stage = stack.enter_context(observe(args.source_sha, args.state, args.client_archive,
+                                                               isolated=isolated, generation=generation))
+                return evidence
+
+            def prepare(job):
+                if stage is None:
+                    admitted = verify_receipt(key, job["receipt"])["evidence"]
+                    read(admitted["candidate_plan"]["generation"])
+                return stage(jobs, key, job)
+
+            job, created = admit(jobs, key, args.source_sha, slot, now, read,
+                                 prepare=prepare if isolated else None)
+    except (Blocked, Conflict, OSError, ValueError, RuntimeError):
         print(json.dumps({"state": "blocked", "reason": "native_admission_request_refused"}), file=sys.stderr)
         return 2
     result = {**public_job(job), "created": created}
-    if job["state"] == "test_verified":
+    if job["state"] in ("test_verified", "applied"):
         result["evidence"] = verify_receipt(key, job["receipt"])["evidence"]
     print(json.dumps(result, sort_keys=True))
     return 2 if job["state"] in ("blocked", "failed") else 0
