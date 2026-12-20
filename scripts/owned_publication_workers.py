@@ -687,7 +687,8 @@ def community_input(request, approval, artifact):
     editions = json.loads(files.get("community-workshop-editions.json", b"{}"))
     if sorted(row["slug"] for row in editions.values()) != sorted(edition_ids):
         raise Blocked("community_selection_workshop_edition_mismatch")
-    verify_l0([drafts[uid] for uid in ids], Path(approval["archive_root"]))
+    if ids:
+        verify_l0([drafts[uid] for uid in ids], Path(approval["archive_root"]))
     return selection
 
 

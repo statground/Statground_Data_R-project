@@ -129,7 +129,7 @@ def main() -> int:
     parser.add_argument("--locale-input", type=Path, help="owner-only input for signed and verified Community translations")
     parser.add_argument("--locale-parent", type=Path, help="owner-only current native authority for retaining Community locales")
     parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
-    parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified locale and cover inputs")
+    parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified editorial inputs")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -383,11 +383,25 @@ def main() -> int:
 
     workshop_edition_result = {}
     if authority is not None:
+        from community_editorial_handoff import SignedEditorialInput
         from community_workshop_editions import retain_workshop_editions
         from owned_publication import Blocked
+        from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS
 
         try:
-            workshop_edition_result = retain_workshop_editions(cdn_root, key, authority, workshop_manifest_items)
+            settings = editorial.get(WORKSHOP_EDITIONS)
+            selected = None
+            if settings is not None:
+                if (not isinstance(settings, SignedEditorialInput)
+                        or settings.entry["candidate_sha256"] != expected_candidates.get(WORKSHOP_EDITIONS)):
+                    raise Blocked("workshop_edition_export_signed_transfer")
+                settings.verify_testgo()
+                selected = settings.candidate["workshop_editions"]
+            workshop_edition_result = retain_workshop_editions(cdn_root, key, authority, workshop_manifest_items,
+                                                               selected=selected)
+            if settings is not None:
+                workshop_edition_result.update(workshop_edition_test_job_id=settings.entry["test_job_id"],
+                                               workshop_edition_candidate_sha256=settings.entry["candidate_sha256"])
         except Blocked as exc:
             raise SystemExit(f"Workshop edition export blocked: {exc}") from None
         except (OSError, ValueError, TypeError, KeyError):

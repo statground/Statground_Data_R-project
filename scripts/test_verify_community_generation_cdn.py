@@ -189,8 +189,9 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
 
     def test_workshop_vetted_editions_survive_a_new_export_only_for_unchanged_sources(self):
         from community_workshop_editions import retain_workshop_editions
+        from owned_publication import Blocked
 
-        kept, changed, removed = list(self.items)[:3]
+        kept, changed, removed, first = list(self.items)[:4]
         for uid in (kept, changed, removed):
             self.add_editions(uid)
         self.write_catalog()
@@ -223,6 +224,16 @@ class WorkshopCompletePreflightTest(unittest.TestCase):
         self.assertEqual(current[kept].pop('editions'), held)
         self.assertEqual(current, original_fields)
         current[kept]['editions'] = held
+        self.add_editions(first)
+        approved = {first: {'uuid': first, 'slug': first, **self.items[first]['editions']}}
+        altered = {**current, first: {**current[first], 'board_key': 'new-board'}}
+        with self.assertRaisesRegex(Blocked, 'original_changed'):
+            retain_workshop_editions(self.root, self.key, parent, altered, selected=approved)
+        self.assertNotIn('editions', altered[first])
+        report = retain_workshop_editions(self.root, self.key, parent, current, selected=approved)
+        self.assertEqual(report['workshop_edition_selected_count'], 1)
+        self.assertEqual(current[first]['editions'], self.items[first]['editions'])
+        self.assertEqual({k: v for k, v in current[first].items() if k != 'editions'}, original_fields[first])
         self.items = current
         self.write_catalog()
         _, count = verifier.workshop_inventory(self.root, self.key, self.base)

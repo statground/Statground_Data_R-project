@@ -111,6 +111,13 @@ class SignedEditorialInput:
     def verify_testgo(self):
         from owned_publication_workers import verify_community_selection
         from qualify_webr_community_locales import LOCALES
+        from qualify_webr_workshop_editions import SCHEMA as EDITION_SCHEMA
+        from workshop_edition_readback import recheck_workshop_testgo_generation
+
+        if self.candidate["schema"] == EDITION_SCHEMA:
+            recheck_workshop_testgo_generation({"generation": self.entry["test_authority"],
+                                               "workshop_editorial_generation": self.candidate["test_workshop_editorial_generation"]})
+            return
 
         ids = self.selection["community_uuids"]
         hashes = self.candidate["test_article_locale_sha256"]
@@ -125,8 +132,10 @@ class SignedEditorialInput:
 
 
 def read_transfer_selection(root, settings, checksum, authority):
+    from community_workshop_editions import committed_workshop_editions, workshop_edition_ids
     from owned_publication_workers import exact_repo, git, source_file
     from qualify_webr_community_locales import COMMIT, REPOSITORY
+    from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS
 
     if (set(settings) != {"schema", "packet_id", "receipt_sha256"}
             or not matches(HEX, settings["packet_id"]) or not matches(HEX, settings["receipt_sha256"])):
@@ -158,17 +167,26 @@ def read_transfer_selection(root, settings, checksum, authority):
             raise Blocked("community_transfer_selection_digest")
         selection = strict_json(raw)
         review = candidate["owner_review"]
+        articles, covers = candidate.get("articles", []), candidate.get("covers", [])
+        edition_ids = workshop_edition_ids(selection)
         if (not matches(COMMIT, candidate["review_commit"]) or candidate["review_commit"] != review["commit_sha"]
                 or selection["review_commit"] != review["commit_sha"] or selection["owner_review"] != review
                 or not matches(HEX, review["job_id"]) or not matches(HEX, review["artifact_sha256"])
                 or candidate["review_artifact_id"] != f"owner:{review['job_id']}"
                 or selection["review_artifact_id"] != candidate["review_artifact_id"]
                 or selection["scope"] != "TEST only; validated content selection for the owner publisher, not a native deployment trigger or acknowledgment"
-                or selection["community_uuids"] != [row["uuid"] for row in candidate["articles"]]
-                or selection["existing_workshop_cover_ids"] != [row["slug"] for row in candidate["covers"]]):
+                or selection["community_uuids"] != [row["uuid"] for row in articles]
+                or selection["existing_workshop_cover_ids"] != [row["slug"] for row in covers]
+                or bool(edition_ids) != (kind == WORKSHOP_EDITIONS)):
             raise Blocked("community_transfer_review_identity")
         git(repo, "merge-base", "--is-ancestor", review["commit_sha"], commit)
-        for row in candidate["articles"]:
+        if kind == WORKSHOP_EDITIONS:
+            editions = candidate["workshop_editions"]
+            if (editions != committed_workshop_editions(repo, commit, edition_ids)
+                    or editions != committed_workshop_editions(repo, review["commit_sha"], edition_ids)
+                    or set(edition_ids) & set(selection["excluded_unverified_community_uuids"])):
+                raise Blocked("workshop_edition_transfer_source")
+        for row in articles:
             uid = row["uuid"]
             if str(UUID(uid)) != uid:
                 raise Blocked("community_transfer_article_identity")
@@ -187,6 +205,7 @@ def read_signed_transfer(path, public_key, authority):
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from qualify_webr_community_locales import CANDIDATE_SCHEMA, COMMIT, MAX_CANDIDATE, SELECTION
+    from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS, SCHEMA as EDITION_SCHEMA
 
     root = private_path(editorial_path(path), directory=True)
     trusted_key = editorial_path(public_key)
@@ -208,7 +227,7 @@ def read_signed_transfer(path, public_key, authority):
     if not matches(HEX, authority) or manifest["expected_community_authority"] != authority:
         raise Blocked("community_transfer_parent_changed")
     inputs = manifest["inputs"]
-    if not isinstance(inputs, dict) or not inputs or set(inputs) - {"locales", "covers"}:
+    if not isinstance(inputs, dict) or not inputs or set(inputs) - {"locales", "covers", WORKSHOP_EDITIONS}:
         raise Blocked("community_transfer_selection")
     if {item.name for item in root.iterdir()} != {TRANSFER_FILE, *(f"{kind}-candidate.json" for kind in inputs)}:
         raise Blocked("community_transfer_files")
@@ -226,11 +245,22 @@ def read_signed_transfer(path, public_key, authority):
         if digest(candidate_bytes) != entry["candidate_sha256"]:
             raise Blocked("community_transfer_candidate_digest")
         candidate = strict_json(candidate_bytes)
-        if (not isinstance(candidate, dict) or candidate.get("schema") != CANDIDATE_SCHEMA
+        schema = EDITION_SCHEMA if kind == WORKSHOP_EDITIONS else CANDIDATE_SCHEMA
+        if (not isinstance(candidate, dict) or candidate.get("schema") != schema
                 or candidate.get("expected_community_authority") != authority
                 or candidate.get("test_community_authority") != entry["test_authority"]
-                or candidate.get("editorial_source_revision") != entry["source_commit"]
-                or (bool(candidate.get("articles")), bool(candidate.get("covers"))) != (kind == "locales", kind == "covers")):
+                or candidate.get("editorial_source_revision") != entry["source_commit"]):
+            raise Blocked("community_transfer_candidate_binding")
+        if kind == WORKSHOP_EDITIONS:
+            common = {"schema", "expected_community_authority", "test_community_authority", "editorial_source_revision",
+                      "selection_sha256", "owner_review", "review_commit", "review_artifact_id"}
+            edition_fields = {"test_workshop_editorial_generation", "test_workshop_edition_sha256", "workshop_editions"}
+            editions = candidate.get("workshop_editions")
+            if (set(candidate) != common | edition_fields or not isinstance(editions, dict) or not editions
+                    or not matches(HEX, candidate["test_workshop_editorial_generation"])
+                    or candidate["test_workshop_edition_sha256"] != {uid: digest(canonical(row)) for uid, row in editions.items()}):
+                raise Blocked("workshop_edition_transfer_candidate_binding")
+        elif (bool(candidate.get("articles")), bool(candidate.get("covers"))) != (kind == "locales", kind == "covers"):
             raise Blocked("community_transfer_candidate_binding")
         candidates[kind] = candidate_bytes
     return manifest, candidates, receipt_sha

@@ -111,7 +111,27 @@ def validate_edition_variants(variants, *, require_cover_alt):
         parser.close()
 
 
-def retain_workshop_editions(root, key, parent, current):
+def selected_workshop_editions(previous, current, selected):
+    additions = {}
+    for uid, row in selected.items():
+        before, after = previous.get(uid), current.get(uid)
+        if (not isinstance(before, dict) or not isinstance(after, dict)
+                or before.get("active") is not True or after.get("active") is not True
+                or row["uuid"] != uid or before.get("uuid") != uid or after.get("uuid") != uid
+                or before.get("slug") != row["slug"] or after.get("slug") != row["slug"]
+                or any(before.get(field) != after.get(field) for field in ("board_key", "url", "published_at"))
+                or workshop_edition_source(before) != row["source_sha256"]):
+            raise Blocked("workshop_edition_export_original_changed")
+        editions = {name: row[name] for name in ("source_sha256", "variants")}
+        try:
+            validate_workshop_editions({**after, "editions": editions})
+        except ValueError:
+            raise Blocked("workshop_edition_export_source_changed") from None
+        additions[uid] = editions
+    return additions
+
+
+def retain_workshop_editions(root, key, parent, current, *, selected=None):
     from community_locale_cdn import PARENT_BASE
     from export_community_cdn import WORKSHOP_CONTENT_SCHEMA, WORKSHOP_MANIFEST_SCHEMA
     from verify_community_generation_cdn import WORKSHOP_PATH_RE, decrypt_workshop, validate_typed_fields
@@ -128,6 +148,7 @@ def retain_workshop_editions(root, key, parent, current):
             or not re.fullmatch(r"[0-9a-f]{64}", str(previous.get("catalog_token", "")))
             or not isinstance(previous_items, dict) or not previous_items):
         raise Blocked("workshop_edition_parent_manifest")
+    additions = selected_workshop_editions(previous_items, current, selected or {})
 
     retained, changed, removed = 0, 0, 0
     for identity, before in previous_items.items():
@@ -154,5 +175,8 @@ def retain_workshop_editions(root, key, parent, current):
             raise Blocked("workshop_edition_parent_detail")
         after["editions"] = before["editions"]
         retained += 1
+    for uid, editions in additions.items():
+        current[uid]["editions"] = editions
     return {"workshop_edition_retained_count": retained, "workshop_edition_changed_count": changed,
-            "workshop_edition_removed_count": removed}
+            "workshop_edition_removed_count": removed,
+            **({"workshop_edition_selected_count": len(additions)} if selected else {})}

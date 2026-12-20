@@ -9,13 +9,21 @@ from urllib.parse import parse_qs, urlsplit
 import unittest
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+from community_editorial_handoff import TRANSFER_SELECTION_SCHEMA, read_handoff
 from community_workshop_editions import EDITION_DIRECTORY, EDITION_SCHEMA
+from materialize_community_publication_runtime import write_owner_only
 from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, canonical, digest
 from owned_publication_workers import Worker, git
 from qualify_webr_community_locales import receipt_artifact
+from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS
 from r_ecosystem_locales import SUPPORTED_LANGUAGES
+from stage_webr_community_editorial_handoff import stage, stage_signed_transfer
+from verify_community_editorial_release import prepare_batch, readback
 from webr_owned_community_review import discover, record_testgo, remote_revisions, review_ids
-from workshop_edition_readback import SITEMAP_ORIGIN, TESTGO, workshop_urls
+from workshop_edition_readback import EDITION_CAPABILITY_HEADER, SITEMAP_ORIGIN, TESTGO, require_public_workshop_readers, workshop_urls
 
 
 class CommunityReviewTest(unittest.TestCase):
@@ -101,8 +109,10 @@ class CommunityReviewTest(unittest.TestCase):
     def test_workshop_selected_bytes_are_signed_once_and_reused_only_at_the_same_generation(self):
         with TemporaryDirectory() as root:
             root = Path(root)
-            repo, state = root / "source", root / "jobs"
-            repo.mkdir()
+            state = root / "jobs"
+            jobs = Jobs(state)
+            repo = state / "git"
+            repo.mkdir(mode=0o700)
             git(repo, "init", "-q")
             git(repo, "remote", "add", "origin", "https://github.com/statground/web-r_contents.git")
 
@@ -125,7 +135,6 @@ class CommunityReviewTest(unittest.TestCase):
                        "target_environment": "testgo", "run_key": "2026-12-20T18:30:00+09:00",
                        "repository": "statground/web-r_contents", "commit_sha": head, "content_ids": [uid],
                        "idempotency_key": "community-review:workshop-fixture"}
-            jobs = Jobs(state)
             approval = {**request, "repository_path": str(repo), "tools_commit": head, "review_workshop_edition_ids": [uid]}
             queued, _ = jobs.submit(request)
             reviewed = Worker(jobs, {"webr": key}, [approval]).run(queued["job_id"])
@@ -139,12 +148,15 @@ class CommunityReviewTest(unittest.TestCase):
                         "scope": "TEST only; validated content selection for the owner publisher, not a native deployment trigger or acknowledgment"}
             selection_head = commit(source, selected)
             parent, overlay = "b" * 64, "c" * 64
+            transition = "81d99d39-c2a1-4b91-b5f8-58bd960edc05"
+            capability = "v1"
 
-            def response(path, _deadline, fields=None):
+            def response(path, _deadline, fields=None, *, origin=TESTGO):
                 url = urlsplit(path)
                 language = parse_qs(url.query).get("lang", ["ko"])[0]
                 headers = {"X-Webr-Publication-Authority-Community": parent, "X-Webr-Test-Editorial-Generation": overlay,
-                           "X-Webr-Publication-Phase-Community": "steady", "Content-Language": language}
+                           "X-Webr-Publication-Phase-Community": "steady", "X-Webr-Publication-Transition-Community": transition,
+                           "Content-Language": language, EDITION_CAPABILITY_HEADER: capability}
                 variant = variants[language]
                 row = {"uuid": uid, "slug": uid, "active": True, **variant, "cover_image_alt": variant["cover_alt"]}
                 if url.path == "/workshop/ajax_list/":
@@ -162,8 +174,8 @@ class CommunityReviewTest(unittest.TestCase):
                     entries = "".join(f"<url><loc>{address}</loc>{alternates}</url>" for address in urls.values())
                     return headers, (f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
                                      f'xmlns:xhtml="http://www.w3.org/1999/xhtml">{entries}</urlset>').encode()
-                urls = workshop_urls(TESTGO, uid)
-                self.assertEqual(TESTGO + path, urls[language])
+                urls = workshop_urls(origin, uid)
+                self.assertEqual(origin + path, urls[language])
                 title = escape(variant["title"]) + " | Web-R Workshop"
                 alternates = "".join(f'<link rel="alternate" hreflang="{code}" href="{address}">'
                                      for code, address in {**urls, "x-default": urls["ko"]}.items())
@@ -188,3 +200,50 @@ class CommunityReviewTest(unittest.TestCase):
                 overlay = "d" * 64
                 with self.assertRaisesRegex(Blocked, "authority_changed"):
                     record_testgo(*args)
+
+            write_owner_only(state / "receipt.key", key)
+            inbox = root / "receiver"
+            inbox.mkdir(mode=0o700)
+            destination = inbox / "outbox"
+            destination.mkdir(mode=0o700)
+            signing_key = b"\x22" * 32
+            signer = root / "signer.key"
+            write_owner_only(signer, signing_key)
+            write_owner_only(inbox / "transfer-public-key", Ed25519PrivateKey.from_private_bytes(signing_key).public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw))
+            git(inbox, "clone", "--quiet", "--no-local", str(repo), "source")
+            receiver_git = inbox / "source"
+            receiver_git.chmod(0o700)
+            git(receiver_git, "remote", "set-url", "origin", "https://github.com/statground/web-r_contents.git")
+            settings = root / "settings.json"
+            write_owner_only(settings, canonical({"state": str(state), "selection": source, "test_job_id": test_job["job_id"],
+                                                  "expected_community_authority": parent}))
+            with self.assertRaisesRegex(Blocked, "requires_signer"):
+                stage(destination, {WORKSHOP_EDITIONS: settings})
+            staged = stage_signed_transfer(destination, {WORKSHOP_EDITIONS: settings}, signer)
+            self.assertTrue(staged["created"])
+            self.assertEqual(stage_signed_transfer(destination, {WORKSHOP_EDITIONS: settings}, signer), {**staged, "created": False})
+            handoff = inbox / "editorial-handoff.json"
+            write_owner_only(handoff, canonical({"schema": TRANSFER_SELECTION_SCHEMA, "packet_id": staged["packet_id"],
+                                                 "receipt_sha256": staged["receipt_sha256"]}))
+            accepted, _ = read_handoff(handoff, parent)
+            self.assertEqual(read_handoff(handoff, "e" * 64)[0], {})
+            candidate = accepted[WORKSHOP_EDITIONS]
+            self.assertEqual(candidate.candidate["workshop_editions"], {uid: edition})
+            export = {"workshop_edition_test_job_id": test_job["job_id"], "workshop_edition_selected_count": 1,
+                      "workshop_edition_candidate_sha256": candidate.entry["candidate_sha256"]}
+            batch = prepare_batch(WORKSHOP_EDITIONS, candidate, export)
+            overlay = "c" * 64
+            with patch("workshop_edition_readback.checked_response", side_effect=response) as probe:
+                candidate.verify_testgo()
+                probe.assert_called_once()
+                probe.reset_mock()
+                public = readback({"cdn_commit": "e" * 40}, batch, transition, deadline=999999999)
+                self.assertEqual(set(public["readers"]), {"https://web-r.org", "https://www.web-r.org"})
+                self.assertEqual(probe.call_count, 2 * (23 * 3 + 2))
+                with self.assertRaisesRegex(Blocked, "public_transition"):
+                    readback({"cdn_commit": "e" * 40}, batch, "other-transition", deadline=999999999)
+                require_public_workshop_readers(parent)
+                capability = ""
+                with self.assertRaisesRegex(Blocked, "public_reader_not_qualified"):
+                    require_public_workshop_readers(parent)

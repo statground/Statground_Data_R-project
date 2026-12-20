@@ -16,12 +16,15 @@ from uuid import UUID
 from zipfile import BadZipFile
 
 from community_editorial_handoff import SignedEditorialInput, editorial_path, read_handoff, read_settings
+from community_workshop_editions import committed_workshop_editions, workshop_edition_ids
 from export_community_cdn import go_canonical_json_bytes
 from materialize_community_publication_runtime import RuntimeInputError, native_preflight, private_owner_bytes, write_owner_only
 from owned_publication import Blocked, HEX, canonical, digest, matches, private_path, strict_json
 from owned_publication_workers import command, exact_repo, materialize, source_file
 from qualify_webr_community_locales import COMMIT, LOCALES, PUBLIC_ORIGINS, REPOSITORY, SELECTION, receipt_artifact
+from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS
 from webr_community_publication_fallback import FallbackError, require_live_locale_parent
+from workshop_edition_readback import require_public_workshop_readers, verify_workshop_editions_published
 
 
 VERIFIER_COMMIT = "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"
@@ -54,6 +57,14 @@ def journal_identity(path, *, create=False):
 
 
 def prepare_batch(kind, settings, export):
+    if kind == WORKSHOP_EDITIONS:
+        if (not isinstance(settings, SignedEditorialInput)
+                or export["workshop_edition_test_job_id"] != settings.entry["test_job_id"]
+                or export["workshop_edition_candidate_sha256"] != settings.entry["candidate_sha256"]
+                or export["workshop_edition_selected_count"] != len(settings.candidate["workshop_editions"])):
+            raise Blocked("workshop_edition_postflight_export_job")
+        return {"repo": str(settings.repo), "source_commit": settings.entry["source_commit"],
+                "selection": settings.selection, "workshop_edition_sha256": settings.candidate["test_workshop_edition_sha256"]}
     prefix = "locale" if kind == "locales" else "workshop_cover"
     if isinstance(settings, SignedEditorialInput):
         if (export[f"{prefix}_test_job_id"] != settings.entry["test_job_id"]
@@ -165,7 +176,10 @@ def prelease(runtime, source_sha, runner_temp, proof_path, client_archive):
                                               generation=plan["generation"], expected_parent_generation=parent["generation"],
                                               cdn_commit=plan["cdn_commit"], cdn_proof=proof_path,
                                               cdn_proof_sha256=proof_sha, client_archive=client_archive))
-    require_live_locale_parent(binding["parent_authority"])
+    if WORKSHOP_EDITIONS in plan["batches"]:
+        require_public_workshop_readers(binding["parent_authority"])
+    else:
+        require_live_locale_parent(binding["parent_authority"])
     for name, expected in ((PLAN, plan_sha), ("community-export.json", export_sha),
                            ("community-cdn-verified.json", cdn_sha), ("locale-parent.json", parent_sha)):
         if read_record(runtime / name)[1] != expected:
@@ -295,6 +309,17 @@ def resume_publication_readback(intent_path):
 def readback(plan, batch, transition, deadline):
     repo = private_path(Path(batch["repo"]), directory=True)
     selection = batch["selection"]
+    edition_ids = workshop_edition_ids(selection)
+    if edition_ids:
+        if selection["community_uuids"] or selection["existing_workshop_cover_ids"]:
+            raise Blocked("workshop_edition_postflight_selection")
+        exact_repo(repo, REPOSITORY, batch["source_commit"])
+        editions = committed_workshop_editions(repo, batch["source_commit"], edition_ids)
+        if batch["workshop_edition_sha256"] != {uid: digest(canonical(edition)) for uid, edition in editions.items()}:
+            raise Blocked("workshop_edition_postflight_candidate")
+        readers = verify_workshop_editions_published(editions, transition, deadline)
+        return {"schema": "webr.workshop.editions.production-readback.v1", "transition_id": transition,
+                "cdn_commit": plan["cdn_commit"], "readers": readers}
     with TemporaryDirectory() as temp:
         root = Path(temp)
         exact_repo(repo, REPOSITORY, plan["verifier_commit"])

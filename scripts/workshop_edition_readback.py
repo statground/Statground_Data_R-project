@@ -15,6 +15,8 @@ from r_ecosystem_locales import SUPPORTED_LANGUAGES
 
 TESTGO = "https://testgo.web-r.org"
 SITEMAP_ORIGIN = "https://www.web-r.org"
+PUBLIC_ORIGINS = (SITEMAP_ORIGIN, "https://web-r.org")
+EDITION_CAPABILITY_HEADER = "X-WebR-Workshop-Editions"
 SITEMAP = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 ALTERNATE = "{http://www.w3.org/1999/xhtml}link"
 SITEMAP_SHARD = re.compile(re.escape(SITEMAP_ORIGIN) + r"(/sitemap_workshop(?:_(?:[2-9]|[1-9][0-9]+))?\.xml)")
@@ -58,8 +60,8 @@ class WorkshopHead(HTMLParser):
             self.title += data
 
 
-def checked_response(path, deadline, fields=None):
-    url = TESTGO + path
+def checked_response(path, deadline, fields=None, *, origin=TESTGO):
+    url = origin + path
     budget = min(10, deadline - monotonic())
     if budget <= 0:
         raise Blocked("workshop_edition_testgo_deadline")
@@ -88,6 +90,23 @@ def test_generation(headers):
     return authority, overlay
 
 
+def released_generation(headers, transition):
+    authority = headers.get("X-Webr-Publication-Authority-Community")
+    if (headers.get("X-Webr-Publication-Phase-Community") != "steady"
+            or headers.get("X-Webr-Publication-Transition-Community") != transition or not matches(HEX, authority)):
+        raise Blocked("workshop_edition_public_transition")
+    return authority
+
+
+def require_public_workshop_readers(parent):
+    for origin in PUBLIC_ORIGINS:
+        headers, _ = checked_response("/workshop/ajax_list/?lang=ko", monotonic() + 10, origin=origin)
+        if (headers.get(EDITION_CAPABILITY_HEADER) != "v1"
+                or headers.get("X-Webr-Publication-Phase-Community") != "steady"
+                or headers.get("X-Webr-Publication-Authority-Community") != parent):
+            raise Blocked("workshop_edition_public_reader_not_qualified")
+
+
 def recheck_workshop_testgo_generation(readback):
     headers, _ = checked_response("/workshop/ajax_list/?lang=ko", monotonic() + 10)
     if test_generation(headers) != (readback.get("generation"), readback.get("workshop_editorial_generation")):
@@ -109,12 +128,10 @@ def sitemap_document(body, element):
     return document
 
 
-def check_sitemap(epoch, deadline, editions):
+def check_sitemap(fetch, editions):
     expected = {url: {**urls, "x-default": urls["ko"]}
                 for uid in editions for urls in [workshop_urls(SITEMAP_ORIGIN, uid)] for url in urls.values()}
-    headers, body = checked_response("/sitemap_workshop_index.xml", deadline)
-    if test_generation(headers) != epoch:
-        raise Blocked("workshop_edition_testgo_authority_changed")
+    _, body = fetch("/sitemap_workshop_index.xml")
     index = sitemap_document(body, "sitemapindex")
     shards = []
     for shard in index.findall(SITEMAP + "sitemap"):
@@ -126,9 +143,7 @@ def check_sitemap(epoch, deadline, editions):
         raise Blocked("workshop_edition_testgo_sitemap_children")
     seen = set()
     for path in shards:
-        headers, body = checked_response(path, deadline)
-        if test_generation(headers) != epoch:
-            raise Blocked("workshop_edition_testgo_authority_changed")
+        _, body = fetch(path)
         xml = sitemap_document(body, "urlset")
         for entry in xml.findall(SITEMAP + "url"):
             loc = entry.findtext(SITEMAP + "loc")
@@ -151,20 +166,18 @@ def check_display(row, expected, variant):
         raise Blocked("workshop_edition_testgo_display")
 
 
-def check_detail(uid, expected, language, epoch, deadline):
+def check_detail(fetch, origin, uid, expected, language):
     variant = expected["variants"][language]
-    headers, raw = checked_response("/workshop/ajax_read/?" + urlencode({"lang": language}), deadline, {"uuid": uid})
-    if test_generation(headers) != epoch:
-        raise Blocked("workshop_edition_testgo_authority_changed")
+    _, raw = fetch("/workshop/ajax_read/?" + urlencode({"lang": language}), {"uuid": uid})
     result = strict_json(raw)
     if not isinstance(result, dict) or result.get("ok") is not True:
         raise Blocked("workshop_edition_testgo_detail")
     check_display(result.get("workshop"), expected, variant)
 
-    urls = workshop_urls(TESTGO, uid)
-    headers, raw = checked_response(urls[language].removeprefix(TESTGO), deadline)
-    if test_generation(headers) != epoch or headers.get("Content-Language") != language:
-        raise Blocked("workshop_edition_testgo_authority_changed")
+    urls = workshop_urls(origin, uid)
+    headers, raw = fetch(urls[language].removeprefix(origin))
+    if headers.get("Content-Language") != language:
+        raise Blocked("workshop_edition_content_language")
     page = raw.decode()
     head = WorkshopHead()
     head.feed(page)
@@ -173,25 +186,30 @@ def check_detail(uid, expected, language, epoch, deadline):
     if (head.canonical != [urls[language]] or head.alternates != {**urls, "x-default": urls["ko"]}
             or not head.title.startswith(title + " | Web-R") or head.meta.get("og:title") != head.title
             or head.meta.get("description") != description
+            or origin != TESTGO and re.search(r"\b(?:noindex|none)\b", head.meta.get("robots", ""), re.IGNORECASE)
             or variant.get("cover_alt") and head.meta.get("og:image:alt") != variant["cover_alt"].strip()
             or variant["description"].strip() not in page):
         raise Blocked("workshop_edition_testgo_seo")
 
 
-def verify_workshop_editions_testgo(editions):
+def check_workshop_editions(editions, origin, deadline, generation):
     if not editions:
-        raise Blocked("workshop_edition_testgo_empty")
-    deadline = monotonic() + 145
-    headers, initial = checked_response("/workshop/ajax_list/?lang=ko", deadline)
-    epoch = test_generation(headers)
+        raise Blocked("workshop_edition_readback_empty")
+    options = {} if origin == TESTGO else {"origin": origin}
+    headers, initial = checked_response("/workshop/ajax_list/?lang=ko", deadline, **options)
+    epoch = generation(headers)
+
+    def fetch(path, fields=None):
+        headers, raw = checked_response(path, deadline, fields, **options)
+        if generation(headers) != epoch:
+            raise Blocked("workshop_edition_readback_authority_changed")
+        return headers, raw
 
     def check_language(language):
         if language == "ko":
             raw = initial
         else:
-            headers, raw = checked_response("/workshop/ajax_list/?" + urlencode({"lang": language}), deadline)
-            if test_generation(headers) != epoch:
-                raise Blocked("workshop_edition_testgo_authority_changed")
+            _, raw = fetch("/workshop/ajax_list/?" + urlencode({"lang": language}))
         catalog = strict_json(raw)
         if not isinstance(catalog, dict) or catalog.get("ok") is not True or catalog.get("complete") is not True:
             raise Blocked("workshop_edition_testgo_catalog")
@@ -203,10 +221,26 @@ def verify_workshop_editions_testgo(editions):
             raise Blocked("workshop_edition_testgo_catalog_duplicate")
         for uid, edition in editions.items():
             check_display(rows.get(uid, {}), edition, edition["variants"][language])
-            check_detail(uid, edition, language, epoch, deadline)
+            check_detail(fetch, origin, uid, edition, language)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(check_language, SUPPORTED_LANGUAGES))
-    check_sitemap(epoch, deadline, editions)
-    return {"generation": epoch[0], "workshop_editorial_generation": epoch[1],
+    check_sitemap(fetch, editions)
+    return epoch
+
+
+def verify_workshop_editions_testgo(editions):
+    authority, overlay = check_workshop_editions(editions, TESTGO, monotonic() + 145, test_generation)
+    return {"generation": authority, "workshop_editorial_generation": overlay,
             "workshop_edition_sha256": {uid: digest(canonical(edition)) for uid, edition in editions.items()}}
+
+
+def verify_workshop_editions_published(editions, transition, deadline):
+    readers = {}
+    for origin in PUBLIC_ORIGINS:
+        authority = check_workshop_editions(editions, origin, deadline, lambda headers: released_generation(headers, transition))
+        readers[origin] = {"community_authority": authority,
+                           "workshop_edition_sha256": {uid: digest(canonical(edition)) for uid, edition in editions.items()}}
+    if len({reader["community_authority"] for reader in readers.values()}) != 1:
+        raise Blocked("workshop_edition_public_authority_changed")
+    return readers
