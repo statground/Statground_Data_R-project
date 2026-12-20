@@ -1,8 +1,8 @@
 [Unit]
-Description=Read back the R Community selection at 19:21 KST
+Description=Check approved R Community selections on testgo every five minutes
 
 [Timer]
-OnCalendar=*-*-* 19:21:00 Asia/Seoul
+OnCalendar=*-*-* *:02/5:00 Asia/Seoul
 Persistent=true
 AccuracySec=10s
 

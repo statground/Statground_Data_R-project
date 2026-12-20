@@ -175,7 +175,7 @@ def verify_saved_testgo(repo, archive_root, request, receipt, artifact):
     return readback
 
 
-def check_active_testgo(repo, tools_commit, state, key, archive_root):
+def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_signed=False):
     receipts = signed_testgo_receipts(state, key)
     if not receipts:
         return False
@@ -190,14 +190,17 @@ def check_active_testgo(repo, tools_commit, state, key, archive_root):
             raise Blocked("community_testgo_saved_receipt_changed")
         request = receipt["request"]
         exact_repo(repo, REPOSITORY, request["commit_sha"])
-        verify_saved_testgo(repo, archive_root, request, receipt, artifact)
+        if not reuse_signed:
+            verify_saved_testgo(repo, archive_root, request, receipt, artifact)
         print(json.dumps({"state": "test_verified", "source_commit": request["commit_sha"],
-                          "job_id": job_id, "created": False, "community_authority": authority}))
+                          "job_id": job_id, "created": False, "reused": reuse_signed,
+                          "community_authority": authority}))
         checked = True
     return checked
 
 
-def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root):
+def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root,
+                  *, reuse_signed=False):
     proof = selection["owner_review"]
     review, artifact = receipt_artifact(state, key, proof["job_id"], {"validated", "test_verified"})
     reviewed = review["request"]
@@ -235,7 +238,12 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
     job, created = jobs.submit(request)
     if job["state"] == "test_verified":
         receipt, verified_artifact = receipt_artifact(state, key, job["job_id"], {"test_verified"})
-        readback = verify_saved_testgo(repo, archive_root, request, receipt, verified_artifact)
+        if reuse_signed:
+            readback = receipt["evidence"]["test_readback"]
+            if readback["scope"] != "live-test" or readback["generation"] != current_testgo_authority(repo, tools_commit):
+                raise Blocked("community_testgo_previous_readback_changed")
+        else:
+            readback = verify_saved_testgo(repo, archive_root, request, receipt, verified_artifact)
     else:
         job = Worker(jobs, {"webr": key}, [approval]).run(job["job_id"], retry=True)
         if job is None:
@@ -254,12 +262,13 @@ def run(options):
     if not SHA.fullmatch(options.tools_commit):
         raise Blocked("community_review_config")
     if options.testgo_readback:
+        reuse_signed = getattr(options, "reuse_signed_testgo", False)
         base = remote_revisions(options.repo)[MAIN]
         fetch(options.repo, MAIN, base)
         exact_repo(options.repo, REPOSITORY, options.tools_commit)
         registered = latest_testgo_selection(options.repo, base)
         selection = strict_json(registered[1]) if registered else {}
-        if "owner_review" in selection and options.archive_root is None:
+        if (reuse_signed or "owner_review" in selection) and options.archive_root is None:
             raise Blocked("community_testgo_archive_root_missing")
         if options.archive_root is not None:
             key = private_path(options.receipt_key).read_bytes()
@@ -267,9 +276,13 @@ def run(options):
                 raise Blocked("community_review_config")
             if "owner_review" in selection:
                 return record_testgo(options.repo, base, options.tools_commit, registered[0], selection,
-                                     options.state, key, options.archive_root)
-            if check_active_testgo(options.repo, options.tools_commit, options.state, key, options.archive_root):
+                                     options.state, key, options.archive_root, reuse_signed=reuse_signed)
+            if check_active_testgo(options.repo, options.tools_commit, options.state, key, options.archive_root,
+                                   reuse_signed=reuse_signed):
                 return 0
+        if reuse_signed:
+            print(json.dumps({"state": "waiting_for_signed_selection", "source_commit": base}))
+            return 0
         if not registered:
             raise Blocked("community_testgo_selection_missing")
         return check_testgo(options.repo, base, options.tools_commit, *registered)
@@ -331,6 +344,7 @@ def main():
     parser.add_argument("--receipt-key", required=True, type=Path)
     parser.add_argument("--tools-commit", required=True)
     parser.add_argument("--testgo-readback", action="store_true")
+    parser.add_argument("--reuse-signed-testgo", action="store_true")
     parser.add_argument("--archive-root", type=Path)
     options = parser.parse_args()
     try:

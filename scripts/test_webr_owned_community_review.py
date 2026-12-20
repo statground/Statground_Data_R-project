@@ -93,9 +93,16 @@ class CommunityReviewTest(unittest.TestCase):
                   patch("webr_owned_community_review.Jobs") as write,
                   redirect_stdout(StringIO()) as output):
                 self.assertEqual(run(options), 0)
+                self.assertEqual(verify.call_count, 2)
+                options.reuse_signed_testgo = True
+                verify.reset_mock()
+                output.seek(0)
+                output.truncate(0)
+                self.assertEqual(run(options), 0)
             self.assertEqual({json.loads(line)["source_commit"] for line in output.getvalue().splitlines()},
                              {"c" * 40, "d" * 40})
-            self.assertEqual(verify.call_count, 2)
+            self.assertTrue(all(json.loads(line)["reused"] for line in output.getvalue().splitlines()))
+            verify.assert_not_called()
             write.assert_not_called()
             legacy.assert_not_called()
 
