@@ -171,9 +171,10 @@ def current_testgo_authority(repo, tools_commit):
     return generation
 
 
-def verify_saved_testgo(repo, archive_root, request, receipt, artifact, *, authority=None):
+def verify_saved_testgo(repo, archive_root, request, receipt, artifact, *, authority=None,
+                        tools_commit=None):
     approval = {"repository_path": str(repo), "archive_root": str(archive_root),
-                "tools_commit": artifact.manifest["runtime"]["controller_commit"]}
+                "tools_commit": tools_commit or artifact.manifest["runtime"]["controller_commit"]}
     readback = verify_community(request, approval, artifact)
     expected = receipt["evidence"]["test_readback"]
     if authority is not None:
@@ -183,7 +184,7 @@ def verify_saved_testgo(repo, archive_root, request, receipt, artifact, *, autho
     return readback
 
 
-def readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority):
+def readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority, tools_commit):
     evidence = receipt["evidence"]
     previous = evidence["test_readback"]
     if previous["scope"] != "live-test":
@@ -194,12 +195,14 @@ def readback_for_authority(repo, state, key, archive_root, receipt, artifact, au
     directory = state / "readbacks-by-authority"
     directory.mkdir(mode=0o700, exist_ok=True)
     private_path(directory, directory=True)
-    checkpoint = directory / f"{receipt['job_id']}-{authority}.json"
-    expected = {**evidence, "test_readback": {**previous, "generation": authority}}
+    checkpoint = directory / f"{receipt['job_id']}-{authority}-{tools_commit}.json"
+    expected = {**evidence, "test_readback": {**previous, "generation": authority},
+                "readback_tools_commit": tools_commit}
     try:
         raw = private_path(checkpoint).read_bytes()
     except FileNotFoundError:
-        verify_saved_testgo(repo, archive_root, receipt["request"], receipt, artifact, authority=authority)
+        verify_saved_testgo(repo, archive_root, receipt["request"], receipt, artifact,
+                            authority=authority, tools_commit=tools_commit)
         record = signed_receipt(key, receipt, "test_verified", expected)
         with NamedTemporaryFile(dir=directory) as temporary:
             temporary.write(canonical(record))
@@ -236,7 +239,7 @@ def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_s
         exact_repo(repo, REPOSITORY, request["commit_sha"])
         reused = False
         if reuse_signed:
-            reused = readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority)
+            reused = readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority, tools_commit)
         else:
             verify_saved_testgo(repo, archive_root, request, receipt, artifact)
         print(json.dumps({"state": "test_verified", "source_commit": request["commit_sha"],
@@ -287,7 +290,7 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
         receipt, verified_artifact = receipt_artifact(state, key, job["job_id"], {"test_verified"})
         if reuse_signed:
             authority = current_testgo_authority(repo, tools_commit)
-            readback_for_authority(repo, state, key, archive_root, receipt, verified_artifact, authority)
+            readback_for_authority(repo, state, key, archive_root, receipt, verified_artifact, authority, tools_commit)
             readback = {"generation": authority}
         else:
             readback = verify_saved_testgo(repo, archive_root, request, receipt, verified_artifact)
