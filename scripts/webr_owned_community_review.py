@@ -11,10 +11,12 @@ import sys
 from tempfile import TemporaryDirectory
 from zoneinfo import ZoneInfo
 
-from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, private_path, strict_json, verify_receipt
+from community_workshop_editions import EDITION_DIRECTORY, WORKSHOP_ID, committed_workshop_editions, workshop_edition_ids
+from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, canonical, digest, private_path, strict_json, verify_receipt
 from owned_publication_workers import (Worker, command, community_review_inputs, exact_repo,
                                        exact_repo_origin, git, source_file, verify_community)
 from qualify_webr_community_locales import receipt_artifact
+from workshop_edition_readback import CHECKS as WORKSHOP_CHECKS, TESTGO, recheck_workshop_testgo_generation
 
 
 REPOSITORY = "statground/web-r_contents"
@@ -22,6 +24,7 @@ BRANCH = re.compile(r"refs/heads/dot/r-community[-/](\d{4}-\d{2}-\d{2})(?:-[a-z0
 PULL = re.compile(r"refs/pull/([1-9]\d*)/head")
 MANUSCRIPT = re.compile(r"r-community/posts/([a-f0-9-]{36})/(?:entry\.json|body\.md|locales\.json)")
 COVER = re.compile(r"r-community/workshop-artwork/([a-z0-9][a-z0-9-]{0,119})/cover\.(?:json|webp)")
+EDITION = re.compile(rf"{EDITION_DIRECTORY}/({WORKSHOP_ID.pattern})/edition\.json")
 SHA = re.compile(r"[a-f0-9]{40}")
 SSH = "core.sshCommand=/usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes"
 MAIN = "refs/heads/main"
@@ -79,15 +82,17 @@ def fetch(repo, ref, revision):
 
 def review_ids(repo, base, revision):
     paths = git(repo, "diff", "--name-only", "--no-renames", "--diff-filter=AM", "-z",
-                f"{base}...{revision}", "--", "r-community/posts/", "r-community/workshop-artwork/")
-    articles, covers = set(), set()
+                f"{base}...{revision}", "--", "r-community/posts/", "r-community/workshop-artwork/", EDITION_DIRECTORY + "/")
+    articles, covers, editions = set(), set(), set()
     for path in paths.decode("utf-8").split("\0"):
-        article, cover = MANUSCRIPT.fullmatch(path), COVER.fullmatch(path)
+        article, cover, edition = MANUSCRIPT.fullmatch(path), COVER.fullmatch(path), EDITION.fullmatch(path)
         if article:
             articles.add(article[1])
         if cover:
             covers.add(cover[1])
-    return sorted(articles | covers), sorted(covers)
+        if edition:
+            editions.add(edition[1])
+    return sorted(articles | covers | editions), sorted(covers), sorted(editions)
 
 
 def latest_testgo_selection(repo, base):
@@ -99,7 +104,10 @@ def latest_testgo_selection(repo, base):
 
 
 def check_testgo(repo, base, tools_commit, selection, selected):
-    covers = json.loads(selected)["existing_workshop_cover_ids"]
+    document = strict_json(selected)
+    if workshop_edition_ids(document):
+        raise Blocked("workshop_edition_owner_review_required")
+    covers = document["existing_workshop_cover_ids"]
     with TemporaryDirectory() as temp:
         scratch = Path(temp)
         tools = community_review_inputs(repo, base, tools_commit, scratch,
@@ -117,6 +125,15 @@ def check_testgo(repo, base, tools_commit, selection, selected):
     return 0
 
 
+def verify_workshop_readback_receipt(artifact, readback, ids, editions):
+    if (readback.get("scope") != "live-test" or readback.get("origin") != TESTGO or readback.get("ids") != ids
+            or not set(WORKSHOP_CHECKS).issubset(readback.get("checks", []))
+            or artifact.files().get("community-workshop-editions.json") != canonical(editions)
+            or readback.get("workshop_edition_sha256") != {uid: digest(canonical(row)) for uid, row in editions.items()}):
+        raise Blocked("community_testgo_workshop_edition_receipt")
+    recheck_workshop_testgo_generation(readback)
+
+
 def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root):
     proof = selection["owner_review"]
     review, artifact = receipt_artifact(state, key, proof["job_id"], {"validated", "test_verified"})
@@ -128,13 +145,16 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
 
     articles = selection["community_uuids"]
     covers = selection["existing_workshop_cover_ids"]
-    ids = sorted(articles + covers)
-    if (not ids or len(ids) != len(set(ids)) or not set(ids).issubset(reviewed["content_ids"])
+    edition_ids = workshop_edition_ids(selection)
+    ids = sorted(set(articles + covers + edition_ids))
+    if (not ids or len(articles + covers) != len(set(articles + covers)) or set(articles) & set(edition_ids)
+            or not set(ids).issubset(reviewed["content_ids"])
             or any(not MANUSCRIPT.fullmatch(f"r-community/posts/{uid}/entry.json") for uid in articles)
             or any(not COVER.fullmatch(f"r-community/workshop-artwork/{slug}/cover.json") for slug in covers)):
         raise Blocked("community_testgo_review_selection_mismatch")
     paths = [f"r-community/posts/{uid}/" for uid in articles]
     paths += [f"r-community/workshop-artwork/{slug}/" for slug in covers]
+    paths += [f"{EDITION_DIRECTORY}/{slug}/" for slug in edition_ids]
 
     # A later unrelated main commit must not create a new job for the same selection.
     revision = git(repo, "log", "-1", "--first-parent", "--format=%H", base, "--", selection_path).decode().strip()
@@ -145,6 +165,11 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
             or git(repo, "diff", "--name-only", reviewed["commit_sha"], revision, "--", *paths)
             or git(repo, "diff", "--name-only", revision, base, "--", *paths)):
         raise Blocked("community_testgo_selection_changed")
+    if edition_ids:
+        editions = committed_workshop_editions(repo, revision, edition_ids)
+        reviewed_editions = strict_json(artifact.files().get("community-workshop-editions.json", b"{}"))
+        if any(reviewed_editions.get(uid) != row for uid, row in editions.items()):
+            raise Blocked("community_testgo_workshop_edition_not_reviewed")
 
     request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
                "target_environment": "testgo", "run_key": reviewed["run_key"], "repository": REPOSITORY,
@@ -155,10 +180,14 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
     job, created = jobs.submit(request)
     if job["state"] == "test_verified":
         receipt, verified_artifact = receipt_artifact(state, key, job["job_id"], {"test_verified"})
-        signed_approval = {**approval, "tools_commit": verified_artifact.manifest["runtime"]["controller_commit"]}
-        readback = verify_community(request, signed_approval, verified_artifact)
-        if {**readback, "scope": "live-test"} != receipt["evidence"]["test_readback"]:
-            raise Blocked("community_testgo_previous_readback_changed")
+        readback = receipt["evidence"]["test_readback"]
+        if edition_ids:
+            verify_workshop_readback_receipt(verified_artifact, readback, ids, editions)
+        else:
+            signed_approval = {**approval, "tools_commit": verified_artifact.manifest["runtime"]["controller_commit"]}
+            fresh = verify_community(request, signed_approval, verified_artifact)
+            if {**fresh, "scope": "live-test"} != readback:
+                raise Blocked("community_testgo_previous_readback_changed")
     else:
         job = Worker(jobs, {"webr": key}, [approval]).run(job["job_id"], retry=True)
         if job is None:
@@ -169,6 +198,7 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
         readback = receipt["evidence"]["test_readback"]
     print(json.dumps({"state": "test_verified", "source_commit": revision, "selection": selection_path,
                       "job_id": job["job_id"], "created": created, "articles": len(articles), "covers": len(covers),
+                      "workshop_editions": len(edition_ids),
                       "community_authority": readback["generation"]}))
     return 0
 
@@ -209,7 +239,7 @@ def run(options):
         for slot, revision, pulls in discover(refs, datetime.now(ZoneInfo("Asia/Seoul")).date()):
             try:
                 fetch(options.repo, f"refs/pull/{pulls[-1]}/head", revision)
-                ids, covers = review_ids(options.repo, base, revision)
+                ids, covers, editions = review_ids(options.repo, base, revision)
                 if not ids:
                     continue
                 run_key = f"{slot}T18:30:00+09:00"
@@ -225,7 +255,8 @@ def run(options):
                     result = job
                 else:
                     approval = {**request, "repository_path": str(options.repo),
-                                "tools_commit": options.tools_commit, "review_cover_ids": covers}
+                                "tools_commit": options.tools_commit, "review_cover_ids": covers,
+                                "review_workshop_edition_ids": editions}
                     result = Worker(jobs, {"webr": key}, [approval]).run(job["job_id"])
                     if result is None:
                         continue
