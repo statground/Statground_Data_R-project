@@ -521,20 +521,25 @@ def require_testgo(row):
 
 def public_visibility(row):
     path = f"/webr/notebook/view/{row['uuid_share']}/"
+    locale_revision = LOCALE_BASE in json.loads(row.get("updated_log", "{}"))
+    languages = notebook_sitemap_languages(row)
     status = {}
     for origin in PUBLIC_ORIGINS:
         checks = {}
         for name, verify in (
-            ("list", lambda: public_list_contains(origin, row, path, page_size=20)),
+            ("sitemap", lambda: public_sitemap_contains(origin, path, languages)),
             ("detail", lambda: (bool(public_response(origin + path)) and notebook_reader_matches(origin, row)
                                 and localized_notebook_reader_matches(origin, row))),
             ("search", lambda: notebook_title_search_matches(origin, row, path)),
-            ("sitemap", lambda: public_sitemap_contains(origin, path, notebook_sitemap_languages(row))),
+            ("list", lambda: checks["search"] if locale_revision
+             else public_list_contains(origin, row, path, page_size=20)),
         ):
             try:
                 checks[name] = verify()
             except (OSError, ValueError, KeyError, AttributeError, ElementTree.ParseError):
                 checks[name] = False
+            if name == "sitemap" and locale_revision and not checks[name]:
+                break
         status[origin] = checks
     return status
 

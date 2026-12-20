@@ -13,6 +13,27 @@ import publish_webr_editorial_notebook as publisher
 
 
 class EditorialPublicationTest(unittest.TestCase):
+    def test_locale_visibility_waits_for_sitemap_and_reuses_title_search_listing(self):
+        row = {"uuid_share": publisher.OWNED_UUID,
+               "updated_log": publisher.encode({publisher.LOCALE_BASE: "a" * 64}),
+               "data_meta": publisher.encode({"editorial_locales": {}})}
+        with (patch.object(publisher, "public_sitemap_contains", return_value=False) as sitemap,
+              patch.object(publisher, "public_response", return_value=b"html") as response,
+              patch.object(publisher, "notebook_reader_matches", return_value=True),
+              patch.object(publisher, "localized_notebook_reader_matches", return_value=True),
+              patch.object(publisher, "notebook_title_search_matches", return_value=True) as search,
+              patch.object(publisher, "public_list_contains") as recent):
+            result = publisher.public_visibility(row)
+            self.assertEqual(result, {origin: {"sitemap": False} for origin in publisher.PUBLIC_ORIGINS})
+            response.assert_not_called()
+            search.assert_not_called()
+            sitemap.return_value = True
+            result = publisher.public_visibility(row)
+            for checks in result.values():
+                self.assertEqual(checks, {"sitemap": True, "detail": True, "search": True, "list": True})
+            self.assertEqual(search.call_count, len(publisher.PUBLIC_ORIGINS))
+            recent.assert_not_called()
+
     def test_signed_owned_proof_is_bound_to_the_exact_approved_request(self):
         key = Ed25519PrivateKey.generate()
         public_key = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
