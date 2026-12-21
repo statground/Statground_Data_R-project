@@ -323,7 +323,15 @@ print(json.dumps(publisher.latest_state().authority()))
             "raise SystemExit(invoke_prelease_publisher(sys.argv[1:]))\n"
         ).encode(), owner=RUNNER)
         self.pressure()
-        note(article, "publishing", generation=generation, cdn_commit=handoff["cdn_commit"])
+        checkpoint = {
+            "generation": generation,
+            "cdn_commit": handoff["cdn_commit"],
+            "proof_sha256": handoff["proof_sha256"],
+            "loader_receipt_sha256": handoff["loader_receipt_sha256"],
+            "previous_generation": receipt["previous_generation"],
+            "previous_fence_token": preflight["current_fence_token"],
+        }
+        note(article, "publishing", **checkpoint)
         raw = self.execute(launcher, ["publish", *common, "--reader-timeout-seconds", "90"],
                            "native_publish", 850)
         result = json.loads(raw.splitlines()[-1])
@@ -332,7 +340,7 @@ print(json.dumps(publisher.latest_state().authority()))
                 or UUID(result["ack_uuid"]).int == 0 or UUID(result["transition_id"]).int == 0):
             raise Hold("native_publication_receipt")
         save(self.workspace / "publication-receipt.json", canonical(result))
-        note(article, "released", receipt=result, cdn_commit=handoff["cdn_commit"])
+        note(article, "released", receipt=result, **checkpoint)
         shutil.rmtree(self.runtime)
 
 
@@ -382,9 +390,13 @@ def run_request(request):
         detail = str(error) if isinstance(error, Hold) else type(error).__name__
         if (last.get("state") == "publishing" or last.get("state") == "loading"
                 and not (work / "loader-receipt.json").is_file()):
-            evidence = {"native_diagnostic": error.native_diagnostic} if (
-                isinstance(error, Hold) and error.native_diagnostic) else {}
-            note(article, "reconcile_required", stage=detail, generation=last["generation"], **evidence)
+            evidence = {name: last[name] for name in (
+                "generation", "cdn_commit", "proof_sha256", "loader_receipt_sha256",
+                "previous_generation", "previous_fence_token",
+            ) if name in last}
+            if isinstance(error, Hold) and error.native_diagnostic:
+                evidence["native_diagnostic"] = error.native_diagnostic
+            note(article, "reconcile_required", stage=detail, **evidence)
         elif request["operation"] == "publish":
             evidence = {name: state[name] for name in ("generation", "loader_receipt_sha256", "parent_authority")
                         if name in state}

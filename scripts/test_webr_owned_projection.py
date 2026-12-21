@@ -175,8 +175,13 @@ class ProjectionTest(unittest.TestCase):
 
     def test_native_publish_failure_reports_only_allowed_stage_and_keeps_job_held(self):
         generation = "2026-12-16 01:00:00.123456"
+        parent = "2026-12-15 01:00:00.123456"
         previous = {"state": "candidate_loaded", "generation": generation,
                     "article_sha256": protocol.sha(protocol.canonical(self.article))}
+        receipt = protocol.canonical({"generation": generation, "previous_generation": parent})
+        proof = protocol.canonical({"generation": generation, "complete": True})
+        handoff = {"generation": generation, "cdn_commit": "4" * 40,
+                   "proof_sha256": protocol.sha(proof), "loader_receipt_sha256": protocol.sha(receipt)}
         stage = {"schema": "webr.community.publish-stage.v1", "stage": "candidate_stage",
                  "returned": False, "endpoint": "private endpoint details"}
         blocked = {"status": "blocked",
@@ -185,11 +190,15 @@ class ProjectionTest(unittest.TestCase):
         stderr = b"\n".join(protocol.canonical(item) for item in (stage, blocked, unrelated))
 
         def note(article, state, **evidence):
-            previous.update(state=state, **evidence)
+            previous.clear()
+            previous.update(state=state, article_sha256=protocol.sha(protocol.canonical(article)), **evidence)
 
-        def native_publish(article, _handoff):
-            note(article, "publishing", generation=generation)
-            server.command(["publisher"], "native_publish", 5)
+        def execute(_program, args, phase, _timeout):
+            if args[0] == "preflight":
+                return protocol.canonical({"status": "preflight_pass", "reader_count": 2,
+                                           "current_generation": parent, "current_fence_token": 140})
+            self.assertEqual(args[0], "publish")
+            return server.command(["publisher"], phase, 5)
 
         def command_result(args, **_kwargs):
             if args[0] == "/usr/bin/ps":
@@ -200,19 +209,32 @@ class ProjectionTest(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "jobs" / self.article["job_id"]).mkdir(parents=True)
-            native = SimpleNamespace(pressure=lambda: None, materialize=lambda: None, publish=native_publish)
+            native = server.Native.__new__(server.Native)
+            native.workspace = native.runtime = native.source = native.sql = root
+            native.client, native.endpoints = "clickhouse-client", []
+            response = SimpleNamespace(
+                geturl=lambda: f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{'4' * 40}/community/ko/generation-proof.json",
+                read=lambda _limit: proof,
+            )
             with (patch.object(server, "ROOT", root),
                   patch.object(server, "read_status", side_effect=lambda _job: dict(previous)),
-                  patch.object(server, "read_bounded", return_value=b"{}"),
+                  patch.object(server, "read_bounded", side_effect=[b"{}", receipt]),
                   patch.object(server, "save"), patch.object(server, "check_readers"), patch.object(server, "note", side_effect=note),
                   patch.object(server, "Native", return_value=native),
+                  patch.object(native, "pressure"), patch.object(native, "materialize"),
+                  patch.object(native, "execute", side_effect=execute),
+                  patch.object(server, "urlopen") as open_proof,
                   patch.object(server.subprocess, "run", side_effect=command_result) as child):
-                request = {"operation": "publish", "article": self.article, "handoff": {}}
+                open_proof.return_value.__enter__.return_value = response
+                request = {"operation": "publish", "article": self.article, "handoff": handoff}
                 server.run_request(request)
                 server.run_request(request)
         self.assertEqual(child.call_count, 2)  # One runner census and one publish attempt.
         self.assertEqual(previous["state"], "reconcile_required")
         self.assertEqual(previous["stage"], "native_publish")
+        self.assertEqual({name: previous[name] for name in handoff}, handoff)
+        self.assertEqual(previous["previous_generation"], parent)
+        self.assertEqual(previous["previous_fence_token"], 140)
         self.assertEqual(previous["native_diagnostic"], {
             "last_stage": "candidate_stage", "last_failed_stage": "candidate_stage",
             "reason": "receipt_validation", "reader_ordinal": 1,
