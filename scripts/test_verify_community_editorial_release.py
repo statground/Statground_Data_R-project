@@ -325,8 +325,17 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(sorted((qualified, parent, loaded, exported, immutable, published)),
                          [qualified, parent, loaded, exported, immutable, published])
         self.assertIn('"previous_generation"', steps[loaded]["run"])
-        self.assertIn('--locale-parent "$parent"', steps[exported]["run"])
-        self.assertNotIn("--editorial-handoff", steps[exported]["run"])
+        export_script = steps[exported]["run"]
+        self.assertIn('--locale-parent "$parent"', export_script)
+        tag = "refs/tags/webr-community-publish-user2004-editions-20261222-once"
+        workshop_branch = (
+            f'if [[ "$GITHUB_REF" == "{tag}" ]]; then\n'
+            '  handoff="$(python -B scripts/webr_workshop_edition_release.py)"\n'
+            '  editorial_gate+=(--editorial-handoff "$handoff" --workshop-editions-only)\n'
+            'fi'
+        )
+        self.assertEqual(export_script.count(workshop_branch), 1)
+        self.assertNotIn("--editorial-handoff", export_script.replace(workshop_branch, ""))
         self.assertIn('--expected-parent-authority-sha256 "$parent_sha256"', steps[published]["run"])
 
 
