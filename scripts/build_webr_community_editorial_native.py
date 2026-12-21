@@ -185,8 +185,9 @@ def local_cdn_candidate(runtime, repo, request, receipt, handoff, export_path):
         if git(repo, "status", "--porcelain=v1"):
             raise Blocked("community_native_cdn_checkout_changed")
         require_live_locale_parent(request["parent_authority"])
+        preservation = ["--cover-only"] if request.get("cover_only") else []
         report = strict_json(command([
-            sys.executable, "-B", str(Path(__file__).with_name("export_community_cdn.py")),
+            sys.executable, "-B", str(Path(__file__).with_name("export_community_cdn.py")), *preservation,
             "--env", str(export_path), "--cdn-root", str(repo), "--generation", generation,
             "--candidate-receipt", str(runtime / LOAD_RECEIPT), "--candidate-projection", str(runtime / PROJECTION),
             "--generation-rows-file", str(runtime / ROWS), "--locale-parent", str(runtime / "locale-parent.json"),
@@ -332,7 +333,7 @@ def upload_candidate(runtime, repo, request, candidate, signed_inputs):
 
 
 def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_archive, source_sha, *, runner_temp=None,
-                    expected_transfer_receipt=None):
+                    expected_transfer_receipt=None, cover_only=False):
     qualified_source(source_sha)
     handoff = editorial_path(handoff)
     locale_parent = editorial_path(locale_parent)
@@ -349,6 +350,8 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
             provenance["editorial_transfer_receipt_sha256"] != expected_transfer_receipt):
         raise Blocked("community_native_editorial_transfer_changed")
     articles = {uid for editorial in inputs.values() for uid in editorial.selection["community_uuids"]}
+    if cover_only and (set(inputs) != {"covers"} or articles):
+        raise Blocked("community_native_cover_only_scope")
     identity = {"parent_authority": parent_sha, "candidates": provenance["editorial_packet_candidate_sha256"]}
     root = private_path(handoff.parent, directory=True) / "editorial-candidates"
     root.mkdir(mode=0o700, exist_ok=True)
@@ -385,6 +388,8 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
                    "parent_authority": parent_sha, "parent_generation": parent["generation"],
                    "cdn_parent_commit": git_parent,
                    "cover_count": sum(len(item.selection["existing_workshop_cover_ids"]) for item in inputs.values())}
+        if cover_only:
+            request["cover_only"] = True
         write_stage_bytes(runtime / "locale-parent.json", canonical(parent))
         if intent and intent.get("request") != request:
             raise Blocked("community_native_generation_intent_changed")

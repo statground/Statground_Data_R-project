@@ -27,6 +27,11 @@ PR10_TEST_CANDIDATE_SHAS = frozenset({
 })
 PR10_TEST_CATALOG = "67c203f8c8b9ed6e21ae37e9c29384a72228b084ee2894e8be684337903c3ce1"
 PR10_TEST_URL = "https://testgo.web-r.org/community/read/6bba0bac-7ac6-9e87-2c70-845e2e703e42/?lang=en"
+PR16_TEST_CANDIDATE = "d39c22890341dac931659f4e87f9b37f046c9f94eeca8132e83f599f6d9755c8"
+PR16_TEST_CATALOG = "dcc2f8a56c2f28ac88975de8e1ab33ce9967e6c79d2124128184cc8e60804929"
+PR16_TEST_OVERLAY = "cf65e49e6b025e50bd04a686db174dbf57034cdfc6eaaae66fbdd58417fc9f1d"
+PR16_TEST_URL = "https://testgo.web-r.org/workshop/ajax_list/"
+MAX_TEST_WORKSHOP_BYTES = 512 * 1024
 
 
 def editorial_path(path):
@@ -141,6 +146,9 @@ class SignedEditorialInput:
             except OSError:
                 raise Blocked("community_transfer_testgo_catalog_changed") from None
             return
+        if self.entry.get("candidate_sha256") == PR16_TEST_CANDIDATE:
+            verify_registered_workshop_catalog(self.candidate["covers"], self.entry["test_authority"])
+            return
         ids = self.selection["community_uuids"]
         hashes = self.candidate["test_article_locale_sha256"]
         readback = verify_community_selection(
@@ -149,6 +157,35 @@ class SignedEditorialInput:
         )
         if readback["generation"] != self.entry["test_authority"]:
             raise Blocked("community_transfer_testgo_authority_changed")
+
+
+def verify_registered_workshop_catalog(covers, authority):
+    """Confirm the already verified Workshop payloads are still active on TEST."""
+    request = Request(PR16_TEST_URL, headers={"Accept": "application/json", "Cache-Control": "no-store",
+                                              "X-Statground-Synthetic-Probe": "true"})
+    try:
+        with urlopen(request, timeout=12) as response:
+            if (response.status != 200 or response.url != PR16_TEST_URL
+                    or response.headers.get("X-Webr-Publication-Phase-Community") != "steady"
+                    or response.headers.get("X-Webr-Publication-Authority-Community") != authority
+                    or response.headers.get("X-Webr-Test-Editorial-Generation") != PR16_TEST_CATALOG):
+                raise Blocked("community_transfer_testgo_catalog_changed")
+            raw = response.read(MAX_TEST_WORKSHOP_BYTES + 1)
+        if len(raw) > MAX_TEST_WORKSHOP_BYTES:
+            raise Blocked("community_transfer_testgo_catalog_changed")
+        catalog = strict_json(raw)
+        workshops = catalog["workshops"]
+        rows = {row["uuid"]: row for row in workshops}
+        if catalog["ok"] is not True or catalog["complete"] is not True or len(rows) != len(workshops) or len(covers) != 26:
+            raise Blocked("community_transfer_testgo_catalog_changed")
+        for cover in covers:
+            item = rows[cover["uuid"]]
+            path = f"/_webr/test-community-editorial/{PR16_TEST_OVERLAY}/{cover['uuid']}.webp"
+            if (item["slug"] != cover["slug"] or item["active"] is not True or item["cover_image_url"] != path
+                    or item["cover_image_alt"] != cover["alt_ko"]):
+                raise Blocked("community_transfer_testgo_catalog_changed")
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Blocked("community_transfer_testgo_catalog_changed") from None
 
 
 def read_transfer_selection(root, settings, checksum, authority):

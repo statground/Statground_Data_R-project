@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from clickhouse_http import build_clickhouse_url
 from community_workshop_cover_assets import WORKSHOP_COVER_DIR
 from workspace_paths import workspace_repo
+from r_ecosystem_locales import SUPPORTED_LANGUAGES
 from export_r_ecosystem_cdn import (
     ClickHouseExportError,
     clickhouse_error_category,
@@ -47,6 +48,7 @@ GENERATION_ROW_FIELDS = frozenset({
     "account_authority_revision", "category_authority_revision",
 })
 CONTENT_SCHEMA = "web-r.community.content.plain.v1"
+NOTEBOOK_LIST_LOCALE_SCHEMA = "webr.notebook.list-locale.v1"
 WORKSHOP_MANIFEST_SCHEMA = "web-r.community.workshop.manifest.plain.v1"
 WORKSHOP_CONTENT_SCHEMA = "web-r.community.workshop.content.plain.v1"
 KEY_PURPOSE = "web-r:community-content:v1"
@@ -128,6 +130,7 @@ def main() -> int:
     parser.add_argument("--locale-parent", type=Path, help="owner-only current native authority for retaining Community locales")
     parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
     parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified locale and cover inputs")
+    parser.add_argument("--cover-only", action="store_true", help="require the signed cover scope and preserve published Community items")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -171,6 +174,8 @@ def main() -> int:
         except (OSError, ValueError, TypeError, KeyError):
             raise SystemExit("Community editorial handoff is unavailable or invalid") from None
     expected_candidates = editorial_result.get("editorial_packet_candidate_sha256", {})
+    if args.cover_only and (not generation or authority is None or set(expected_candidates) != {"covers"}):
+        raise SystemExit("cover-only export requires a signed Workshop selection and serving parent")
 
     try:
         if generation:
@@ -188,9 +193,12 @@ def main() -> int:
             generation_rows = []
             digest_rows = fetch_json_rows(env, digest_sql(args.limit), query_name="community_digest")
             notebook_rows = fetch_json_rows(env, notebook_sql(args.limit), query_name="community_notebook")
-        workshop_rows = fetch_json_rows(env, workshop_sql(args.limit), query_name="community_workshop")
-        workshop_event_rows = fetch_json_rows(env, workshop_event_sql(args.limit), query_name="community_workshop_event")
-        workshop_post_rows = fetch_json_rows(env, workshop_post_sql(args.limit), query_name="community_workshop_post")
+        if args.cover_only:
+            workshop_rows, workshop_event_rows, workshop_post_rows = [], [], []
+        else:
+            workshop_rows = fetch_json_rows(env, workshop_sql(args.limit), query_name="community_workshop")
+            workshop_event_rows = fetch_json_rows(env, workshop_event_sql(args.limit), query_name="community_workshop_event")
+            workshop_post_rows = fetch_json_rows(env, workshop_post_sql(args.limit), query_name="community_workshop_post")
     except ClickHouseExportError as exc:
         if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
             print(
@@ -339,38 +347,44 @@ def main() -> int:
         payloads["workshop:" + uuid] = (rel_path, {"schema": WORKSHOP_CONTENT_SCHEMA, "workshop": item, "posts": posts})
         workshop_manifest_items[uuid] = item
 
-    add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
+    if args.cover_only:
+        workshop_manifest_items, workshop_posts = preserve_workshop_catalog(cdn_root, key, authority, payloads)
+    else:
+        add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
+        apply_reviewed_workshop_covers(workshop_manifest_items)
 
     cover_documents, cover_result = {}, {}
     cover_settings = editorial.get("covers")
-    if args.workshop_cover_input or cover_settings is not None or authority is not None or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
+    if authority is not None or args.workshop_cover_input or cover_settings is not None or (cdn_root / WORKSHOP_COVER_DIR).is_dir():
+        from community_locale_cdn import PARENT_BASE
         from community_workshop_cdn import workshop_cover_documents
         from owned_publication import Blocked
         from qualify_webr_workshop_covers import qualify as qualify_workshop_covers
-        from verify_community_generation_cdn import BASE_RE
 
         try:
             approved_covers = {}
-            serving_revision = None
-            if authority is not None:
-                serving_base = BASE_RE.fullmatch(authority.get("cdn_base_url", ""))
-                if not serving_base or authority.get("complete") is not True:
-                    raise Blocked("workshop_cover_inheritance_authority")
-                serving_revision = serving_base.group(1)
             if args.workshop_cover_input:
                 cover_settings = load_candidate_json(args.workshop_cover_input, 64 * 1024, owner_only=True)
             if cover_settings is not None:
                 approved_covers, cover_result = qualify_workshop_covers(
                     cover_settings, expected_candidate_sha256=expected_candidates.get("covers"),
                 )
+            parent_revision = None
+            expected_parent = cover_result.get("workshop_cover_public_parent")
+            if authority is not None:
+                base = PARENT_BASE.fullmatch(authority.get("cdn_base_url", ""))
+                if base is None or expected_parent not in (None, authority_hash):
+                    raise Blocked("workshop_cover_inheritance_parent_changed")
+                parent_revision = base[1]
+                expected_parent = authority_hash
             cover_documents = workshop_cover_documents(
-                cdn_root, workshop_manifest_items, approved_covers,
-                authority_hash or cover_result.get("workshop_cover_public_parent"), serving_revision=serving_revision,
+                cdn_root, workshop_manifest_items, approved_covers, expected_parent,
+                serving_revision=parent_revision,
             )
-            if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
-                raise Blocked("workshop_cover_output_path")
             if approved_covers:
                 cover_result["workshop_cover_selected_count"] = len(approved_covers)
+            if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
+                raise Blocked("workshop_cover_output_path")
         except Blocked as exc:
             raise SystemExit(f"Workshop cover export blocked: {exc}") from None
         except (OSError, ValueError, TypeError, KeyError):
@@ -416,7 +430,36 @@ def main() -> int:
             "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "items": manifest_items,
         }
+    notebook_locale_documents = {}
+    if args.cover_only:
+        notebook_locale_documents = preserve_cover_release_notebooks(cdn_root, key, authority, manifest)
+    elif generation:
+        notebook_ids = sorted(
+            uuid for uuid, item in manifest_items.items()
+            if item["source"] == "notebook" and item["user_uuid"] == NOTEBOOK_BOT_UUID
+        )
+        notebook_display_rows = []
+        try:
+            for offset in range(0, len(notebook_ids), 256):
+                notebook_display_rows.extend(fetch_json_rows(
+                    env, notebook_sql(0, display_ids=notebook_ids[offset:offset + 256]),
+                    query_name="community_notebook_display",
+                ))
+        except ClickHouseExportError as exc:
+            if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
+                print(json.dumps(deferred_community_export_result(exc), ensure_ascii=False))
+                return 0
+            raise SystemExit(str(exc)) from exc
+        notebook_locale_documents = notebook_display_documents(manifest, notebook_display_rows)
+    if notebook_locale_documents:
+        manifest["notebook_display"] = {
+            locale: hashlib.sha256(community_document_bytes(document)).hexdigest()
+            for locale, document in notebook_locale_documents.items()
+        }
     locale_documents, locale_result = {}, dict(editorial_result)
+    if generation:
+        locale_result["notebook_display_locales"] = len(notebook_locale_documents)
+        locale_result["notebook_display_items"] = len(notebook_locale_documents.get("ko", {}).get("items", {}))
     locale_settings = editorial.get("locales")
     if args.locale_input or locale_settings is not None or authority is not None or generation and (cdn_root / "community/locales").is_dir():
         from community_locale_cdn import index_path, qualified_documents, retained_locale_documents
@@ -438,6 +481,8 @@ def main() -> int:
                 if not parent_matches or not cover_matches:
                     raise Blocked("community_locale_export_parent_changed")
                 indexes, locale_documents, retained = retained_locale_documents(cdn_root, key, authority, manifest, locale_documents)
+                if args.cover_only and (retained["locale_changed_article_count"] or retained["locale_removed_article_count"]):
+                    raise Blocked("community_cover_only_locale_changed")
                 locale_result.update(retained, locale_parent_generation=authority["generation"],
                                      locale_parent_authority=authority_hash)
             elif (cdn_root / "community/locales").is_dir():
@@ -485,6 +530,10 @@ def main() -> int:
         write_json_atomic(cdn_root / rel_path, encrypted)
 
     for path, (locale, document) in locale_documents.items():
+        write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
+
+    for locale, document in notebook_locale_documents.items():
+        path = f"community/notebook-display/{locale}.json"
         write_json_atomic(cdn_root / path, encrypt_document(document, key, path, locale, ""))
 
     for path, body in cover_documents.items():
@@ -665,6 +714,90 @@ def generation_community_item(row: dict[str, Any], language: str) -> dict[str, A
         "source_items_json": "",
         "url": text(row.get("url")),
         "deduped_item_count": int_value(row.get("deduped_item_count")),
+    }
+
+
+def preserve_workshop_catalog(root, key, parent, payloads):
+    """Keep existing events, timestamps and posts when publishing only covers."""
+    from verify_community_generation_cdn import decrypt_workshop, workshop_inventory
+
+    index = "community/ko/workshop/index.json"
+    artifacts, count = workshop_inventory(root, key, parent["cdn_base_url"])
+    items = decrypt_workshop(artifacts[0][1], key, index)["items"]
+    assert artifacts[0][0] == index and len(items) == count
+    encrypted = dict(artifacts)
+    posts = {}
+    for uid, item in items.items():
+        path = item["path"]
+        detail = decrypt_workshop(encrypted[path], key, path)
+        board = item.get("board_key") or uid
+        posts[board] = detail["posts"]
+        detail["workshop"] = item
+        payloads["workshop:" + uid] = (path, detail)
+    return items, posts
+
+
+def preserve_cover_release_notebooks(root, key, parent, current):
+    """Rebind the existing display editions after proving the Community items match."""
+    from community_locale_cdn import PARENT_BASE
+    from owned_publication_workers import source_file
+    from verify_community_generation_cdn import (
+        MAX_WORKSHOP_BYTES, VerificationBudget, decrypt_document, verified_notebook_display_assets,
+    )
+
+    fields = {"item_count": "cdn_item_count", "identity_hash": "cdn_identity_hash", "content_hash": "cdn_content_hash"}
+    if any(current[key] != parent[parent_key] for key, parent_key in fields.items()):
+        raise SystemExit("cover-only candidate would change published Community content")
+    revision = PARENT_BASE.fullmatch(parent["cdn_base_url"])[1]
+    def load(path, limit):
+        raw = source_file(root, revision, path)
+        if len(raw) > limit:
+            raise ValueError("published Notebook display exceeds its size limit")
+        return raw
+
+    index = "community/ko/index.json"
+    previous = json.loads(decrypt_document(load(index, MAX_WORKSHOP_BYTES), key, index, "ko", MAX_WORKSHOP_BYTES))
+    proof = {"generation": parent["generation"], "content_hash": parent["cdn_content_hash"]}
+    documents = {}
+    for path, encrypted in verified_notebook_display_assets(previous, proof, key, load, VerificationBudget(3, 0)):
+        locale = Path(path).stem
+        document = json.loads(decrypt_document(encrypted, key, path, locale, MAX_WORKSHOP_BYTES))
+        document["generation"] = current["generation"]
+        documents[locale] = document
+    return documents
+
+
+def notebook_display_documents(manifest: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    indexes: dict[str, dict[str, Any]] = {locale: {} for locale in SUPPORTED_LANGUAGES}
+    seen = set()
+    for row in sorted(rows, key=lambda row: text(row.get("uuid"))):
+        uid = normalize_uuid(row.get("uuid"))
+        item = manifest["items"].get(uid, {})
+        if (item.get("source") != "notebook" or item.get("user_uuid") != NOTEBOOK_BOT_UUID
+                or any(item.get(field) != text(row.get(field)) for field in ("title", "published_at", "updated_at", "url"))
+                or item.get("content") != text(row.get("description"))):
+            continue
+        source_sha = text(row.get("editorial_source_sha256"))
+        if not source_sha and not row.get("editorial_schema"):
+            continue
+        editions = row.get("editorial_display")
+        if (uid in seen or not re.fullmatch(r"[0-9a-f]{64}", source_sha)
+                or row.get("editorial_schema") != "webr.editorial-notebook-locales.v1"
+                or not isinstance(editions, list)
+                or any(not isinstance(edition, list) or len(edition) != 3 for edition in editions)
+                or len(editions) != len(SUPPORTED_LANGUAGES)
+                or {text(edition[0]) for edition in editions} != set(SUPPORTED_LANGUAGES)
+                or any(not isinstance(value, str) or not value.strip()
+                       for edition in editions for value in edition)):
+            raise SystemExit("Notebook display editions do not match the complete locale contract")
+        seen.add(uid)
+        for locale, title, summary in editions:
+            indexes[locale][uid] = {"title": title, "summary": summary, "source_sha256": source_sha}
+    return {
+        locale: {"schema": NOTEBOOK_LIST_LOCALE_SCHEMA, "language": locale,
+                 "generation": manifest["generation"], "content_hash": manifest["content_hash"],
+                 "items": items}
+        for locale, items in indexes.items() if items
     }
 
 
@@ -908,17 +1041,33 @@ SELECT toString(digest_uuid) AS uuid,
 """
 
 
-def notebook_sql(limit: int) -> str:
+def notebook_sql(limit: int, *, display_ids: list[str] | None = None) -> str:
     suffix = f"\nLIMIT {int(limit)}" if limit and limit > 0 else ""
+    display = display_ids is not None
+    source_display = ", JSONExtractRaw(ifNull(data_meta, '{}'), 'editorial_locales') AS editorial_locales" if display else ""
+    if display:
+        if not display_ids or any(normalize_uuid(uid) != uid for uid in display_ids):
+            raise ValueError("Notebook display query requires canonical Notebook IDs")
+        notebook_ids = ", ".join(f"toUUID('{uid}')" for uid in display_ids)
+        source_scope = f"AND uuid IN ({notebook_ids})"
+        display_fields = """,
+       JSONExtractString(n.editorial_locales, 'schema') AS editorial_schema,
+       JSONExtractString(n.editorial_locales, 'source_sha256') AS editorial_source_sha256,
+       arrayMap(edition -> [edition.1, JSONExtractString(edition.2, 'title'),
+                            JSONExtractString(edition.2, 'description')],
+                JSONExtractKeysAndValuesRaw(n.editorial_locales, 'variants')) AS editorial_display"""
+    else:
+        source_scope = display_fields = ""
+    time_zone = ", 'Asia/Seoul'" if display else ""
     return f"""
 SELECT toString(n.uuid) AS uuid,
        toString(n.uuid_user) AS user_uuid,
        if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)) AS share_uuid,
        coalesce(nullIf(n.title, ''), '제목 없음') AS title,
        coalesce(n.description, '') AS description,
-       formatDateTime(n.created_at, '%Y-%m-%d %H:%i:%S') AS published_at,
-       if(isNull(n.updated_at), '', formatDateTime(n.updated_at, '%Y-%m-%d %H:%i:%S')) AS updated_at,
-       concat('/webr/notebook/view/', if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)), '/') AS url
+       formatDateTime(n.created_at, '%Y-%m-%d %H:%i:%S'{time_zone}) AS published_at,
+       if(isNull(n.updated_at), '', formatDateTime(n.updated_at, '%Y-%m-%d %H:%i:%S'{time_zone})) AS updated_at,
+       concat('/webr/notebook/view/', if(isNull(n.uuid_share), toString(n.uuid), toString(n.uuid_share)), '/') AS url{display_fields}
   FROM
   (
       SELECT *
@@ -942,9 +1091,10 @@ SELECT toString(n.uuid) AS uuid,
                   -- replica must not make a newly published Notebook disappear.
                   SELECT DISTINCT
                          uuid, uuid_share, uuid_user, title, description,
-                         share, active, created_at, updated_at, updated_log
+                         share, active, created_at, updated_at, updated_log{source_display}
                     FROM clusterAllReplicas('statground_cluster', 'webr_webr', 'notebook_local')
                    WHERE uuid_user = toUUID('{NOTEBOOK_BOT_UUID}')
+                         {source_scope}
               ) AS replica_versions
         ) AS ranked_versions
        WHERE rn = 1
@@ -1330,6 +1480,28 @@ def add_r_project_conference_fallbacks(
         manifest_items[uuid] = item
 
 
+def apply_reviewed_workshop_covers(items: dict[str, dict[str, Any]]) -> None:
+    path = Path(__file__).resolve().parents[1] / "config" / "webr_workshop_covers.json"
+    revisions = json.loads(path.read_bytes())
+    commit = revisions["asset_commit"]
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("workshop cover assets require a full CDN commit")
+    base_url = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{commit}"
+    for uuid, cover in revisions["covers"].items():
+        digest = cover["sha256"]
+        if not re.fullmatch(r"rconf-[a-z0-9-]+", uuid) or not SHA256_RE.fullmatch(digest):
+            raise ValueError("invalid workshop cover identity or digest")
+        item = items.get(uuid)
+        if (
+            item
+            and item["source_id"] == cover["source_id"]
+            and item["canonical_url"] == cover["canonical_url"]
+            and not item["cover_image_url"]
+        ):
+            # Detail payloads and the catalog share the same item dictionaries.
+            item["cover_image_url"] = f"{base_url}/community/ko/workshop/cover/{uuid}-{digest[:12]}.webp"
+
+
 def event_date_range_from_text(value: str) -> tuple[str, str]:
     normalized = text(value)
     if not normalized:
@@ -1522,8 +1694,12 @@ def derive_key(secret: str) -> bytes:
     return hashlib.sha256((secret.strip() + "\0" + KEY_PURPOSE).encode("utf-8")).digest()
 
 
+def community_document_bytes(plain: dict[str, Any]) -> bytes:
+    return json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def encrypt_document(plain: dict[str, Any], key: bytes, rel_path: str, language: str, uuid: str) -> dict[str, Any]:
-    plaintext = json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    plaintext = community_document_bytes(plain)
     nonce = hmac.new(key, normalize_path(rel_path).encode("utf-8") + b"\0" + plaintext, hashlib.sha256).digest()[:12]
     ciphertext = AESGCM(key).encrypt(nonce, plaintext, normalize_path(rel_path).encode("utf-8"))
     doc = {
