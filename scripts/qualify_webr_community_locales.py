@@ -62,7 +62,8 @@ def receipt_artifact(state, key, job, stages):
 
 
 def prove_articles(candidate, selection, test_artifact, review_artifact, readback):
-    if candidate["covers"] or selection["existing_workshop_cover_ids"] or not selection["community_uuids"]:
+    if (candidate["covers"] or selection["existing_workshop_cover_ids"] or selection.get("existing_workshop_edition_ids")
+            or not selection["community_uuids"]):
         raise Blocked("community_locale_article_selection")
     articles = candidate["articles"]
     ids = selection["community_uuids"]

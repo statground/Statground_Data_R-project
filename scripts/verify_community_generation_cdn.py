@@ -236,6 +236,8 @@ def validate_typed_fields(value: Any, *, post: bool = False) -> None:
     if not isinstance(value, dict):
         raise ValueError("Workshop item has an invalid shape")
     for name, item in value.items():
+        if not post and name == "editions":
+            continue
         booleans = POST_BOOLS if post else WORKSHOP_BOOLS
         if name in booleans:
             valid = isinstance(item, bool)
@@ -250,6 +252,7 @@ def validate_typed_fields(value: Any, *, post: bool = False) -> None:
 
 
 def workshop_inventory(root: Path, key: bytes, base_url: str, budget: VerificationBudget | None = None) -> tuple[list[tuple[str, bytes]], int]:
+    from community_workshop_editions import validate_workshop_editions
     from export_community_cdn import WORKSHOP_CONTENT_SCHEMA, WORKSHOP_MANIFEST_SCHEMA, workshop_export_proof
 
     root = root.resolve(strict=True)
@@ -273,6 +276,8 @@ def workshop_inventory(root: Path, key: bytes, base_url: str, budget: Verificati
             budget.remaining()
         item = items[identity]
         validate_typed_fields(item)
+        if "editions" in item:
+            validate_workshop_editions(item)
         path = item.get("path", "")
         if (
             not identity.strip() or not item.get("title", "").strip()

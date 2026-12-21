@@ -129,7 +129,7 @@ def main() -> int:
     parser.add_argument("--locale-input", type=Path, help="owner-only input for signed and verified Community translations")
     parser.add_argument("--locale-parent", type=Path, help="owner-only current native authority for retaining Community locales")
     parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
-    parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified locale and cover inputs")
+    parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified editorial inputs")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -381,6 +381,32 @@ def main() -> int:
     if cover_documents:
         cover_result["workshop_cover_asset_count"] = len(cover_documents)
 
+    workshop_edition_result = {}
+    if authority is not None:
+        from community_editorial_handoff import SignedEditorialInput
+        from community_workshop_editions import retain_workshop_editions
+        from owned_publication import Blocked
+        from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS
+
+        try:
+            settings = editorial.get(WORKSHOP_EDITIONS)
+            selected = None
+            if settings is not None:
+                if (not isinstance(settings, SignedEditorialInput)
+                        or settings.entry["candidate_sha256"] != expected_candidates.get(WORKSHOP_EDITIONS)):
+                    raise Blocked("workshop_edition_export_signed_transfer")
+                settings.verify_testgo()
+                selected = settings.candidate["workshop_editions"]
+            workshop_edition_result = retain_workshop_editions(cdn_root, key, authority, workshop_manifest_items,
+                                                               selected=selected)
+            if settings is not None:
+                workshop_edition_result.update(workshop_edition_test_job_id=settings.entry["test_job_id"],
+                                               workshop_edition_candidate_sha256=settings.entry["candidate_sha256"])
+        except Blocked as exc:
+            raise SystemExit(f"Workshop edition export blocked: {exc}") from None
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Workshop parent language editions are invalid") from None
+
     generation_proof: dict[str, Any] | None = None
     if generation:
         if args.require_editorial_workshop:
@@ -481,14 +507,14 @@ def main() -> int:
         localized = locale_documents.get(index_path("ko"), (None, {"items": {}}))[1]["items"]
         locale_result.update(locale_artifact_count=len(locale_documents), locale_count=len(indexes),
                              locale_article_count=len(localized))
+    workshop_proof = workshop_export_proof(workshop_manifest_items, workshop_posts)
     workshop_manifest = {
         "schema": WORKSHOP_MANIFEST_SCHEMA,
         "language": language,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "catalog_token": workshop_catalog_token(workshop_manifest_items, workshop_posts),
+        "catalog_token": workshop_proof["catalog_token"],
         "items": workshop_manifest_items,
     }
-    workshop_proof = workshop_export_proof(workshop_manifest_items, workshop_posts)
     current_payload_paths = {rel_path for rel_path, _payload in payloads.values()}
 
     if args.dry_run:
@@ -505,6 +531,7 @@ def main() -> int:
         if generation_proof is not None:
             dry_result.update(generation_export_result(generation_proof))
         dry_result.update(workshop_export_result(workshop_proof))
+        dry_result.update(workshop_edition_result)
         dry_result.update(locale_result)
         dry_result.update(cover_result)
         print(json.dumps(dry_result, ensure_ascii=False))
@@ -554,6 +581,7 @@ def main() -> int:
     if generation_proof is not None:
         result.update(generation_export_result(generation_proof))
     result.update(workshop_export_result(workshop_proof))
+    result.update(workshop_edition_result)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 
@@ -1577,10 +1605,6 @@ def workshop_export_proof(
         "content_hash": content_hash,
         "catalog_token": content_hash,
     }
-
-
-def workshop_catalog_token(items: dict[str, dict[str, Any]], posts: dict[str, list[dict[str, Any]]]) -> str:
-    return workshop_export_proof(items, posts)["catalog_token"]
 
 
 def first_text_line(value: str, max_len: int) -> str:

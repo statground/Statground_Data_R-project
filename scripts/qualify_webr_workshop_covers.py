@@ -99,6 +99,7 @@ def reviewed_cover_candidate(settings, *, expected_candidate_sha256=None):
     selection = community_input(request, approval, test_artifact)
     covers = candidate["covers"]
     if (selection != strict_json(selection_bytes) or selection["community_uuids"] or not covers
+            or selection.get("existing_workshop_edition_ids")
             or [cover["slug"] for cover in covers] != selection["existing_workshop_cover_ids"]):
         raise Blocked("workshop_cover_selection_identity")
     proof = selection["owner_review"]

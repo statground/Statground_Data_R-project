@@ -13,6 +13,7 @@ from materialize_community_publication_runtime import RuntimeInputError, private
 from owned_publication import Blocked, canonical, digest, private_path
 from qualify_webr_community_locales import MAX_CANDIDATE, reviewed_locale_candidate
 from qualify_webr_workshop_covers import reviewed_cover_candidate
+from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS, reviewed_candidate as reviewed_edition_candidate
 
 
 def checked_input(kind, path):
@@ -34,6 +35,8 @@ def checked_input(kind, path):
         settings["archive_root"] = str(Path(settings["archive_root"]).absolute())
     elif kind == "covers":
         reviewed = reviewed_cover_candidate(settings)
+    elif kind == WORKSHOP_EDITIONS:
+        reviewed = reviewed_edition_candidate(settings)
     else:
         raise Blocked("community_editorial_handoff_selection")
     settings["state"] = str(Path(settings["state"]).absolute())
@@ -71,7 +74,7 @@ def store_packet(directory, files):
 
 
 def checked_candidates(inputs):
-    if not inputs or set(inputs) - {"locales", "covers"}:
+    if not inputs or set(inputs) - {"locales", "covers", WORKSHOP_EDITIONS}:
         raise Blocked("community_editorial_handoff_selection")
     checked = {kind: checked_input(kind, path) for kind, path in sorted(inputs.items())}
     parents = {reviewed.candidate["expected_community_authority"] for _, reviewed in checked.values()}
@@ -81,6 +84,8 @@ def checked_candidates(inputs):
 
 
 def stage(root, inputs):
+    if WORKSHOP_EDITIONS in inputs:
+        raise Blocked("workshop_edition_transfer_requires_signer")
     root = private_path(editorial_path(root), directory=True)
     checked, authority = checked_candidates(inputs)
     identity = {kind: {**settings, "candidate": digest(reviewed.candidate_bytes)}
@@ -142,10 +147,12 @@ def main():
     parser.add_argument("--outbox", required=True, type=Path, help="private editorial state outbox")
     parser.add_argument("--locales", type=Path, help="owner settings for the signed article candidate")
     parser.add_argument("--covers", type=Path, help="owner settings for the signed Workshop candidate")
+    parser.add_argument("--workshop-editions", type=Path, help="owner settings for signed Workshop language editions")
     parser.add_argument("--signer", type=Path, help="private Ed25519 key for a receiver-verifiable transfer")
     args = parser.parse_args()
     try:
-        inputs = {kind: path for kind, path in (("locales", args.locales), ("covers", args.covers)) if path is not None}
+        inputs = {kind: path for kind, path in (("locales", args.locales), ("covers", args.covers),
+                                                 (WORKSHOP_EDITIONS, args.workshop_editions)) if path is not None}
         report = stage_signed_transfer(args.outbox, inputs, args.signer) if args.signer else stage(args.outbox, inputs)
     except Blocked as exc:
         parser.exit(1, f"{exc}\n")

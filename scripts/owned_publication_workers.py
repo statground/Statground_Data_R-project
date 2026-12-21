@@ -366,6 +366,8 @@ def community_review_inputs(repo, revision, tools_commit, scratch, tools, cover_
 
 
 def build_community(request, approval, output):
+    from community_workshop_editions import committed_workshop_editions, workshop_edition_ids
+
     repo, revision = Path(approval["repository_path"]), request["commit_sha"]
     if not approval.get("selection_path"):
         # The upstream review is useful on held manuscripts, but is never an admission proof.
@@ -375,15 +377,23 @@ def build_community(request, approval, output):
         selection = json.loads(source_file(repo, pin, approval["selection_path"]))
     cover_ids = (selection["existing_workshop_cover_ids"] if selection is not None
                  else approval.get("review_cover_ids", []))
+    edition_ids = (workshop_edition_ids(selection) if selection is not None
+                   else approval.get("review_workshop_edition_ids", []))
+    editions = committed_workshop_editions(repo, revision, edition_ids)
+    edition_only = editions and not cover_ids and set(request["content_ids"]) == set(edition_ids)
     with TemporaryDirectory(dir=output) as temp:
         scratch = Path(temp)
-        tools = community_review_inputs(repo, revision, approval["tools_commit"], scratch,
-                                        ("prepare.py", "inventory.py"), cover_ids)
-        name = output / "r-community-review.json"
-        try:
-            command([sys.executable, "-B", str(tools / "prepare.py"), "--output", str(name)], timeout=90)
-        except Blocked:
-            raise Blocked("community_manuscript_validation") from None
+        if edition_only:
+            review = canonical({"drafts": []})
+        else:
+            tools = community_review_inputs(repo, revision, approval["tools_commit"], scratch,
+                                            ("prepare.py", "inventory.py"), cover_ids)
+            name = output / "r-community-review.json"
+            try:
+                command([sys.executable, "-B", str(tools / "prepare.py"), "--output", str(name)], timeout=90)
+            except Blocked:
+                raise Blocked("community_manuscript_validation") from None
+            review = name.read_bytes()
         covers = {}
         for slug in cover_ids:
             assets = scratch / "r-community/workshop-artwork" / slug
@@ -395,12 +405,13 @@ def build_community(request, approval, output):
                     or image[:4] != b"RIFF" or image[8:12] != b"WEBP"):
                 raise Blocked("community_cover_digest")
             covers[slug] = {"workshop_uuid": metadata["workshop_uuid"], "sha256": checksum}
-    review = name.read_bytes()
     files = {"r-community-review.json": review}
     if selection is not None:
         files["community-test-selection.json"] = canonical(selection)
     if cover_ids or selection is not None:
         files["community-cover-digests.json"] = canonical(covers)
+    if editions:
+        files["community-workshop-editions.json"] = canonical(editions)
     return files, {"controller_commit": approval["tools_commit"]}
 
 
@@ -653,14 +664,18 @@ def verify_l0(drafts, root):
 
 
 def community_input(request, approval, artifact):
+    from community_workshop_editions import workshop_edition_ids
+
     files = artifact.files()
     if "community-test-selection.json" not in files:
         raise Blocked("community_selection_missing")
     selection = json.loads(files["community-test-selection.json"])
     ids = selection["community_uuids"]
     covers = selection["existing_workshop_cover_ids"]
+    edition_ids = workshop_edition_ids(selection)
+    selected = set(ids + covers + edition_ids)
     held = selection["excluded_unverified_community_uuids"]
-    if (set(request["content_ids"]) != set(ids + covers) or set(ids + covers) & set(held)
+    if (set(request["content_ids"]) != selected or selected & set(held) or set(ids) & set(edition_ids)
             or len(set(ids + covers)) != len(ids + covers)
             or selection.get("scope") != "TEST only; validated content selection for the owner publisher, not a native deployment trigger or acknowledgment"):
         raise Blocked("community_selection_identity")
@@ -669,7 +684,11 @@ def community_input(request, approval, artifact):
         raise Blocked("community_selection_not_reviewed")
     if set(json.loads(files["community-cover-digests.json"])) != set(covers):
         raise Blocked("community_selection_cover_mismatch")
-    verify_l0([drafts[uid] for uid in ids], Path(approval["archive_root"]))
+    editions = json.loads(files.get("community-workshop-editions.json", b"{}"))
+    if sorted(row["slug"] for row in editions.values()) != sorted(edition_ids):
+        raise Blocked("community_selection_workshop_edition_mismatch")
+    if ids:
+        verify_l0([drafts[uid] for uid in ids], Path(approval["archive_root"]))
     return selection
 
 
@@ -683,36 +702,53 @@ def verify_community(request, approval, artifact):
         for row in reviewed if row["uuid"] in selected_ids and row.get("locales")
     }
     return verify_community_selection(repo, rev, approval["tools_commit"], selection, expected_locales,
-                                      request["content_ids"])
+                                      request["content_ids"],
+                                      signed_workshops=artifact.files().get("community-workshop-editions.json"))
 
 
-def verify_community_selection(repo, rev, tools_commit, selection, expected_locales, ids, *, selected_only=False):
-    with TemporaryDirectory() as temp:
-        scratch = Path(temp)
-        tools = community_review_inputs(repo, rev, tools_commit, scratch,
-                                        ("verify_testgo.py", "inventory.py", "prepare.py"),
-                                        selection["existing_workshop_cover_ids"],
-                                        article_ids=selection["community_uuids"] if selected_only else None)
-        path = scratch / "selection.json"
-        path.write_bytes(canonical(selection))
-        try:
-            result = json.loads(command([sys.executable, "-B", str(tools / "verify_testgo.py"), str(path)],
-                                        timeout=150))
-        except (ValueError, Blocked):
-            raise Blocked("community_testgo_readback") from None
-    if (result["verified_community_uuids"] != selection["community_uuids"]
-            or result["verified_cover_ids"] != selection["existing_workshop_cover_ids"]):
-        raise Blocked("community_testgo_identity")
-    if "owner_review" in selection and not matches(HEX, result.get("community_authority")):
-        raise Blocked("community_testgo_authority_missing")
-    if result.get("verified_article_locales", {}) != expected_locales:
-        raise Blocked("community_testgo_locale_proof")
-    checks = ["list", "title_search", "detail", "covers", "sitemap"]
+def verify_community_selection(repo, rev, tools_commit, selection, expected_locales, ids, *, selected_only=False,
+                               signed_workshops=None):
+    from community_workshop_editions import committed_workshop_editions, workshop_edition_ids
+
+    articles, covers = selection["community_uuids"], selection["existing_workshop_cover_ids"]
+    edition_ids = workshop_edition_ids(selection)
+    readback = {"origin": notebook.TESTGO, "checks": [], "ids": ids, "article_locale_sha256": expected_locales}
+    if articles or covers:
+        with TemporaryDirectory() as temp:
+            scratch = Path(temp)
+            tools = community_review_inputs(repo, rev, tools_commit, scratch,
+                                            ("verify_testgo.py", "inventory.py", "prepare.py"), covers,
+                                            article_ids=articles if selected_only else None)
+            path = scratch / "selection.json"
+            path.write_bytes(canonical(selection))
+            try:
+                result = json.loads(command([sys.executable, "-B", str(tools / "verify_testgo.py"), str(path)],
+                                            timeout=150))
+            except (ValueError, Blocked):
+                raise Blocked("community_testgo_readback") from None
+        if result["verified_community_uuids"] != articles or result["verified_cover_ids"] != covers:
+            raise Blocked("community_testgo_identity")
+        if "owner_review" in selection and not matches(HEX, result.get("community_authority")):
+            raise Blocked("community_testgo_authority_missing")
+        if result.get("verified_article_locales", {}) != expected_locales:
+            raise Blocked("community_testgo_locale_proof")
+        readback.update(generation=result["community_authority"], checks=["list", "title_search", "detail", "covers", "sitemap"])
+    if edition_ids:
+        from workshop_edition_readback import CHECKS, verify_workshop_editions_testgo
+
+        editions = committed_workshop_editions(repo, rev, edition_ids)
+        if signed_workshops is not None and signed_workshops != canonical(editions):
+            raise Blocked("community_testgo_workshop_edition_source")
+        observed = verify_workshop_editions_testgo(editions)
+        if observed["generation"] != readback.get("generation", observed["generation"]):
+            raise Blocked("community_testgo_workshop_edition_authority")
+        readback.update(observed)
+        readback["checks"].extend(CHECKS)
+    if not readback["checks"]:
+        raise Blocked("community_testgo_selection_empty")
     if expected_locales:
-        checks.append("localized_html")
-    return {"origin": notebook.TESTGO, "checks": checks,
-            "generation": result["community_authority"], "ids": ids,
-            "article_locale_sha256": expected_locales}
+        readback["checks"].append("localized_html")
+    return readback
 
 
 def verify_mirtype(request, approval, artifact):
