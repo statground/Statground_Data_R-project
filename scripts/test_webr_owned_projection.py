@@ -173,6 +173,51 @@ class ProjectionTest(unittest.TestCase):
                 self.assertEqual(published.call_count, 1)
                 self.assertEqual(state["state"], "released")
 
+    def test_native_publish_failure_reports_only_allowed_stage_and_keeps_job_held(self):
+        generation = "2026-12-16 01:00:00.123456"
+        previous = {"state": "candidate_loaded", "generation": generation,
+                    "article_sha256": protocol.sha(protocol.canonical(self.article))}
+        stage = {"schema": "webr.community.publish-stage.v1", "stage": "candidate_stage",
+                 "returned": False, "endpoint": "private endpoint details"}
+        blocked = {"status": "blocked",
+                   "error": server.PRELEASE_FAILURE_PREFIX + "receipt_validation (reader 1)"}
+        unrelated = {"status": "blocked", "error": "private child diagnostic details"}
+        stderr = b"\n".join(protocol.canonical(item) for item in (stage, blocked, unrelated))
+
+        def note(article, state, **evidence):
+            previous.update(state=state, **evidence)
+
+        def native_publish(article, _handoff):
+            note(article, "publishing", generation=generation)
+            server.command(["publisher"], "native_publish", 5)
+
+        def command_result(args, **_kwargs):
+            if args[0] == "/usr/bin/ps":
+                return SimpleNamespace(returncode=0, stdout=b"Runner.Listener\n")
+            self.assertEqual(args, ["publisher"])
+            return SimpleNamespace(returncode=2, stderr=stderr)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "jobs" / self.article["job_id"]).mkdir(parents=True)
+            native = SimpleNamespace(pressure=lambda: None, materialize=lambda: None, publish=native_publish)
+            with (patch.object(server, "ROOT", root),
+                  patch.object(server, "read_status", side_effect=lambda _job: dict(previous)),
+                  patch.object(server, "read_bounded", return_value=b"{}"),
+                  patch.object(server, "save"), patch.object(server, "check_readers"), patch.object(server, "note", side_effect=note),
+                  patch.object(server, "Native", return_value=native),
+                  patch.object(server.subprocess, "run", side_effect=command_result) as child):
+                request = {"operation": "publish", "article": self.article, "handoff": {}}
+                server.run_request(request)
+                server.run_request(request)
+        self.assertEqual(child.call_count, 2)  # One runner census and one publish attempt.
+        self.assertEqual(previous["state"], "reconcile_required")
+        self.assertEqual(previous["stage"], "native_publish")
+        self.assertEqual(previous["native_diagnostic"], {
+            "last_stage": "candidate_stage", "last_failed_stage": "candidate_stage",
+            "reason": "receipt_validation", "reader_ordinal": 1,
+        })
+
     def test_reader_proofs_hash_the_source_document_on_every_host(self):
         item = {field: {} for field in protocol.NOTEBOOK_FIELDS}
         item.update(title="Notebook", description="Example", data_meta={"editorial_locales": {"ko": {}}})

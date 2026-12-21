@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -34,17 +35,65 @@ TARGETS = ",".join((
     "replica:mart_webr.community_feed_serving_pointer_v1_local",
     "replica:mart_webr.community_publication_reader_transition_ack_v2_local",
 ))
+NATIVE_PUBLISH_STAGES = frozenset("""
+    ack_privileges reconcile inventory_preflight preflight candidate_validation candidate_stage lease
+    inventory_marker current_marker clock ack_residue marker_insert marker_sync lease_prepare
+    marker_prepare evidence_prepare inventory_prepare current_prepare reader_inventory prepare
+    lease_pre_pointer inventory_pre_pointer evidence_pre_pointer current_pre_pointer marker_pre_pointer
+    commit_budget abort pointer_insert pointer_sync lease_post_pointer current_post_pointer
+    commit_release_finalize pointer_readback inventory_post_pointer evidence_post_pointer commit
+    committed_readers release_ack finalize
+""".split())
+PRELEASE_FAILURE_PREFIX = "candidate artifact staging failed before acquiring a publication lease: "
 
 
 class Hold(RuntimeError):
-    pass
+    def __init__(self, phase, native_diagnostic=None):
+        super().__init__(phase)
+        self.native_diagnostic = native_diagnostic or {}
+
+
+def native_publish_diagnostic(stderr):
+    """Keep only the publisher's fixed stage labels, never child output."""
+    diagnostic = {}
+    for line in stderr.splitlines():
+        if len(line) > 2048:
+            continue
+        try:
+            entry = json.loads(line)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        stage = entry.get("stage")
+        if (entry.get("schema") == "webr.community.publish-stage.v1"
+                and isinstance(stage, str) and stage in NATIVE_PUBLISH_STAGES
+                and type(entry.get("returned")) is bool):
+            diagnostic["last_stage"] = stage
+            if not entry["returned"]:
+                diagnostic["last_failed_stage"] = stage
+        error = entry.get("error")
+        if entry.get("status") != "blocked" or not isinstance(error, str):
+            continue
+        if error == "candidate artifact runtime qualification was refused":
+            diagnostic["reason"] = "runtime_qualification"
+        elif error == "candidate artifact runtime source pins are not bound":
+            diagnostic["reason"] = "source_qualification"
+        elif error.startswith(PRELEASE_FAILURE_PREFIX):
+            reason = error.removeprefix(PRELEASE_FAILURE_PREFIX)
+            if reason in ("candidate_validation", "candidate_stage"):
+                diagnostic["reason"] = reason
+            elif match := re.fullmatch(r"(leader_request|receipt_validation) \(reader ([12])\)", reason):
+                diagnostic.update(reason=match[1], reader_ordinal=int(match[2]))
+    return diagnostic
 
 
 def command(argv, phase, timeout, env=None, cwd=None):
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=timeout, check=False, env=env, cwd=cwd)
     if result.returncode:
-        raise Hold(phase)
+        diagnostic = native_publish_diagnostic(result.stderr) if phase == "native_publish" else None
+        raise Hold(phase, diagnostic)
     return result.stdout
 
 
@@ -57,7 +106,10 @@ def note(article, phase, **evidence):
     body = canonical(state)
     save(ROOT / "state" / (article["job_id"] + ".json"), body)
     save(status_file(article["job_id"]), body, owner=(REQUESTER, REQUESTER))
-    print(json.dumps({"job_id": article["job_id"], "state": phase}), flush=True)
+    log = {"job_id": article["job_id"], "state": phase}
+    if "native_diagnostic" in evidence:
+        log["native_diagnostic"] = evidence["native_diagnostic"]
+    print(json.dumps(log), flush=True)
     return state
 
 
@@ -330,7 +382,9 @@ def run_request(request):
         detail = str(error) if isinstance(error, Hold) else type(error).__name__
         if (last.get("state") == "publishing" or last.get("state") == "loading"
                 and not (work / "loader-receipt.json").is_file()):
-            note(article, "reconcile_required", stage=detail, generation=last["generation"])
+            evidence = {"native_diagnostic": error.native_diagnostic} if (
+                isinstance(error, Hold) and error.native_diagnostic) else {}
+            note(article, "reconcile_required", stage=detail, generation=last["generation"], **evidence)
         elif request["operation"] == "publish":
             evidence = {name: state[name] for name in ("generation", "loader_receipt_sha256", "parent_authority")
                         if name in state}
