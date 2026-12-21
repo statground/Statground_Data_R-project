@@ -50,6 +50,14 @@ def selected_source_digest(source: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def package_edition_source_digest(source: dict[str, Any]) -> str:
+    reviewed = source.get("published_source_sha256")
+    if (source.get("published_locales") == list(SUPPORTED_LANGUAGES)
+            and isinstance(reviewed, str) and HEX64.fullmatch(reviewed)):
+        return reviewed
+    return selected_source_digest(source)
+
+
 def retain_approved_package_editions(
     repo: Path, previous_base_url: str, packages: dict[str, Any], details: dict[str, Any], key: bytes,
 ) -> int:
@@ -165,7 +173,7 @@ def finalize_package_edition_cluster(
             or not PACKAGE_NAME.fullmatch(name) or base["latest_version"] != review.get("reference_version_observed")
             or not base["published_at"] or source_document(repo, candidate_commit, manifest_path, key) != manifest):
         raise ValueError("Korean publication changed after the edition review")
-    source_digest = selected_source_digest(base)
+    source_digest = package_edition_source_digest(base)
     for locale, edition in editions.items():
         if any(not isinstance(edition[field], str) or not edition[field].strip() or len(edition[field]) > limit
                for field, limit in (("title", 260), ("description", 4000))):
@@ -266,7 +274,7 @@ def export_approved_editions(
         base = source["packages"].get(package_key)
         if (isinstance(base, dict) and isinstance(item, dict)
                 and all(item.get(field) == base.get(field) for field in SOURCE_FIELDS[:4])
-                and ("source_sha256" not in item or item["source_sha256"] == selected_source_digest(base))
+                and ("source_sha256" not in item or item["source_sha256"] == package_edition_source_digest(base))
                 and isinstance(item.get("package_name"), str) and PACKAGE_NAME.fullmatch(item["package_name"])
                 and item.get("path") == package_detail_path(language, item["package_name"])):
             localized_packages[package_key] = item
@@ -281,7 +289,7 @@ def export_approved_editions(
                 or not isinstance(repository, str) or not isinstance(version, str) or not version.strip()
                 or not isinstance(published_at, str)
                 or package_key != f"{repository.lower()}|{name.lower()}" or base.get("key") != package_key
-                or edition.get("source_sha256") != selected_source_digest(base)):
+                or edition.get("source_sha256") != package_edition_source_digest(base)):
             raise ValueError(f"package does not match the reviewed version and source text: {package_key}")
         title, description = (edition.get(field) for field in ("title", "description"))
         if (not isinstance(title, str) or not title.strip() or len(title) > 260
@@ -304,9 +312,9 @@ def export_approved_editions(
             if profile_row.get("repository") == repository and profile_row.get("latest_version") == version:
                 profile_row.update(localized)
         destination_path = package_detail_path(language, name)
-        localized_packages[package_key] = {
-            **base, **localized, "path": destination_path, "source_sha256": edition["source_sha256"],
-        }
+        localized_packages[package_key] = {field: value for field, value in base.items()
+                                           if field not in ("published_locales", "published_source_sha256")}
+        localized_packages[package_key].update(localized, path=destination_path, source_sha256=edition["source_sha256"])
         documents[destination_path] = encrypt_document(payload, key, destination_path, language, "", compress=True)
 
     manifest = {"schema": PACKAGE_MANIFEST_SCHEMA, "language": language, "generated_at": source["generated_at"],
