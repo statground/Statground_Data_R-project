@@ -95,6 +95,24 @@ class DailySupplementTest(unittest.TestCase):
             ), "scheduled")
             git.assert_not_called()
 
+    def test_workshop_editions_accept_only_the_exact_once_tag_and_parent(self):
+        tag = fallback.WORKSHOP_EDITION_TAG
+        env = {"GITHUB_EVENT_NAME": "push", "GITHUB_SHA": HEAD, "GITHUB_REF": tag,
+               "GITHUB_ACTOR": "statground", "GITHUB_REPOSITORY": fallback.REPOSITORY,
+               "GITHUB_RUN_ATTEMPT": "1"}
+        with patch.object(fallback, "git", return_value=HEAD), patch.object(
+            fallback, "remote_refs", return_value={fallback.MAIN: HEAD, tag: HEAD},
+        ):
+            self.assertEqual(fallback.verify_workflow_identity(REPO, env), "approved_editorial")
+            with self.assertRaises(fallback.FallbackError):
+                fallback.verify_workflow_identity(REPO, {**env, "GITHUB_REF": tag + "-copy"})
+        current = SimpleNamespace(authority=lambda: {})
+        publisher = SimpleNamespace(latest_state=lambda: current, database_now=lambda: NOW)
+        for parent, allowed in ((fallback.WORKSHOP_EDITION_PARENT, True), ("b" * 64, False)):
+            native = SimpleNamespace(canonical_json_hash=lambda _authority: parent)
+            with patch.object(fallback, "native_publisher", return_value=(native, publisher)):
+                self.assertIs(fallback.check_release_age(REPO, REPO, tag)["publish"], allowed)
+
     def test_exact_notebook_recovery_accepts_only_approved_parent_and_source(self):
         names = ("s1r1", "s1r2", "s2r1", "s2r2")
         expected = [

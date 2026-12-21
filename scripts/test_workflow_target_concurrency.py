@@ -11,12 +11,14 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 EDITORIAL_PUBLICATION_TAG = "refs/tags/webr-community-publish-bnlearn-user2027-20261213-once"
+WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-20261222-once"
 PUBLICATION_ADMISSION_CONDITION = (
     "always() && !cancelled() && github.run_attempt == '1' && "
     "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
     "(github.event_name == 'push' && github.actor == 'statground' &&"
     " (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') || "
     f"github.ref == '{EDITORIAL_PUBLICATION_TAG}' || "
+    f"github.ref == '{WORKSHOP_EDITION_TAG}' || "
     "github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) && "
     "((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') || "
     "((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))"
@@ -230,6 +232,10 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         ):
             self.assertFalse(evaluate(admission, "publication", 100, **{**editorial, **override}))
         self.assertFalse(evaluate(admission, "cdn", 100, **editorial))
+        workshop = {**context, "github.ref": WORKSHOP_EDITION_TAG}
+        self.assertTrue(evaluate(admission, "publication", 100, **workshop))
+        self.assertFalse(evaluate(admission, "publication", 100, **{**workshop, "github.run_attempt": "2"}))
+        self.assertFalse(evaluate(admission, "cdn", 100, **workshop))
         for override in (
             {"github.actor": "other"}, {"github.run_attempt": "2"}, {"cancelled": True},
             {"github.ref": "refs/tags/webr-community-publish-signed-prepare-20261212-once"},
@@ -247,6 +253,9 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
                 expected += f" && github.ref == '{EDITORIAL_PUBLICATION_TAG}'"
                 self.assertIn("clickhouse_pressure_gate.py", step["run"])
                 self.assertIn("publish_webr_community_editorial.py --apply", step["run"])
+            elif step["name"] == "Verify the published useR! 2004 editions":
+                expected += f" && github.ref == '{WORKSHOP_EDITION_TAG}'"
+                self.assertIn("webr_workshop_edition_release.py", step["run"])
             self.assertEqual(step.get("if"), expected, step["name"])
 
     def test_export_job_regates_its_exact_write_target_before_mutation(self):

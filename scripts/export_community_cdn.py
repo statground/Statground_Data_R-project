@@ -130,6 +130,7 @@ def main() -> int:
     parser.add_argument("--locale-parent", type=Path, help="owner-only current native authority for retaining Community locales")
     parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
     parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified editorial inputs")
+    parser.add_argument("--workshop-editions-only", action="store_true", help="preserve all unrelated published items")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -173,6 +174,8 @@ def main() -> int:
         except (OSError, ValueError, TypeError, KeyError):
             raise SystemExit("Community editorial handoff is unavailable or invalid") from None
     expected_candidates = editorial_result.get("editorial_packet_candidate_sha256", {})
+    if args.workshop_editions_only and set(expected_candidates) != {"workshop-editions"}:
+        raise SystemExit("Workshop-only export requires the signed Workshop edition selection")
 
     try:
         if generation:
@@ -190,9 +193,11 @@ def main() -> int:
             generation_rows = []
             digest_rows = fetch_json_rows(env, digest_sql(args.limit), query_name="community_digest")
             notebook_rows = fetch_json_rows(env, notebook_sql(args.limit), query_name="community_notebook")
-        workshop_rows = fetch_json_rows(env, workshop_sql(args.limit), query_name="community_workshop")
-        workshop_event_rows = fetch_json_rows(env, workshop_event_sql(args.limit), query_name="community_workshop_event")
-        workshop_post_rows = fetch_json_rows(env, workshop_post_sql(args.limit), query_name="community_workshop_post")
+        workshop_rows, workshop_event_rows, workshop_post_rows = [], [], []
+        if not args.workshop_editions_only:
+            workshop_rows = fetch_json_rows(env, workshop_sql(args.limit), query_name="community_workshop")
+            workshop_event_rows = fetch_json_rows(env, workshop_event_sql(args.limit), query_name="community_workshop_event")
+            workshop_post_rows = fetch_json_rows(env, workshop_post_sql(args.limit), query_name="community_workshop_post")
     except ClickHouseExportError as exc:
         if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
             print(
@@ -341,8 +346,11 @@ def main() -> int:
         payloads["workshop:" + uuid] = (rel_path, {"schema": WORKSHOP_CONTENT_SCHEMA, "workshop": item, "posts": posts})
         workshop_manifest_items[uuid] = item
 
-    add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
-    apply_reviewed_workshop_covers(workshop_manifest_items)
+    if args.workshop_editions_only:
+        workshop_manifest_items, workshop_posts = preserve_workshop_catalog(cdn_root, key, authority, payloads)
+    else:
+        add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
+        apply_reviewed_workshop_covers(workshop_manifest_items)
 
     cover_documents, cover_result = {}, {}
     cover_settings = editorial.get("covers")
@@ -446,7 +454,9 @@ def main() -> int:
             "items": manifest_items,
         }
     notebook_locale_documents = {}
-    if generation:
+    if args.workshop_editions_only:
+        notebook_locale_documents = preserve_workshop_release_notebooks(cdn_root, key, authority, manifest)
+    elif generation:
         notebook_ids = sorted(
             uuid for uuid, item in manifest_items.items()
             if item["source"] == "notebook" and item["user_uuid"] == NOTEBOOK_BOT_UUID
@@ -464,11 +474,11 @@ def main() -> int:
                 return 0
             raise SystemExit(str(exc)) from exc
         notebook_locale_documents = notebook_display_documents(manifest, notebook_display_rows)
-        if notebook_locale_documents:
-            manifest["notebook_display"] = {
-                locale: hashlib.sha256(community_document_bytes(document)).hexdigest()
-                for locale, document in notebook_locale_documents.items()
-            }
+    if notebook_locale_documents:
+        manifest["notebook_display"] = {
+            locale: hashlib.sha256(community_document_bytes(document)).hexdigest()
+            for locale, document in notebook_locale_documents.items()
+        }
     locale_documents, locale_result = {}, dict(editorial_result)
     if generation:
         locale_result["notebook_display_locales"] = len(notebook_locale_documents)
@@ -494,6 +504,8 @@ def main() -> int:
                 if not parent_matches or not cover_matches:
                     raise Blocked("community_locale_export_parent_changed")
                 indexes, locale_documents, retained = retained_locale_documents(cdn_root, key, authority, manifest, locale_documents)
+                if args.workshop_editions_only and (retained["locale_changed_article_count"] or retained["locale_removed_article_count"]):
+                    raise Blocked("workshop_edition_export_article_changed")
                 locale_result.update(retained, locale_parent_generation=authority["generation"],
                                      locale_parent_authority=authority_hash)
             elif (cdn_root / "community/locales").is_dir():
@@ -728,6 +740,56 @@ def generation_community_item(row: dict[str, Any], language: str) -> dict[str, A
         "url": text(row.get("url")),
         "deduped_item_count": int_value(row.get("deduped_item_count")),
     }
+
+
+def preserve_workshop_catalog(root, key, parent, payloads):
+    """Keep existing events, timestamps and posts for a Workshop-only release."""
+    from verify_community_generation_cdn import decrypt_workshop, workshop_inventory
+
+    index = "community/ko/workshop/index.json"
+    artifacts, count = workshop_inventory(root, key, parent["cdn_base_url"])
+    items = decrypt_workshop(artifacts[0][1], key, index)["items"]
+    assert artifacts[0][0] == index and len(items) == count
+    encrypted = dict(artifacts)
+    posts = {}
+    for uid, item in items.items():
+        path = item["path"]
+        detail = decrypt_workshop(encrypted[path], key, path)
+        board = item.get("board_key") or uid
+        posts[board] = detail["posts"]
+        detail["workshop"] = item
+        payloads["workshop:" + uid] = (path, detail)
+    return items, posts
+
+
+def preserve_workshop_release_notebooks(root, key, parent, current):
+    """Rebind the existing display editions after proving the Community items match."""
+    from community_locale_cdn import PARENT_BASE
+    from owned_publication_workers import source_file
+    from verify_community_generation_cdn import (
+        MAX_WORKSHOP_BYTES, VerificationBudget, decrypt_document, verified_notebook_display_assets,
+    )
+
+    fields = {"item_count": "cdn_item_count", "identity_hash": "cdn_identity_hash", "content_hash": "cdn_content_hash"}
+    if any(current[key] != parent[parent_key] for key, parent_key in fields.items()):
+        raise SystemExit("Workshop-only candidate would change published Community content")
+    revision = PARENT_BASE.fullmatch(parent["cdn_base_url"])[1]
+    def load(path, limit):
+        raw = source_file(root, revision, path)
+        if len(raw) > limit:
+            raise ValueError("published Notebook display exceeds its size limit")
+        return raw
+
+    index = "community/ko/index.json"
+    previous = json.loads(decrypt_document(load(index, MAX_WORKSHOP_BYTES), key, index, "ko", MAX_WORKSHOP_BYTES))
+    proof = {"generation": parent["generation"], "content_hash": parent["cdn_content_hash"]}
+    documents = {}
+    for path, encrypted in verified_notebook_display_assets(previous, proof, key, load, VerificationBudget(3, 0)):
+        locale = Path(path).stem
+        document = json.loads(decrypt_document(encrypted, key, path, locale, MAX_WORKSHOP_BYTES))
+        document["generation"] = current["generation"]
+        documents[locale] = document
+    return documents
 
 
 def notebook_display_documents(manifest: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:

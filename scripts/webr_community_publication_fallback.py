@@ -40,6 +40,8 @@ NOTEBOOK_RECOVERY_VISIBLE = {
         "8c9cc9814c8da0d92199265e1accc4923176fc76ac1d6fbe8d17ec46b3850db5",
     ),
 }
+WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-20261222-once"
+WORKSHOP_EDITION_PARENT = "791712a058220b6e5b5ad992745b8a476f2a7c6edbc460cc703993f96cadf25a"
 KST = ZoneInfo("Asia/Seoul")
 MAX_RELEASE_AGE = dt.timedelta(hours=24)
 # The public preview exposes the candidate creation time. The existing publisher
@@ -164,7 +166,7 @@ def verify_workflow_identity(repo: Path, env: dict[str, str]) -> str:
     if event == "schedule" and ref == MAIN:
         return "scheduled"
     recovery = ref == NOTEBOOK_RECOVERY_TAG
-    editorial = ref == EDITORIAL_TAG
+    editorial = ref in (EDITORIAL_TAG, WORKSHOP_EDITION_TAG)
     if (event != "push" or env.get("GITHUB_ACTOR") != PUBLISHER_ACTOR or
             not (recovery or editorial or re.fullmatch(re.escape(TAG_PREFIX) + r"\d{4}-\d{2}-\d{2}", ref))
             or not SHA.fullmatch(head)):
@@ -270,8 +272,9 @@ def check_release_age(runtime: Path, sql: Path, ref: str) -> dict:
         now = publisher.database_now()
         if ref == NOTEBOOK_RECOVERY_TAG:
             return qualify_notebook_recovery(publisher, native, current, now)
-        if ref == EDITORIAL_TAG:
-            parent_matches = native.canonical_json_hash(current.authority()) == EDITORIAL_PARENT
+        if ref in (EDITORIAL_TAG, WORKSHOP_EDITION_TAG):
+            expected = WORKSHOP_EDITION_PARENT if ref == WORKSHOP_EDITION_TAG else EDITORIAL_PARENT
+            parent_matches = native.canonical_json_hash(current.authority()) == expected
             status = "approved_editorial" if parent_matches else "editorial_parent_changed"
             return {"status": status, "publish": parent_matches}
     except native.PublishError as error:
