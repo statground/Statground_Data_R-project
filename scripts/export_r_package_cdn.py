@@ -259,6 +259,11 @@ def main() -> int:
         }
         details_by_package.setdefault(package_key, {"source_profiles": []})["source_profiles"].append(profile)
 
+    if args.previous_release_base_url:
+        from export_r_package_locale_editions import retain_approved_package_editions
+
+        retain_approved_package_editions(cdn_root, args.previous_release_base_url, packages, details_by_package, key)
+
     for row in news_rows:
         uuid = normalize_uuid(row.get("item_uuid"))
         if not uuid:
