@@ -12,7 +12,10 @@ from unittest.mock import patch
 
 from export_r_ecosystem_cdn import CONTENT_SCHEMA, derive_key, encrypt_document, write_json_atomic
 from export_r_package_cdn import PACKAGE_MANIFEST_SCHEMA, main
-from export_r_package_locale_editions import SELECTION_SCHEMA, export_approved_editions, selected_source_digest
+from export_r_package_locale_editions import (
+    SELECTION_SCHEMA, export_approved_editions, retain_approved_package_editions, selected_source_digest,
+)
+from r_ecosystem_locales import SUPPORTED_LANGUAGES
 from validate_r_package_registry_v2 import load_encrypted_document
 
 
@@ -117,6 +120,23 @@ class PackageLocaleEditionsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "reviewed version and source text"):
             self.expose(self.git("rev-parse", "HEAD"), digest, dry_run=False)
         self.assertFalse(self.destination.exists())
+
+    def test_regular_export_retains_complete_cluster_only_for_reviewed_source(self):
+        current = dict(self.item)
+        self.item.update(title="검토한 제목", description="검토한 설명", published_locales=list(SUPPORTED_LANGUAGES),
+                         published_source_sha256=selected_source_digest(current))
+        self.write_source()
+        base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_packages@" + self.git("rev-parse", "HEAD")
+        for version, expected in (("4.0.5", 1), ("4.0.6", 0)):
+            with self.subTest(version=version):
+                package = {**current, "latest_version": version, "downloads_30d": 223}
+                profile = dict(package)
+                self.assertEqual(retain_approved_package_editions(
+                    self.repository, base, {"cran|alpha": package}, {"alpha": {"source_profiles": [profile]}}, self.key,
+                ), expected)
+                self.assertEqual(package.get("published_locales"), list(SUPPORTED_LANGUAGES) if expected else None)
+                self.assertEqual(profile["title"], self.item["title"] if expected else current["title"])
+                self.assertEqual(package["downloads_30d"], 223)
 
     def test_update_retains_other_published_editions_from_the_same_canonical_generation(self):
         beta = {**self.item, "key": "cran|beta", "package_name": "beta", "path": "packages/ko/details/beta.json"}
