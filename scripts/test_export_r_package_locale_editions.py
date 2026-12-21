@@ -122,11 +122,16 @@ class PackageLocaleEditionsTests(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
     def test_regular_export_retains_complete_cluster_only_for_reviewed_source(self):
+        selection_sha = self.write_selection()
         current = dict(self.item)
         self.item.update(title="검토한 제목", description="검토한 설명", published_locales=list(SUPPORTED_LANGUAGES),
                          published_source_sha256=selected_source_digest(current))
         self.write_source()
         base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_packages@" + self.git("rev-parse", "HEAD")
+        prepared = self.expose(self.git("rev-parse", "HEAD"), selection_sha, dry_run=False)
+        localized, _ = load_encrypted_document(self.destination, "packages/zh-hans/index.json", self.key)
+        self.assertEqual(prepared["translated_packages"], 1)
+        self.assertNotIn("published_locales", localized["packages"]["cran|alpha"])
         for version, expected in (("4.0.5", 1), ("4.0.6", 0)):
             with self.subTest(version=version):
                 package = {**current, "latest_version": version, "downloads_30d": 223}
