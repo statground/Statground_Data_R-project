@@ -55,8 +55,9 @@ class Hold(RuntimeError):
 
 
 def native_publish_diagnostic(stderr):
-    """Keep only the publisher's fixed stage labels, never child output."""
+    """Keep only reviewed stages and numeric timings from the publisher."""
     diagnostic = {}
+    timings = []
     for line in stderr.splitlines():
         if len(line) > 2048:
             continue
@@ -73,6 +74,9 @@ def native_publish_diagnostic(stderr):
             diagnostic["last_stage"] = stage
             if not entry["returned"]:
                 diagnostic["last_failed_stage"] = stage
+            elapsed_ms = entry.get("elapsed_ms")
+            if len(timings) < 64 and type(elapsed_ms) is int and 0 <= elapsed_ms <= 3600000:
+                timings.append({"stage": stage, "elapsed_ms": elapsed_ms, "returned": entry["returned"]})
         error = entry.get("error")
         if entry.get("status") != "blocked" or not isinstance(error, str):
             continue
@@ -86,15 +90,23 @@ def native_publish_diagnostic(stderr):
                 diagnostic["reason"] = reason
             elif match := re.fullmatch(r"(leader_request|receipt_validation) \(reader ([12])\)", reason):
                 diagnostic.update(reason=match[1], reader_ordinal=int(match[2]))
+    if timings:
+        diagnostic["stage_timings"] = timings
     return diagnostic
 
 
 def command(argv, phase, timeout, env=None, cwd=None):
     result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             timeout=timeout, check=False, env=env, cwd=cwd)
+    diagnostic = native_publish_diagnostic(result.stderr) if phase == "native_publish" else None
     if result.returncode:
-        diagnostic = native_publish_diagnostic(result.stderr) if phase == "native_publish" else None
         raise Hold(phase, diagnostic)
+    if diagnostic and "stage_timings" in diagnostic:
+        try:
+            print(json.dumps({"event": "community_publication_stage_timings", "stages": diagnostic["stage_timings"]}),
+                  flush=True)
+        except OSError:
+            pass  # Observation output cannot change the publication result.
     return result.stdout
 
 

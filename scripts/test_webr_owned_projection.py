@@ -289,6 +289,25 @@ class ProjectionTest(unittest.TestCase):
             "reason": "receipt_validation", "reader_ordinal": 1,
         })
 
+    def test_successful_native_publication_reports_only_allowlisted_stage_timings(self):
+        timing = {"schema": "webr.community.publish-stage.v1", "stage": "commit", "returned": True,
+                  "elapsed_ms": 1900, "detail": "private diagnostic"}
+        second = {**timing, "stage": "finalize", "elapsed_ms": 2300}
+        invalid = [{**timing, "stage": "private stage"}, {**timing, "elapsed_ms": True},
+                   {**timing, "elapsed_ms": -1}]
+        stderr = b"\n".join(protocol.canonical(item) for item in (timing, *invalid, second))
+        child = SimpleNamespace(returncode=0, stdout=b'{"status":"released"}', stderr=stderr)
+        with patch.object(server.subprocess, "run", return_value=child), patch("builtins.print") as log:
+            self.assertEqual(server.command(["publisher"], "native_publish", 5), child.stdout)
+        log.assert_called_once()
+        self.assertEqual(json.loads(log.call_args.args[0]), {
+            "event": "community_publication_stage_timings",
+            "stages": [
+                {"stage": "commit", "elapsed_ms": 1900, "returned": True},
+                {"stage": "finalize", "elapsed_ms": 2300, "returned": True},
+            ],
+        })
+
     def test_native_inputs_are_source_qualified_before_using_a_staged_runtime(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
