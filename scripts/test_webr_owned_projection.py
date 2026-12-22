@@ -292,10 +292,11 @@ class ProjectionTest(unittest.TestCase):
     def test_successful_native_publication_reports_only_allowlisted_stage_timings(self):
         timing = {"schema": "webr.community.publish-stage.v1", "stage": "commit", "returned": True,
                   "elapsed_ms": 1900, "detail": "private diagnostic"}
+        sync = {**timing, "stage": "release_ack_sync", "elapsed_ms": 375}
         second = {**timing, "stage": "finalize", "elapsed_ms": 2300}
         invalid = [{**timing, "stage": "private stage"}, {**timing, "elapsed_ms": True},
                    {**timing, "elapsed_ms": -1}]
-        stderr = b"\n".join(protocol.canonical(item) for item in (timing, *invalid, second))
+        stderr = b"\n".join(protocol.canonical(item) for item in (timing, *invalid, sync, second))
         child = SimpleNamespace(returncode=0, stdout=b'{"status":"released"}', stderr=stderr)
         with patch.object(server.subprocess, "run", return_value=child), patch("builtins.print") as log:
             self.assertEqual(server.command(["publisher"], "native_publish", 5), child.stdout)
@@ -304,6 +305,7 @@ class ProjectionTest(unittest.TestCase):
             "event": "community_publication_stage_timings",
             "stages": [
                 {"stage": "commit", "elapsed_ms": 1900, "returned": True},
+                {"stage": "release_ack_sync", "elapsed_ms": 375, "returned": True},
                 {"stage": "finalize", "elapsed_ms": 2300, "returned": True},
             ],
         })

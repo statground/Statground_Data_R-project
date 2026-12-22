@@ -43,7 +43,7 @@ NATIVE_PUBLISH_STAGES = frozenset("""
     lease_pre_pointer inventory_pre_pointer evidence_pre_pointer current_pre_pointer marker_pre_pointer
     commit_budget abort pointer_insert pointer_sync lease_post_pointer current_post_pointer
     commit_release_finalize pointer_readback inventory_post_pointer evidence_post_pointer commit
-    committed_readers release_ack finalize
+    committed_readers release_ack_sync release_ack finalize
 """.split())
 PRELEASE_FAILURE_PREFIX = "candidate artifact staging failed before acquiring a publication lease: "
 
