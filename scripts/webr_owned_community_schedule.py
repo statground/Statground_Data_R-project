@@ -15,12 +15,14 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, canonical, digest, private_path, signed_receipt, strict_json, verify_receipt
+from owned_publication import (Blocked, Jobs, OWNER_SCHEDULE_KEYS, REQUEST_SCHEMA, canonical, digest,
+                               private_path, signed_receipt, strict_json, verify_receipt)
 
 
 INSTALL = Path("/usr/local/libexec/webr-owned-notebook-projection")
 REPOSITORY = "statground/Statground_Data_R-project"
 JOB = "community.generation.verify"
+SOURCE_PLAN_JOB = "community.generation.prepare"
 KST = ZoneInfo("Asia/Seoul")
 CDN = re.compile(r"https://cdn[.]jsdelivr[.]net/gh/statground/web-r_CDN2_community@([a-f0-9]{40})")
 TEST_ORIGIN = "https://testgo.web-r.org"
@@ -36,14 +38,14 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def request_at(now, commit):
+def request_at(now, commit, kind=JOB):
     local = now.astimezone(KST)
     base = local.replace(minute=7, second=0, microsecond=0)
     slot = base + timedelta(minutes=30 * ((local.minute - 7) // 30))
-    return {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": JOB, "target_environment": "testgo",
+    return {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": kind, "target_environment": "testgo",
             "repository": REPOSITORY, "run_key": slot.isoformat(), "commit_sha": commit,
             "content_ids": ["r-community-generation"],
-            "idempotency_key": "community-generation:" + slot.strftime("%Y%m%dT%H%M")}
+            "idempotency_key": OWNER_SCHEDULE_KEYS[kind] + ":" + slot.strftime("%Y%m%dT%H%M")}
 
 
 def run_slot(jobs, key, request, inspect):
@@ -117,7 +119,23 @@ def read_testgo(opener):
     return authority
 
 
-def native_readback(worker, config):
+def candidate_source_plan(native, previous_generation):
+    generation = native.now()
+    reply = native.execute(native.sql / "webr_community_generation_loader.py",
+                           ["preflight", "--generation", generation,
+                            "--clickhouse-client", native.client, *native.endpoints],
+                           "community_schedule_source_plan", 100)
+    evidence = strict_json(reply)
+    if (evidence.get("status") != "preflight_pass" or evidence.get("generation") != generation
+            or evidence.get("previous_generation") != previous_generation
+            or type(evidence.get("row_count")) is not int or evidence["row_count"] <= 0
+            or not re.fullmatch(r"[0-9a-f]{64}", evidence.get("source_sha256", ""))):
+        raise Blocked("community_schedule_source_plan_changed")
+    return {"planned_generation": generation, "source_rows": evidence["row_count"],
+            "source_sha256": evidence["source_sha256"], "candidate_loaded": False}
+
+
+def native_readback(worker, config, include_source_plan=False):
     with TemporaryDirectory(prefix=".community-schedule-proof-", dir=worker.ROOT / "jobs") as directory:
         work = Path(directory)
         os.chown(work, *worker.RUNNER)
@@ -146,12 +164,16 @@ print(json.dumps(capture_locale_parent(runtime, sql)))
         test_authority = read_testgo(opener)
         if test_authority != digest(canonical(parent)):
             raise Blocked("community_schedule_testgo_parent_changed")
+        plan = candidate_source_plan(native, parent["generation"]) if include_source_plan else None
         if json.loads(native.execute(probe, args, "community_schedule_parent_recheck", 55)) != parent:
             raise Blocked("community_schedule_parent_changed")
-        return {"scope": "read_only", "data_sha": native.head, "sql_sha": native.sql_head,
-                "parent_generation": parent["generation"], "cdn_commit": cdn_commit,
-                "cdn_proof_sha256": proof_sha, "testgo_authority_sha256": test_authority,
-                "native_replica_count": len(worker.ENDPOINTS), "publication_executed": False}
+        evidence = {"scope": "read_only", "data_sha": native.head, "sql_sha": native.sql_head,
+                    "parent_generation": parent["generation"], "cdn_commit": cdn_commit,
+                    "cdn_proof_sha256": proof_sha, "testgo_authority_sha256": test_authority,
+                    "native_replica_count": len(worker.ENDPOINTS), "publication_executed": False}
+        if plan is not None:
+            evidence["source_plan"] = plan
+        return evidence
 
 
 def main():
@@ -159,6 +181,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--receipt-key-file", type=Path, required=True)
+    parser.add_argument("--source-plan", action="store_true")
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("Protected Server-web runner required")
@@ -187,13 +210,14 @@ def main():
 
         def inspect():
             try:
-                return native_readback(worker, config)
+                return native_readback(worker, config, args.source_plan)
             except worker.Hold as error:
                 raise Blocked(str(error)) from None
             except (OSError, subprocess.SubprocessError, TypeError, ValueError, KeyError):
                 raise Blocked("community_schedule_readback_unavailable") from None
 
-        job = run_slot(Jobs(args.state), key, request_at(datetime.now(timezone.utc), config["data_commit"]), inspect)
+        kind = SOURCE_PLAN_JOB if args.source_plan else JOB
+        job = run_slot(Jobs(args.state), key, request_at(datetime.now(timezone.utc), config["data_commit"], kind), inspect)
         print(json.dumps(job, sort_keys=True))
         return 0 if job["state"] == "test_verified" else 2
 

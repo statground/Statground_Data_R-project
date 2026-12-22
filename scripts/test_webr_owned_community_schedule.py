@@ -1,12 +1,14 @@
 import json
 from datetime import datetime
 from io import BytesIO
+from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock
 
 from owned_publication import Blocked, Conflict, Jobs, RequestError, normalize, verify_receipt
-from webr_owned_community_schedule import PROOF_FIELDS, published_proof, read_testgo, request_at, run_slot
+from webr_owned_community_schedule import (PROOF_FIELDS, SOURCE_PLAN_JOB, candidate_source_plan, published_proof,
+                                           read_testgo, request_at, run_slot)
 
 
 COMMIT = "a" * 40
@@ -89,6 +91,25 @@ class ScheduleTest(unittest.TestCase):
         data["partial"] = True
         with self.assertRaisesRegex(Blocked, "community_schedule_testgo_listing"):
             read_testgo(opener)
+
+    def test_source_plan_reuses_the_real_loader_preflight_and_does_not_load(self):
+        request = request_at(datetime.fromisoformat("2026-12-22T15:40:00+09:00"), COMMIT, SOURCE_PLAN_JOB)
+        self.assertEqual(normalize(request)["idempotency_key"], "community-generation-prepare:20261222T1537")
+        native = Mock(sql=Path("/owner/sql"), client="/owner/client", endpoints=["--endpoint", "s1r1=private"])
+        native.now.return_value = "candidate"
+        outcome = {"status": "preflight_pass", "generation": "candidate", "previous_generation": "current",
+                   "row_count": 21, "source_sha256": "c" * 64}
+        native.execute.return_value = json.dumps(outcome).encode()
+        result = candidate_source_plan(native, "current")
+        self.assertIs(result["candidate_loaded"], False)
+        self.assertEqual(result["source_rows"], 21)
+        native.execute.assert_called_once_with(
+            Path("/owner/sql/webr_community_generation_loader.py"),
+            ["preflight", "--generation", "candidate", "--clickhouse-client", "/owner/client", "--endpoint", "s1r1=private"],
+            "community_schedule_source_plan", 100,
+        )
+        with self.assertRaisesRegex(Blocked, "community_schedule_source_plan_changed"):
+            candidate_source_plan(native, "changed")
 
 
 if __name__ == "__main__":

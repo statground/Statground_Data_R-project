@@ -26,12 +26,14 @@ RULES = {
     ("webr", "community.digest"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
     ("webr", "community.digest.apply"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
     ("webr", "community.generation.verify"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
+    ("webr", "community.generation.prepare"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
 }
 SOURCE_JOB = {"notebook.publish": "notebook.preview", "community.publish": "community.review",
               "community.digest.apply": "community.digest",
               "editorial.publish": "editorial.prepare"}
+OWNER_SCHEDULE_KEYS = {"community.generation.verify": "community-generation", "community.generation.prepare": "community-generation-prepare"}
 REQUEST_FIELDS = {"schema", "app", "job_type", "target_environment", "run_key", "repository",
                   "commit_sha", "content_ids", "idempotency_key"}
 PUBLICATION_FIELDS = {"artifact_sha256", "manifest_sha256", "expected_parent_generation"}
@@ -114,9 +116,9 @@ def normalize(body):
             ids != ["r-community-daily-digest"]
             or body["idempotency_key"] != f"{kind.replace('.', '-')}:{run_at.date().isoformat()}"):
         raise RequestError("invalid_digest_slot_identity")
-    if kind == "community.generation.verify" and (
+    if kind in OWNER_SCHEDULE_KEYS and (
             ids != ["r-community-generation"]
-            or body["idempotency_key"] != "community-generation:" + run_at.strftime("%Y%m%dT%H%M")):
+            or body["idempotency_key"] != OWNER_SCHEDULE_KEYS[kind] + ":" + run_at.strftime("%Y%m%dT%H%M")):
         raise RequestError("invalid_community_generation_slot_identity")
     if kind in SOURCE_JOB and not all(matches(HEX, body[name]) for name in PUBLICATION_FIELDS):
         raise RequestError("invalid_publication_hashes")
@@ -225,7 +227,7 @@ class Jobs:
                 "SELECT id FROM jobs WHERE (state IN ('queued','running','applied') "
                 "OR (state='validated' AND COALESCE(json_extract(CAST(receipt AS TEXT),'$.evidence.review_only'),0)=0) "
                 "OR (state='test_verified' AND json_extract(CAST(request AS TEXT),'$.artifact_sha256') IS NOT NULL)) "
-                "AND json_extract(CAST(request AS TEXT),'$.job_type') <> 'community.generation.verify' "
+                "AND json_extract(CAST(request AS TEXT),'$.job_type') NOT LIKE 'community.generation.%' "
                 "ORDER BY created_at,id"
             )]
 
@@ -347,7 +349,7 @@ def handler(jobs, credentials):
                 data = normalize(strict_json(self.rfile.read(int(length))))
                 if data["app"] != app:
                     return self.respond(403, {"error": "app_scope"})
-                if data["job_type"] == "community.generation.verify":
+                if data["job_type"] in OWNER_SCHEDULE_KEYS:
                     return self.respond(403, {"error": "owner_scheduler_only"})
                 job, created = jobs.submit(data)
                 self.respond(201 if created else 200, public_job(job))
