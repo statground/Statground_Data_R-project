@@ -22,11 +22,23 @@ from qualify_webr_workshop_editions import KIND as WORKSHOP_EDITIONS
 from r_ecosystem_locales import SUPPORTED_LANGUAGES
 from stage_webr_community_editorial_handoff import stage, stage_signed_transfer
 from verify_community_editorial_release import prepare_batch, readback
-from webr_owned_community_review import discover, record_testgo, remote_revisions, review_ids
+from webr_owned_community_review import discover, main, record_testgo, remote_revisions, review_ids
 from workshop_edition_readback import EDITION_CAPABILITY_HEADER, SITEMAP_ORIGIN, TESTGO, require_public_workshop_readers, workshop_urls
 
 
 class CommunityReviewTest(unittest.TestCase):
+    def test_scheduled_reader_options_are_accepted(self):
+        cutoff, verifier, tools = (char * 40 for char in "abc")
+        args = ["checker", "--repo", "repo", "--state", "state", "--receipt-key", "key",
+                "--tools-commit", tools, "--archive-root", "archive", "--testgo-readback",
+                "--reuse-signed-testgo", "--future-testgo-tools", cutoff, verifier]
+        with patch("sys.argv", args), patch("webr_owned_community_review.run", return_value=0) as run:
+            self.assertEqual(main(), 0)
+        options = run.call_args.args[0]
+        self.assertEqual(options.archive_root, Path("archive"))
+        self.assertTrue(options.testgo_readback and options.reuse_signed_testgo)
+        self.assertEqual(options.future_testgo_tools, [cutoff, verifier])
+
     def test_discovers_only_dated_dot_heads_present_as_pr_heads(self):
         head, future, missing = "a" * 40, "b" * 40, "c" * 40
         refs = {"refs/heads/dot/r-community-2026-12-15": head, "refs/pull/7/head": head,

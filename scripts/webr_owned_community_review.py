@@ -472,7 +472,6 @@ def main():
     parser.add_argument("--reuse-signed-testgo", action="store_true")
     parser.add_argument("--future-testgo-tools", nargs=2, metavar=("MAIN_CUTOFF", "VERIFIER_COMMIT"),
                         help="use an approved verifier for selections introduced after this main commit")
-    parser.add_argument("--archive-root", type=Path)
     options = parser.parse_args()
     try:
         return run(options)
