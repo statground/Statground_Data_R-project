@@ -144,6 +144,8 @@ class EditorialReleaseTests(unittest.TestCase):
                 "--cdn-base-url", "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + "d" * 40,
                 "--cdn-proof", str(self.runtime / "generation-proof.json"),
                 "--reader-inventory", str(self.runtime / "reader-inventory.json"),
+                "--expected-parent-authority-sha256", digest(postflight.go_canonical_json_bytes(
+                    {"generation": "2026-12-15 00:00:00.000001"})),
                 "--reader-timeout-seconds", "90", "--clickhouse-client", str(self.runtime / "clickhouse-client")]
 
     def test_protected_release_receipt_survives_runtime_loss_and_readback_resumes_without_publishing(self):
@@ -180,6 +182,31 @@ class EditorialReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(Blocked, "publication_outcome_unknown"):
             postflight.resume_publication_readback(intent)
         publish.assert_called_once_with()
+
+    def test_signed_publication_rejects_wrong_parent_before_opening_intent(self):
+        self.signed_prepared()
+        args = self.publish_args()
+        args[args.index("--expected-parent-authority-sha256") + 1] = "0" * 64
+        publish = Mock()
+        with self.assertRaisesRegex(Blocked, "publication_operands"):
+            postflight.run_signed_publication(self.runtime, args, publish)
+        self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
+        publish.assert_not_called()
+
+    def test_signed_workshop_requires_the_matching_native_preflight_receipt(self):
+        self.signed_prepared()
+        plan_path = self.runtime / postflight.PLAN
+        plan, _ = postflight.read_record(plan_path)
+        plan["batches"] = {postflight.WORKSHOP_EDITIONS: {}}
+        plan_path.write_bytes(canonical(plan))
+        publish = Mock()
+        with self.assertRaisesRegex(Blocked, "workshop_native_preflight_missing"):
+            postflight.run_signed_publication(self.runtime, self.publish_args(), publish)
+        self.record(postflight.PRELEASE, {"schema": postflight.PRELEASE_SCHEMA, "status": "preflight_pass"})
+        with self.assertRaisesRegex(Blocked, "workshop_native_preflight_changed"):
+            postflight.run_signed_publication(self.runtime, self.publish_args(), publish)
+        self.assertFalse((self.journal / postflight.PUBLICATION_INTENTS).exists())
+        publish.assert_not_called()
 
     def test_signed_publication_rejects_duplicate_generation_operands_before_opening_intent(self):
         self.signed_prepared()
@@ -246,7 +273,7 @@ class EditorialReleaseTests(unittest.TestCase):
             self.assertEqual(report["status"], "verified")
             self.assertEqual(report["transition_id"], TRANSITION)
             self.assertEqual(report["cdn_commit"], self.plan["cdn_commit"])
-            self.assertEqual(postflight.released(self.runtime, self.journal), report)
+            self.assertEqual(postflight.released(self.runtime), report)
             readback.assert_called_once()
 
     def test_wrong_generation_does_not_create_checkpoint(self):
@@ -327,7 +354,7 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertIn('"previous_generation"', steps[loaded]["run"])
         export_script = steps[exported]["run"]
         self.assertIn('--locale-parent "$parent"', export_script)
-        tag = "refs/tags/webr-community-publish-user2004-editions-c351105-20261222-once"
+        tag = "refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once"
         checkout = steps[names.index("Checkout the certified Workshop-only snapshot loader")]
         self.assertEqual(checkout["if"],
                          f"steps.publication_admission.outputs.publish == 'true' && github.ref == '{tag}'")
@@ -348,6 +375,17 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertEqual(export_script.count(workshop_branch), 1)
         self.assertNotIn("--editorial-handoff", export_script.replace(workshop_branch, ""))
         self.assertIn('--expected-parent-authority-sha256 "$parent_sha256"', steps[published]["run"])
+        staged = names.index("Prepare the signed Workshop publication journal")
+        self.assertLess(immutable, staged)
+        self.assertLess(staged, published)
+        self.assertEqual(steps[staged]["if"],
+                         f"steps.publication_admission.outputs.publish == 'true' && github.ref == '{tag}'")
+        script = steps[staged]["run"]
+        self.assertLess(script.index("install -m 0600"), script.index("editorial_release.py prepare"))
+        self.assertLess(script.index("editorial_release.py prepare"), script.index("editorial_release.py native-preflight"))
+        self.assertIn('--cdn-proof "$proof"', steps[published]["run"])
+        verified = names.index("Verify the published useR! 2004 editions")
+        self.assertIn("editorial_release.py released", steps[verified]["run"])
 
 
 if __name__ == "__main__":

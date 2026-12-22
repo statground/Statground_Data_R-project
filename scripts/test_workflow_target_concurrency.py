@@ -11,7 +11,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 EDITORIAL_PUBLICATION_TAG = "refs/tags/webr-community-publish-bnlearn-user2027-20261213-once"
-WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-c351105-20261222-once"
+WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once"
 PUBLICATION_ADMISSION_CONDITION = (
     "always() && !cancelled() && github.run_attempt == '1' && "
     "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
@@ -258,7 +258,10 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
                 self.assertIn("publish_webr_community_editorial.py --apply", step["run"])
             elif step["name"] == "Verify the published useR! 2004 editions":
                 expected += f" && github.ref == '{WORKSHOP_EDITION_TAG}'"
-                self.assertIn("webr_workshop_edition_release.py", step["run"])
+                self.assertIn("verify_community_editorial_release.py released", step["run"])
+            elif step["name"] == "Prepare the signed Workshop publication journal":
+                expected += f" && github.ref == '{WORKSHOP_EDITION_TAG}'"
+                self.assertIn("verify_community_editorial_release.py native-preflight", step["run"])
             elif step["name"] == "Checkout the certified Workshop-only snapshot loader":
                 expected += f" && github.ref == '{WORKSHOP_EDITION_TAG}'"
                 self.assertEqual(step["with"]["persist-credentials"], False)

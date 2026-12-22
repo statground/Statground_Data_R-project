@@ -214,7 +214,7 @@ def release_identity(receipt, plan):
 
 def signed_publication_operands(argv, plan):
     allowed = {"--generation", "--cdn-proof", "--cdn-base-url", "--reader-inventory",
-               "--reader-timeout-seconds", "--clickhouse-client"}
+               "--expected-parent-authority-sha256", "--reader-timeout-seconds", "--clickhouse-client"}
     if not argv or argv[0] != "publish" or len(argv) % 2 != 1:
         raise Blocked("community_publication_operands")
     options = {}
@@ -225,7 +225,8 @@ def signed_publication_operands(argv, plan):
             raise Blocked("community_publication_operands")
         options[option] = value
     cdn = f"https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@{plan['cdn_commit']}"
-    if set(options) != allowed or options["--generation"] != plan["generation"] or options["--cdn-base-url"] != cdn:
+    if (set(options) != allowed or options["--generation"] != plan["generation"] or options["--cdn-base-url"] != cdn
+            or options["--expected-parent-authority-sha256"] != plan["staging"]["parent_authority"]):
         raise Blocked("community_publication_operands")
     _, checksum = read_settings(Path(options["--cdn-proof"]))
     if checksum != plan["staging"]["proof_sha256"]:
@@ -240,10 +241,24 @@ def run_signed_publication(runtime, argv, publish):
     export, export_sha = read_settings(export_path)
     if export.get("editorial_handoff_status") != "selected" or "editorial_transfer_receipt_sha256" not in export:
         return publish()
-    plan, _ = read_record(runtime / PLAN)
+    try:
+        plan, plan_sha = read_record(runtime / PLAN)
+    except FileNotFoundError:
+        raise Blocked("community_publication_plan_missing") from None
     cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
     binding = check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     signed_publication_operands(argv, plan)
+    if WORKSHOP_EDITIONS in plan["batches"]:
+        try:
+            native, _ = read_record(runtime / PRELEASE)
+        except FileNotFoundError:
+            raise Blocked("community_workshop_native_preflight_missing") from None
+        if (native.get("schema") != PRELEASE_SCHEMA or native.get("status") != "preflight_pass"
+                or native.get("postflight_plan_sha256") != plan_sha or native.get("staging") != binding
+                or native.get("generation") != plan["generation"] or native.get("cdn_commit") != plan["cdn_commit"]
+                or native.get("cdn_proof_sha256") != binding["proof_sha256"]
+                or type(native.get("reader_count")) is not int or native["reader_count"] <= 0):
+            raise Blocked("community_workshop_native_preflight_changed")
     journal = Path(plan["journal"]["path"])
     if journal_identity(journal) != plan["journal"]:
         raise Blocked("community_postflight_journal_changed")
@@ -421,7 +436,7 @@ def verify_checkpoint(checkpoint, incoming=None):
         os.close(lock)
 
 
-def released(runtime, journal):
+def released(runtime, journal=None):
     export, export_sha = read_settings(runtime / "community-export.json")
     if export.get("editorial_handoff_status") != "selected":
         return {"status": "not_selected"}
@@ -432,7 +447,8 @@ def released(runtime, journal):
     if "staging" in plan:
         check_signed_stage(plan, export, export_sha, cdn, cdn_sha)
     receipt, checksum = read_settings(runtime / "community-publish-receipt.json")
-    return confirm_release_readback(journal, plan, receipt, checksum)
+    return confirm_release_readback(Path(plan["journal"]["path"]) if journal is None else journal,
+                                    plan, receipt, checksum)
 
 
 def confirm_release_readback(journal, plan, receipt, checksum):
@@ -458,7 +474,7 @@ def main():
     check.add_argument("--client-archive", type=Path, required=True)
     after = sub.add_parser("released")
     after.add_argument("--runtime-dir", type=Path, required=True)
-    after.add_argument("--journal", type=Path, required=True)
+    after.add_argument("--journal", type=Path)
     retry = sub.add_parser("retry")
     retry.add_argument("checkpoint", type=Path)
     retry_publication = sub.add_parser("retry-publication")
