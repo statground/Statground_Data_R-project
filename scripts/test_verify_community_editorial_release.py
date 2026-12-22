@@ -354,7 +354,7 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertIn('"previous_generation"', steps[loaded]["run"])
         export_script = steps[exported]["run"]
         self.assertIn('--locale-parent "$parent"', export_script)
-        tag = "refs/tags/webr-community-publish-user2004-editions-c351105-readers-restored-20261222-once"
+        tag = "refs/tags/webr-community-publish-user2004-editions-c351105-intent-reconciled-20261222-once"
         checkout = steps[names.index("Checkout the certified Workshop-only snapshot loader")]
         self.assertEqual(checkout["if"],
                          f"steps.publication_admission.outputs.publish == 'true' && github.ref == '{tag}'")

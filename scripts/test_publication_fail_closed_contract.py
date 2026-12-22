@@ -248,7 +248,7 @@ class PublicationFailClosedContractTest(unittest.TestCase):
             self.assertIn(f"ref: {pin}", checkout)
         scoped = job.split("- name: Checkout the certified Workshop-only snapshot loader", 1)[1].split(
             "\n      - name:", 1)[0]
-        self.assertIn("github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-readers-restored-20261222-once'", scoped)
+        self.assertIn("github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-intent-reconciled-20261222-once'", scoped)
         self.assertIn("repository: statground/Statground_SQL", scoped)
         self.assertIn("ref: ${{ env.WORKSHOP_SQL_LOADER_COMMIT_SHA }}", scoped)
         self.assertIn("token: " + expression, scoped)
