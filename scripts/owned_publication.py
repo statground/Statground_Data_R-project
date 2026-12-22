@@ -25,6 +25,7 @@ RULES = {
     ("webr", "community.publish"): ("testgo", "statground/web-r_contents", "18:30"),
     ("webr", "community.digest"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
     ("webr", "community.digest.apply"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
+    ("webr", "community.generation.verify"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
 }
@@ -99,7 +100,9 @@ def normalize(body):
         run_at = datetime.fromisoformat(body["run_key"]).astimezone(ZoneInfo("Asia/Seoul"))
     except ValueError:
         raise RequestError("invalid_run_key") from None
-    if run_at.strftime("%H:%M") != rule[2]:
+    schedule = rule[2]
+    scheduled = run_at.strftime("%M") in schedule if isinstance(schedule, tuple) else run_at.strftime("%H:%M") == schedule
+    if not scheduled:
         raise RequestError("unregistered_schedule")
     ids = body["content_ids"]
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 100 or not all(matches(ID, item) for item in ids)
@@ -111,6 +114,10 @@ def normalize(body):
             ids != ["r-community-daily-digest"]
             or body["idempotency_key"] != f"{kind.replace('.', '-')}:{run_at.date().isoformat()}"):
         raise RequestError("invalid_digest_slot_identity")
+    if kind == "community.generation.verify" and (
+            ids != ["r-community-generation"]
+            or body["idempotency_key"] != "community-generation:" + run_at.strftime("%Y%m%dT%H%M")):
+        raise RequestError("invalid_community_generation_slot_identity")
     if kind in SOURCE_JOB and not all(matches(HEX, body[name]) for name in PUBLICATION_FIELDS):
         raise RequestError("invalid_publication_hashes")
     return {**body, "content_ids": sorted(ids)}
@@ -215,9 +222,10 @@ class Jobs:
     def pending(self):
         with closing(self.connect()) as db:
             return [row["id"] for row in db.execute(
-                "SELECT id FROM jobs WHERE state IN ('queued','running','applied') "
+                "SELECT id FROM jobs WHERE (state IN ('queued','running','applied') "
                 "OR (state='validated' AND COALESCE(json_extract(CAST(receipt AS TEXT),'$.evidence.review_only'),0)=0) "
-                "OR (state='test_verified' AND json_extract(CAST(request AS TEXT),'$.artifact_sha256') IS NOT NULL) "
+                "OR (state='test_verified' AND json_extract(CAST(request AS TEXT),'$.artifact_sha256') IS NOT NULL)) "
+                "AND json_extract(CAST(request AS TEXT),'$.job_type') <> 'community.generation.verify' "
                 "ORDER BY created_at,id"
             )]
 
@@ -339,6 +347,8 @@ def handler(jobs, credentials):
                 data = normalize(strict_json(self.rfile.read(int(length))))
                 if data["app"] != app:
                     return self.respond(403, {"error": "app_scope"})
+                if data["job_type"] == "community.generation.verify":
+                    return self.respond(403, {"error": "owner_scheduler_only"})
                 job, created = jobs.submit(data)
                 self.respond(201 if created else 200, public_job(job))
             except Conflict:
