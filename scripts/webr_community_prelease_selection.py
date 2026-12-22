@@ -1,6 +1,6 @@
 """Source-selected Web-R Community runtime qualification."""
 
-PRELEASE_RUNTIME_SOURCE_SELECTION = {'bundle_sha256': '81376c1c6f754503e82c893bcba6ab0757a289edcfd323ffc1fdb6d1734c3467',
+PRELEASE_RUNTIME_SOURCE_SELECTION = {'bundle_sha256': '440e761829229c6e0a09b58d4c46424c211d2c74a5b00a59cdb3e103df7cff79',
  'qualification_contract': {'peer': {'schema': 'webr.community.prelease-runtime-qualification.peer.v1',
                                      'source_sha256': '044df1c90452aef1313b2bead8f5e21c98e820ef9b7e8779ef19c032afb56498',
                                      'verdict': 'PASS_ORIGINAL_NATIVE_READ_RUNTIME_IDENTITY_QUALIFICATION'},
@@ -12,7 +12,7 @@ PRELEASE_RUNTIME_SOURCE_SELECTION = {'bundle_sha256': '81376c1c6f754503e82c893bc
                                                '303160772df795a6fed384d15d8f5e61af408dd8d9041f2244128eb735370831': {'independent_peer_sha256': 'fe851cf0d6ff724811477665e928f1a54435e25693484a961a0d09c7e449d669',
                                                                                                                     'producer_receipt_sha256': '7dcb2ab54018ef45f8b14df38b8ab7aa3701cad6a43ceaeb8716fde65ca5058c'}},
                             'schema': 'webr.community.prelease-runtime-qualification-contract.v1'},
- 'source_binding': {'data_source_sha': '28aa46952f671b09cd8e76b3c7e8a2c958c4f3c1',
+ 'source_binding': {'data_source_sha': '485f22415ebcd7b6ac3ef0124fcf6817de30236b',
                     'materializer_sha256': '340a2859862057764b6ab2e61e9cd4a9b6cd63e5270756ea592fe89e01e40360',
                     'sql_commit_sha': 'bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c',
-                    'workflow_sha256': '9c6f8e33e1d9b0ba373c4f40c37e5708238a283fea1c8a89d7f7a9b2f4aafafd'}}
+                    'workflow_sha256': '23bb25c78f1901840600894a25e929bc873f3f6e65fd32e14e7a479687dda7e3'}}
