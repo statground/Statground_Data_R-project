@@ -4,11 +4,11 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from owned_publication import Blocked, Conflict, Jobs, RequestError, normalize, verify_receipt
+from owned_publication import Blocked, Conflict, Jobs, RequestError, canonical, digest, normalize, verify_receipt
 from webr_owned_community_schedule import (PROOF_FIELDS, SOURCE_PLAN_JOB, candidate_source_plan, published_proof,
-                                           read_testgo, request_at, run_slot)
+                                           native_readback, read_testgo, request_at, run_slot)
 
 
 COMMIT = "a" * 40
@@ -110,6 +110,33 @@ class ScheduleTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(Blocked, "community_schedule_source_plan_changed"):
             candidate_source_plan(native, "changed")
+
+    @patch("webr_owned_community_schedule.os.chown")
+    @patch("webr_owned_community_schedule.read_testgo")
+    @patch("webr_owned_community_schedule.published_proof", return_value=(COMMIT, "b" * 64))
+    def test_revalidates_the_owner_input_after_public_readback(self, cdn, read_test, chown):
+        parent = {"generation": "current"}
+        read_test.return_value = digest(canonical(parent))
+        with TemporaryDirectory() as state:
+            worker = Mock(ROOT=Path(state), RUNNER=(0, 0))
+            (worker.ROOT / "jobs").mkdir()
+
+            def configure_native(config, work):
+                native = worker.Native.return_value
+                native.runtime = work / "runtime"
+                native.runtime.mkdir()
+                native.client = "/owner/client"
+                native.source = Path("/owner/source")
+                native.repo_sql = Path("/owner/sql")
+                native.execute.return_value = canonical(parent)
+                native.materialize.side_effect = [None, Blocked("owner_input_changed")]
+                return native
+
+            worker.Native.side_effect = configure_native
+            with self.assertRaisesRegex(Blocked, "owner_input_changed"):
+                native_readback(worker, {})
+            self.assertEqual(worker.Native.return_value.materialize.call_count, 2)
+            self.assertEqual(worker.Native.return_value.execute.call_count, 2)
 
 
 if __name__ == "__main__":

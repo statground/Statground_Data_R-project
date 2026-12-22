@@ -167,6 +167,8 @@ print(json.dumps(capture_locale_parent(runtime, sql)))
         plan = candidate_source_plan(native, parent["generation"]) if include_source_plan else None
         if json.loads(native.execute(probe, args, "community_schedule_parent_recheck", 55)) != parent:
             raise Blocked("community_schedule_parent_changed")
+        # An existing runtime is revalidated against the original owner input.
+        native.materialize()
         evidence = {"scope": "read_only", "data_sha": native.head, "sql_sha": native.sql_head,
                     "parent_generation": parent["generation"], "cdn_commit": cdn_commit,
                     "cdn_proof_sha256": proof_sha, "testgo_authority_sha256": test_authority,
@@ -181,6 +183,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--receipt-key-file", type=Path, required=True)
+    parser.add_argument("--source-settings", type=Path,
+                        help="owner-private settings for the current Community publication source")
     parser.add_argument("--source-plan", action="store_true")
     args = parser.parse_args()
     if os.geteuid() != 0:
@@ -203,7 +207,7 @@ def main():
         except BlockingIOError:
             print(json.dumps({"state": "deferred", "reason": "owner_publisher_busy"}))
             return 3
-        config = strict_json(private_path(worker.SETTINGS).read_bytes())
+        config = strict_json(private_path(args.source_settings or worker.SETTINGS).read_bytes())
         key = bytes.fromhex(private_path(args.receipt_key_file).read_text().strip())
         if len(key) != 32:
             raise SystemExit("Invalid private receipt credential")
