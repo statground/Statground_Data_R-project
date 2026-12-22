@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 REQUEST_SCHEMA = "owned-publication.request.v1"
 RECEIPT_SCHEMA = "owned-publication.receipt.v1"
+COMMUNITY_STAGE_JOB = "community.generation.stage"
 RULES = {
     ("webr", "notebook.preview"): ("testgo", "statground/web-r_contents", "09:30"),
     ("webr", "notebook.publish"): ("testgo", "statground/web-r_contents", "09:30"),
@@ -28,6 +29,7 @@ RULES = {
     ("webr", "community.generation.verify"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("webr", "community.generation.prepare"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("webr", "community.generation.publisher-preflight"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
+    ("webr", COMMUNITY_STAGE_JOB): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
 }
@@ -38,6 +40,7 @@ OWNER_SCHEDULE_KEYS = {
     "community.generation.verify": "community-generation",
     "community.generation.prepare": "community-generation-prepare",
     "community.generation.publisher-preflight": "community-generation-publisher-preflight",
+    COMMUNITY_STAGE_JOB: "community-generation-stage",
 }
 REQUEST_FIELDS = {"schema", "app", "job_type", "target_environment", "run_key", "repository",
                   "commit_sha", "content_ids", "idempotency_key"}
@@ -96,7 +99,8 @@ def normalize(body):
         raise RequestError("invalid_request")
     app, kind = body["app"], body["job_type"]
     rule = RULES.get((app, kind))
-    fields = REQUEST_FIELDS | PUBLICATION_FIELDS if kind in SOURCE_JOB else REQUEST_FIELDS
+    carries_artifact = kind in SOURCE_JOB or kind == COMMUNITY_STAGE_JOB
+    fields = REQUEST_FIELDS | PUBLICATION_FIELDS if carries_artifact else REQUEST_FIELDS
     if rule is None or set(body) != fields or body["schema"] != REQUEST_SCHEMA:
         raise RequestError("unregistered_job")
     if (body["target_environment"], body["repository"]) != rule[:2]:
@@ -125,7 +129,7 @@ def normalize(body):
             ids != ["r-community-generation"]
             or body["idempotency_key"] != OWNER_SCHEDULE_KEYS[kind] + ":" + run_at.strftime("%Y%m%dT%H%M")):
         raise RequestError("invalid_community_generation_slot_identity")
-    if kind in SOURCE_JOB and not all(matches(HEX, body[name]) for name in PUBLICATION_FIELDS):
+    if carries_artifact and not all(matches(HEX, body[name]) for name in PUBLICATION_FIELDS):
         raise RequestError("invalid_publication_hashes")
     return {**body, "content_ids": sorted(ids)}
 
