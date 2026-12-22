@@ -177,10 +177,9 @@ def publish_scheduled_candidate(jobs, key, message, parent, native):
             job = jobs.advance(job, "applied", signed_receipt(key, job, "applied", ready))
         if job["state"] not in {"applied", "live_verified"}:
             raise Blocked("community_native_release_checkpoint_unknown")
-        current = native.current_parent(handoff["generation"])
+        current = native.current_parent(handoff["generation"], expected_fence=ready["publication"]["fence_token"])
         cdn_commit, cdn_bytes = published_proof(build_opener(NoRedirect()), current)
-        if (cdn_commit != handoff["cdn_commit"] or digest(cdn_bytes) != handoff["proof_sha256"]
-                or current["fence_token"] != ready["publication"]["fence_token"]):
+        if cdn_commit != handoff["cdn_commit"] or digest(cdn_bytes) != handoff["proof_sha256"]:
             raise Blocked("community_native_release_live_proof_differs")
         authority = verify_scheduled_authority(current)
         if job["state"] == "applied":

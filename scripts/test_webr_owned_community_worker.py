@@ -29,7 +29,9 @@ class CommunityExchangeTest(unittest.TestCase):
         self.sql = "2" * 40
         self.parent = {"generation": "2026-12-22 17:31:00.123456", "fence_token": 59}
         self.generation = "2026-12-22 18:07:20.123456"
-        self.published = {"generation": self.generation, "fence_token": 60}
+        self.published = {"generation": self.generation, "cdn_content_hash": "4" * 64}
+        self.publication_fence = 60
+        self.observed_fence = self.publication_fence
         self.authority = self.parent
         self.cdn_commit = "8" * 40
         self.cdn_proof = b'{"complete":true}\n'
@@ -69,8 +71,10 @@ class CommunityExchangeTest(unittest.TestCase):
         return sha(go_canonical_json_bytes(parent))
 
     def native(self, _config, workspace):
-        def parent(generation):
+        def parent(generation, *, expected_fence=None):
             self.assertEqual(self.authority["generation"], generation)
+            if expected_fence is not None and self.observed_fence != expected_fence:
+                raise owner.Blocked("candidate_serving_fence_changed")
             return self.authority
 
         def load(reserve, *, expected_parent):
@@ -97,7 +101,7 @@ class CommunityExchangeTest(unittest.TestCase):
             if self.interrupt:
                 raise OSError("lost the writer result")
             self.authority = self.published
-            return self.published
+            return {**self.published, "fence_token": self.publication_fence}
 
         return SimpleNamespace(head=self.head, sql_head=self.sql, workspace=workspace, materialize=lambda: None,
                                current_parent=parent, load_candidate=load, capture_public_rows=rows,
@@ -172,6 +176,17 @@ class CommunityExchangeTest(unittest.TestCase):
         self.assertEqual((self.loads, self.publications), (2, 0))
         with self.assertRaisesRegex(ValueError, "candidate is not available"):
             self.worker.exchange("community-submit", earlier["stage_job_id"], self.handoff)
+
+    def test_receipt_fence_is_checked_outside_the_public_authority_body(self):
+        self.stage()
+        client.reconcile_community(self.controller)
+        self.observed_fence = self.publication_fence + 1
+        with self.assertRaisesRegex(owner.Blocked, "candidate_serving_fence_changed"):
+            self.worker.run(self.now, schedule=False)
+        self.assertEqual(self.publications, 1)
+        self.observed_fence = self.publication_fence
+        self.assertEqual(self.worker.run(self.now, schedule=False)["state"], "live_verified")
+        self.assertEqual(self.publications, 1)
 
 
 if __name__ == "__main__":

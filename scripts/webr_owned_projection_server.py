@@ -274,7 +274,7 @@ class Native:
             raise Hold("candidate_projection_changed")
         return raw, loaded
 
-    def current_parent(self, generation):
+    def current_parent(self, generation, *, expected_fence=None):
         script = self.workspace / "read-parent.py"
         save(script, b'''import json
 from pathlib import Path
@@ -286,12 +286,16 @@ from webr_community_generation_publisher import Client, Endpoint, Publisher, END
 runtime = Path(sys.argv[2])
 endpoints = [Endpoint(name, runtime / "endpoints" / f"{name}.xml") for name in ENDPOINT_NAMES]
 publisher = Publisher(Client(Path(sys.argv[3]), endpoints), endpoints)
-print(json.dumps(publisher.latest_state().authority()))
+current = publisher.latest_state()
+print(json.dumps({"authority": current.authority(), "fence_token": current.fence_token}))
 ''', owner=RUNNER)
-        authority = json.loads(self.execute(script, [str(self.sql), str(self.runtime), self.client],
-                                            "read_candidate_parent", 36))
+        readback = json.loads(self.execute(script, [str(self.sql), str(self.runtime), self.client],
+                                           "read_candidate_parent", 36))
+        authority = readback["authority"]
         if authority["generation"] != generation:
             raise Hold("candidate_parent_changed")
+        if expected_fence is not None and readback["fence_token"] != expected_fence:
+            raise Hold("candidate_serving_fence_changed")
         return authority
 
     def capture_public_rows(self, generation):
