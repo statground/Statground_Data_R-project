@@ -1,22 +1,26 @@
 """Discover Dot's R Community review requests and run the owner review worker."""
 
 import argparse
+from contextlib import closing
 from datetime import date, datetime
 import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zoneinfo import ZoneInfo
 
 from community_workshop_editions import EDITION_DIRECTORY, WORKSHOP_ID, committed_workshop_editions, workshop_edition_ids
-from owned_publication import Blocked, Jobs, REQUEST_SCHEMA, canonical, digest, private_path, strict_json, verify_receipt
+from owned_publication import (Blocked, Jobs, REQUEST_SCHEMA, canonical, digest, private_path, signed_receipt,
+                               strict_json, verify_receipt)
 from owned_publication_workers import (Worker, command, community_review_inputs, exact_repo,
                                        exact_repo_origin, git, source_file, verify_community)
 from qualify_webr_community_locales import receipt_artifact
-from workshop_edition_readback import CHECKS as WORKSHOP_CHECKS, TESTGO, recheck_workshop_testgo_generation
+from workshop_edition_readback import (CHECKS as WORKSHOP_CHECKS, TESTGO, current_workshop_testgo_generation,
+                                       recheck_workshop_testgo_generation)
 
 
 REPOSITORY = "statground/web-r_contents"
@@ -99,7 +103,7 @@ def latest_testgo_selection(repo, base):
     paths = git(repo, "ls-tree", "-r", "--name-only", "-z", base, "--", "r-community/queue/")
     selections = sorted(path for path in paths.decode("utf-8").split("\0") if SELECTION.fullmatch(path))
     if not selections:
-        raise Blocked("community_testgo_selection_missing")
+        return None
     return selections[-1], source_file(repo, base, selections[-1])
 
 
@@ -134,7 +138,164 @@ def verify_workshop_readback_receipt(artifact, readback, ids, editions):
     recheck_workshop_testgo_generation(readback)
 
 
-def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root):
+def signed_testgo_receipts(state, key):
+    try:
+        database = private_path(state / "jobs.sqlite3")
+    except FileNotFoundError:
+        return []
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=8)) as db:
+            rows = db.execute(
+                "SELECT k.key, j.id, j.receipt FROM request_keys AS k "
+                "JOIN jobs AS j ON k.job_id = j.id "
+                "WHERE k.key GLOB 'community:testgo:*' AND j.state = 'test_verified' "
+                "ORDER BY j.updated_at DESC, j.id"
+            ).fetchall()
+    except sqlite3.Error:
+        raise Blocked("community_testgo_receipt_lookup") from None
+    receipts = []
+    for binding, job_id, raw in rows:
+        receipt = verify_receipt(key, strict_json(raw))
+        request = receipt["request"]
+        readback = receipt["evidence"]["test_readback"]
+        if (receipt["job_id"] != job_id or receipt["stage"] != "test_verified"
+                or (request["app"], request["job_type"], request["target_environment"], request["repository"])
+                != ("webr", "community.review", "testgo", REPOSITORY)
+                or binding != "community:testgo:" + request["commit_sha"]
+                or readback["scope"] != "live-test" or not re.fullmatch(r"[a-f0-9]{64}", readback["generation"])):
+            raise Blocked("community_testgo_saved_receipt")
+        receipts.append(receipt)
+    return receipts
+
+
+def current_testgo_authority(repo, tools_commit):
+    with TemporaryDirectory() as temp:
+        scratch = Path(temp)
+        (scratch / "inventory.py").write_bytes(source_file(repo, tools_commit, "r-community/tools/inventory.py"))
+        script = (
+            "from inventory import authority, request\n"
+            "body, headers = request('/blank/ajax_board/get_article_list/', "
+            "{'tag': 'rcommunity', 'page': 1, 'page_size': 1})\n"
+            "if body.get('pending') or body.get('partial') or not body.get('list'):\n"
+            "    raise ValueError('R Community list unavailable')\n"
+            "print(authority(headers))\n"
+        )
+        try:
+            generation = command([sys.executable, "-EsB", "-c", script], cwd=scratch, timeout=35).decode().strip()
+        except Blocked:
+            raise Blocked("community_testgo_current_authority") from None
+    if not re.fullmatch(r"[a-f0-9]{64}", generation):
+        raise Blocked("community_testgo_current_authority")
+    return generation
+
+
+def verify_saved_testgo(repo, archive_root, request, receipt, artifact, *, authority=None,
+                        tools_commit=None, overlay=None):
+    approval = {"repository_path": str(repo), "archive_root": str(archive_root),
+                "tools_commit": tools_commit or artifact.manifest["runtime"]["controller_commit"]}
+    readback = verify_community(request, approval, artifact)
+    expected = receipt["evidence"]["test_readback"]
+    if authority is not None:
+        expected = {**expected, "generation": authority}
+    if overlay is not None:
+        expected = {**expected, "workshop_editorial_generation": overlay}
+    if {**readback, "scope": "live-test"} != expected:
+        raise Blocked("community_testgo_previous_readback_changed")
+    return readback
+
+
+def readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority, tools_commit, *,
+                           future_tools=None, overlay=None):
+    evidence = receipt["evidence"]
+    previous = evidence["test_readback"]
+    if previous["scope"] != "live-test":
+        raise Blocked("community_testgo_saved_receipt")
+    if previous["generation"] == authority and previous.get("workshop_editorial_generation") == overlay:
+        return True
+
+    if future_tools and artifact.manifest["runtime"]["controller_commit"] == future_tools[1]:
+        tools_commit = future_tools[1]
+    directory = state / "readbacks-by-authority"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private_path(directory, directory=True)
+    generations = f"{authority}-{overlay}" if overlay else authority
+    checkpoint = directory / f"{receipt['job_id']}-{generations}-{tools_commit}.json"
+    updated = {**previous, "generation": authority}
+    if overlay is not None:
+        updated["workshop_editorial_generation"] = overlay
+    expected = {**evidence, "test_readback": updated,
+                "readback_tools_commit": tools_commit}
+    try:
+        raw = private_path(checkpoint).read_bytes()
+    except FileNotFoundError:
+        verify_saved_testgo(repo, archive_root, receipt["request"], receipt, artifact,
+                            authority=authority, tools_commit=tools_commit, overlay=overlay)
+        record = signed_receipt(key, receipt, "test_verified", expected)
+        with NamedTemporaryFile(dir=directory) as temporary:
+            temporary.write(canonical(record))
+            temporary.flush()
+            record_path = Path(temporary.name)
+            # Link the completed receipt without replacing an existing one.
+            try:
+                os.link(record_path, checkpoint)
+            except FileExistsError:
+                pass
+        return False
+    cached = verify_receipt(key, strict_json(raw))
+    if (cached["job_id"], cached["stage"], cached["request"], cached["evidence"]) != (
+            receipt["job_id"], "test_verified", receipt["request"], expected):
+        raise Blocked("community_testgo_saved_receipt_changed")
+    return True
+
+
+def check_active_testgo(repo, tools_commit, state, key, archive_root, *, reuse_signed=False, future_tools=None):
+    receipts = signed_testgo_receipts(state, key)
+    if not receipts:
+        return False
+    authority = current_testgo_authority(repo, tools_commit)
+    checked = set()
+    workshop_overlay = None
+    for receipt in receipts:
+        request = receipt["request"]
+        readback = receipt["evidence"]["test_readback"]
+        workshop_edition = bool(readback.get("workshop_edition_sha256"))
+        selection = (tuple(request["content_ids"]), workshop_edition)
+        if selection in checked or (not reuse_signed and receipt["evidence"]["test_readback"]["generation"] != authority):
+            continue
+        job_id = receipt["job_id"]
+        current, artifact = receipt_artifact(state, key, job_id, {"test_verified"})
+        if current != receipt:
+            raise Blocked("community_testgo_saved_receipt_changed")
+        exact_repo(repo, REPOSITORY, request["commit_sha"])
+        reused = False
+        if reuse_signed:
+            if workshop_edition and workshop_overlay is None:
+                workshop_authority, workshop_overlay = current_workshop_testgo_generation()
+                if workshop_authority != authority:
+                    raise Blocked("workshop_edition_testgo_authority_changed")
+            reused = readback_for_authority(repo, state, key, archive_root, receipt, artifact, authority,
+                                            tools_commit, future_tools=future_tools,
+                                            overlay=workshop_overlay if workshop_edition else None)
+        else:
+            verify_saved_testgo(repo, archive_root, request, receipt, artifact)
+        print(json.dumps({"state": "test_verified", "source_commit": request["commit_sha"],
+                          "job_id": job_id, "created": False, "reused": reused,
+                          "community_authority": authority}))
+        checked.add(selection)
+    return bool(checked)
+
+
+def selection_verifier(repo, revision, tools_commit, future_tools):
+    if future_tools:
+        cutoff, verifier = future_tools
+        after_cutoff = git(repo, "rev-list", "-1", "--ancestry-path", f"{cutoff}..{revision}").decode().strip()
+        if after_cutoff == revision:
+            return verifier
+    return tools_commit
+
+
+def record_testgo(repo, base, tools_commit, selection_path, selection, state, key, archive_root, *,
+                  reuse_signed=False, future_tools=None):
     proof = selection["owner_review"]
     review, artifact = receipt_artifact(state, key, proof["job_id"], {"validated", "test_verified"})
     reviewed = review["request"]
@@ -174,14 +335,23 @@ def record_testgo(repo, base, tools_commit, selection_path, selection, state, ke
     request = {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": "community.review",
                "target_environment": "testgo", "run_key": reviewed["run_key"], "repository": REPOSITORY,
                "commit_sha": revision, "content_ids": ids, "idempotency_key": "community:testgo:" + revision}
-    approval = {**request, "repository_path": str(repo), "tools_commit": tools_commit,
+    verifier = selection_verifier(repo, revision, tools_commit, future_tools)
+    approval = {**request, "repository_path": str(repo), "tools_commit": verifier,
                 "selection_path": selection_path, "selection_commit": revision, "archive_root": str(archive_root)}
     jobs = Jobs(state)
     job, created = jobs.submit(request)
     if job["state"] == "test_verified":
         receipt, verified_artifact = receipt_artifact(state, key, job["job_id"], {"test_verified"})
         readback = receipt["evidence"]["test_readback"]
-        if edition_ids:
+        if reuse_signed:
+            if edition_ids:
+                authority, overlay = current_workshop_testgo_generation()
+            else:
+                authority, overlay = current_testgo_authority(repo, tools_commit), None
+            readback_for_authority(repo, state, key, archive_root, receipt, verified_artifact, authority,
+                                   tools_commit, future_tools=future_tools, overlay=overlay)
+            readback = {**readback, "generation": authority}
+        elif edition_ids:
             verify_workshop_readback_receipt(verified_artifact, readback, ids, editions)
         else:
             signed_approval = {**approval, "tools_commit": verified_artifact.manifest["runtime"]["controller_commit"]}
@@ -207,20 +377,38 @@ def run(options):
     if not SHA.fullmatch(options.tools_commit):
         raise Blocked("community_review_config")
     if options.testgo_readback:
+        reuse_signed = getattr(options, "reuse_signed_testgo", False)
+        future_tools = getattr(options, "future_testgo_tools", None)
         base = remote_revisions(options.repo)[MAIN]
         fetch(options.repo, MAIN, base)
         exact_repo(options.repo, REPOSITORY, options.tools_commit)
-        path, body = latest_testgo_selection(options.repo, base)
-        selection = strict_json(body)
-        if "owner_review" not in selection:
-            return check_testgo(options.repo, base, options.tools_commit, path, body)
-        if options.archive_root is None:
+        if future_tools:
+            cutoff, verifier = future_tools
+            if not reuse_signed or not all(SHA.fullmatch(value) for value in future_tools):
+                raise Blocked("community_review_config")
+            git(options.repo, "merge-base", "--is-ancestor", cutoff, base)
+            exact_repo(options.repo, REPOSITORY, verifier)
+        registered = latest_testgo_selection(options.repo, base)
+        selection = strict_json(registered[1]) if registered else {}
+        if (reuse_signed or "owner_review" in selection) and options.archive_root is None:
             raise Blocked("community_testgo_archive_root_missing")
-        key = private_path(options.receipt_key).read_bytes()
-        if len(key) != 32:
-            raise Blocked("community_review_config")
-        return record_testgo(options.repo, base, options.tools_commit, path, selection,
-                             options.state, key, options.archive_root)
+        if options.archive_root is not None:
+            key = private_path(options.receipt_key).read_bytes()
+            if len(key) != 32:
+                raise Blocked("community_review_config")
+            if "owner_review" in selection:
+                return record_testgo(options.repo, base, options.tools_commit, registered[0], selection,
+                                     options.state, key, options.archive_root,
+                                     reuse_signed=reuse_signed, future_tools=future_tools)
+            if check_active_testgo(options.repo, options.tools_commit, options.state, key, options.archive_root,
+                                   reuse_signed=reuse_signed, future_tools=future_tools):
+                return 0
+        if reuse_signed:
+            print(json.dumps({"state": "waiting_for_signed_selection", "source_commit": base}))
+            return 0
+        if not registered:
+            raise Blocked("community_testgo_selection_missing")
+        return check_testgo(options.repo, base, options.tools_commit, *registered)
 
     key = private_path(options.receipt_key).read_bytes()
     if len(key) != 32:
@@ -280,6 +468,10 @@ def main():
     parser.add_argument("--receipt-key", required=True, type=Path)
     parser.add_argument("--tools-commit", required=True)
     parser.add_argument("--testgo-readback", action="store_true")
+    parser.add_argument("--archive-root", type=Path)
+    parser.add_argument("--reuse-signed-testgo", action="store_true")
+    parser.add_argument("--future-testgo-tools", nargs=2, metavar=("MAIN_CUTOFF", "VERIFIER_COMMIT"),
+                        help="use an approved verifier for selections introduced after this main commit")
     parser.add_argument("--archive-root", type=Path)
     options = parser.parse_args()
     try:

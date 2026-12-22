@@ -209,6 +209,15 @@ class CommunityReviewTest(unittest.TestCase):
                 overlay = "d" * 64
                 with self.assertRaisesRegex(Blocked, "authority_changed"):
                     record_testgo(*args)
+                probe.reset_mock()
+                self.assertEqual(record_testgo(*args, reuse_signed=True), 0)
+                self.assertEqual(probe.call_count, 1 + 23 * 3 + 2)
+                probe.reset_mock()
+                self.assertEqual(record_testgo(*args, reuse_signed=True), 0)
+                probe.assert_called_once()
+                self.assertEqual(jobs.submit(test_request), (test_job, False))
+                self.assertEqual(receipt_artifact(state, key, test_job["job_id"], {"test_verified"})[0],
+                                 test_receipt)
 
             write_owner_only(state / "receipt.key", key)
             inbox = root / "receiver"

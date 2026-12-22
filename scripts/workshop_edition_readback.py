@@ -107,9 +107,13 @@ def require_public_workshop_readers(parent):
             raise Blocked("workshop_edition_public_reader_not_qualified")
 
 
-def recheck_workshop_testgo_generation(readback):
+def current_workshop_testgo_generation():
     headers, _ = checked_response("/workshop/ajax_list/?lang=ko", monotonic() + 10)
-    if test_generation(headers) != (readback.get("generation"), readback.get("workshop_editorial_generation")):
+    return test_generation(headers)
+
+
+def recheck_workshop_testgo_generation(readback):
+    if current_workshop_testgo_generation() != (readback.get("generation"), readback.get("workshop_editorial_generation")):
         raise Blocked("workshop_edition_testgo_authority_changed")
 
 
