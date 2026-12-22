@@ -11,7 +11,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 EDITORIAL_PUBLICATION_TAG = "refs/tags/webr-community-publish-bnlearn-user2027-20261213-once"
-WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-c351105-canonical-checkout-20261222-once"
+WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-c351105-readers-restored-20261222-once"
 PUBLICATION_ADMISSION_CONDITION = (
     "always() && !cancelled() && github.run_attempt == '1' && "
     "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
