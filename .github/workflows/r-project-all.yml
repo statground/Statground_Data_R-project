@@ -1281,8 +1281,9 @@ jobs:
   community-publication:
     name: Publish exact Web-R community generation
     needs: [collect, cdn-export]
+    # Quiesce the shared writer while the owner scheduler takes over.
     if: >-
-      always() && !cancelled() && github.run_attempt == '1' &&
+      false && (always() && !cancelled() && github.run_attempt == '1' &&
       ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'push' && github.actor == 'statground' &&
       (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') ||
@@ -1290,7 +1291,7 @@ jobs:
       github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-intent-reconciled-20261222-once' ||
       github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) &&
       ((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') ||
-      ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))
+      ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success')))
     concurrency:
       group: r-project-publication
       cancel-in-progress: false
