@@ -23,6 +23,7 @@ from webr_owned_projection_protocol import (
 
 ROOT = Path("/var/lib/webr-owned-notebook-projection")
 SETTINGS = Path("/etc/webr-owned-notebook-projection.json")
+OWNER_INPUTS = Path("/var/lib/webr-community-publication-inputs")
 REQUESTER = 1000
 RUNNER = (994, 971)
 SQL_DIR = "docker-compose/50005_Clickhouse_Statground"
@@ -200,12 +201,24 @@ class Native:
             sys.path.pop(0)
 
     def materialize(self):
-        if self.runtime.exists():
-            return
-        self.execute(self.source / "scripts/materialize_community_publication_runtime.py",
-                     ["--runtime-dir", str(self.runtime), "--runner-temp", str(self.workspace),
-                      "--owner-input-dir", "/var/lib/webr-community-publication-inputs",
-                      "--source-sha", self.head, "--sql-sha", self.sql_head], "materialize", 30)
+        program = self.source / "scripts/materialize_community_publication_runtime.py"
+        binding = self.workspace / "owner-input-binding.json"
+        manifest = OWNER_INPUTS / "manifest.json"
+        original = sha(read_bounded(manifest, MAX_HANDOFF, RUNNER[0]))
+        arguments = ["--native-owner", "--owner-input-dir", str(OWNER_INPUTS),
+                     "--source-sha", self.head, "--sql-sha", self.sql_head]
+        existing = self.runtime.is_dir()
+        if existing:
+            if not binding.is_file() or json.loads(read_bounded(binding, MAX_HANDOFF, 0)) != original:
+                raise Hold("notebook_owner_inputs_changed")
+            arguments.append("--validate-inputs")
+        else:
+            arguments.extend(("--runtime-dir", str(self.runtime), "--runner-temp", str(self.workspace)))
+        self.execute(program, arguments, "notebook_owner_inputs", 30)
+        if sha(read_bounded(manifest, MAX_HANDOFF, RUNNER[0])) != original:
+            raise Hold("notebook_owner_inputs_changed")
+        if not existing:
+            save(binding, canonical(original))
 
     def now(self):
         value = command(["/usr/sbin/runuser", "-u", "webr-community-runner", "--", self.client,
@@ -287,12 +300,15 @@ print(json.dumps(publisher.latest_state().authority()))
         note(article, "candidate_loaded", generation=receipt["generation"],
              loader_receipt_sha256=sha((output / "loader-receipt.json").read_bytes()), parent_authority=parent)
 
-    def publish(self, article, handoff):
+    def publish(self, article, handoff, selected_parent):
         generation = handoff["generation"]
         stored = read_bounded(self.workspace / "loader-receipt.json", MAX_HANDOFF, 0)
         receipt = json.loads(stored)
         if receipt["generation"] != generation or sha(stored) != handoff["loader_receipt_sha256"]:
             raise Hold("loader_receipt_changed")
+        parent = self.current_parent(receipt["previous_generation"])
+        if parent != selected_parent:
+            raise Hold("candidate_parent_changed")
         base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + handoff["cdn_commit"]
         address = base + "/community/ko/generation-proof.json"
         with urlopen(address, timeout=20) as response:
@@ -324,7 +340,8 @@ print(json.dumps(publisher.latest_state().authority()))
         ).encode(), owner=RUNNER)
         self.pressure()
         note(article, "publishing", generation=generation, cdn_commit=handoff["cdn_commit"])
-        raw = self.execute(launcher, ["publish", *common, "--reader-timeout-seconds", "90"],
+        raw = self.execute(launcher, ["publish", *common, "--reader-timeout-seconds", "90",
+                                      "--expected-parent-authority-sha256", sha(canonical(parent))],
                            "native_publish", 850)
         result = json.loads(raw.splitlines()[-1])
         if (result["status"] not in {"released", "already_released"} or result["generation"] != generation
@@ -369,7 +386,7 @@ def run_request(request):
         native.pressure()
         native.materialize()
         if request["operation"] == "publish":
-            native.publish(article, request["handoff"])
+            native.publish(article, request["handoff"], state["parent_authority"])
         else:
             receipt = work / "loader-receipt.json"
             loaded = json.loads(read_bounded(receipt, MAX_HANDOFF, 0)) if receipt.exists() else native.load(article)

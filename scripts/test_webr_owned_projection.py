@@ -163,8 +163,9 @@ class ProjectionTest(unittest.TestCase):
                 state.update(state=phase, article_sha256=protocol.sha(protocol.canonical(article)), **evidence)
             def loaded_article(article, receipt):
                 note(article, "candidate_loaded", generation=receipt["generation"],
-                     loader_receipt_sha256="6" * 64)
-            def native_publication(article, handoff):
+                     loader_receipt_sha256="6" * 64, parent_authority={"generation": "parent"})
+            def native_publication(article, handoff, parent):
+                self.assertEqual(parent, {"generation": "parent"})
                 note(article, "released", generation=handoff["generation"])
                 raise OSError("interrupted ephemeral-file cleanup")
             native = SimpleNamespace(pressure=lambda: None, materialize=lambda: None,
@@ -195,6 +196,7 @@ class ProjectionTest(unittest.TestCase):
     def test_native_publish_failure_reports_only_allowed_stage_and_keeps_job_held(self):
         generation = "2026-12-16 01:00:00.123456"
         previous = {"state": "candidate_loaded", "generation": generation,
+                    "parent_authority": {"generation": "parent"},
                     "article_sha256": protocol.sha(protocol.canonical(self.article))}
         stage = {"schema": "webr.community.publish-stage.v1", "stage": "candidate_stage",
                  "returned": False, "endpoint": "private endpoint details"}
@@ -206,7 +208,7 @@ class ProjectionTest(unittest.TestCase):
         def note(article, state, **evidence):
             previous.update(state=state, **evidence)
 
-        def native_publish(article, _handoff):
+        def native_publish(article, _handoff, _parent):
             note(article, "publishing", generation=generation)
             server.command(["publisher"], "native_publish", 5)
 
@@ -236,6 +238,45 @@ class ProjectionTest(unittest.TestCase):
             "last_stage": "candidate_stage", "last_failed_stage": "candidate_stage",
             "reason": "receipt_validation", "reader_ordinal": 1,
         })
+
+    def test_native_inputs_are_source_qualified_before_using_a_staged_runtime(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = root / "owner"
+            owner.mkdir()
+            manifest = owner / "manifest.json"
+            manifest.write_bytes(b"initial-owner-manifest")
+            native = object.__new__(server.Native)
+            native.source = root
+            native.workspace = root
+            native.runtime = root / "runtime"
+            native.head = "1" * 40
+            native.sql_head = "2" * 40
+            with (patch.object(server, "OWNER_INPUTS", owner),
+                  patch.object(server, "read_bounded", side_effect=lambda path, *args: path.read_bytes()),
+                  patch.object(native, "execute") as execute):
+                native.materialize()
+                native.runtime.mkdir()
+                native.materialize()
+                self.assertIn("--native-owner", execute.call_args_list[0].args[1])
+                self.assertIn("--validate-inputs", execute.call_args_list[1].args[1])
+                manifest.write_bytes(b"new-owner-manifest")
+                with self.assertRaisesRegex(server.Hold, "notebook_owner_inputs_changed"):
+                    native.materialize()
+                self.assertEqual(execute.call_count, 2)
+
+    def test_publish_holds_when_the_loaded_candidate_parent_has_changed(self):
+        generation = "2026-12-16 01:00:00.123456"
+        receipt = protocol.canonical({"generation": generation, "previous_generation": "parent"})
+        handoff = {"generation": generation, "loader_receipt_sha256": protocol.sha(receipt)}
+        native = object.__new__(server.Native)
+        native.workspace = Path("/unused")
+        with (patch.object(server, "read_bounded", return_value=receipt),
+              patch.object(native, "current_parent", return_value={"generation": "parent", "revision": 2}),
+              patch.object(server, "urlopen") as cdn):
+            with self.assertRaisesRegex(server.Hold, "candidate_parent_changed"):
+                native.publish(self.article, handoff, {"generation": "parent", "revision": 1})
+            cdn.assert_not_called()
 
     def test_reader_proofs_hash_the_source_document_on_every_host(self):
         item = {field: {} for field in protocol.NOTEBOOK_FIELDS}
