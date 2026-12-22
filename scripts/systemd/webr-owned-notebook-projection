@@ -1,0 +1,10 @@
+#!/bin/sh
+exec /usr/bin/python3 -I -B -c '
+import runpy
+import sys
+
+source = "/usr/local/libexec/webr-owned-notebook-projection"
+sys.path.insert(0, source)
+sys.argv[0] = source + "/webr_owned_projection_server.py"
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "$@"
