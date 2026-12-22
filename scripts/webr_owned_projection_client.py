@@ -18,6 +18,7 @@ from webr_owned_projection_protocol import (COMMUNITY_EXPORT_FILES, GENERATION, 
 
 REMOTE = ("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
           "-oConnectTimeout=7", "lv999@192.168.0.15", "/usr/local/bin/webr-owned-notebook-projection")
+COMMUNITY_REMOTE = (*REMOTE[:-1], "/usr/local/bin/webr-owned-community")
 CDN_REPO = "git@github.com:statground/web-r_CDN2_community.git"
 FILES = COMMUNITY_EXPORT_FILES
 
@@ -34,7 +35,8 @@ def run(argv, phase, *, data=None, timeout=45, env=None):
 
 
 def remote(action, job_id=None, data=None):
-    args = (*REMOTE, action) if job_id is None else (*REMOTE, action, job_id)
+    remote_command = COMMUNITY_REMOTE if action.startswith("community-") else REMOTE
+    args = (*remote_command, action) if job_id is None else (*remote_command, action, job_id)
     raw = run(args, "owner_exchange_" + action, data=data, timeout=45)
     if len(raw) > (64 << 20 if action in {"export", "community-export"} else MAX_HANDOFF):
         raise ValueError("projection exchange response size differs")

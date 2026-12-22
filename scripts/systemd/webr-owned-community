@@ -1,0 +1,14 @@
+#!/bin/sh
+exec /usr/bin/python3 -I -B -c '
+import runpy
+import sys
+
+if len(sys.argv) < 2 or sys.argv[1] not in {
+    "community-tick", "community-drain", "community-status", "community-export", "community-submit"
+}:
+    raise SystemExit("Community projection action required")
+source = "/usr/local/libexec/webr-owned-community"
+sys.path.insert(0, source)
+sys.argv[0] = source + "/webr_owned_projection_server.py"
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "$@"

@@ -7,4 +7,4 @@ ConditionPathExists=/var/lib/webr-owned-notebook-projection/community-schedule/r
 Type=oneshot
 UMask=0077
 TimeoutStartSec=20min
-ExecStart=/usr/local/bin/webr-owned-notebook-projection community-tick
+ExecStart=/usr/local/bin/webr-owned-community community-tick

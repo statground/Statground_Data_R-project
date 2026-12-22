@@ -30,6 +30,15 @@ class ProjectionTest(unittest.TestCase):
                         "document_sha256": "e" * 64, "rendered_sha256": "f" * 64,
                         "published_at": "2026-12-16T09:30:00+09:00"}
 
+    def test_community_and_notebook_use_separate_owner_launchers(self):
+        with patch.object(client, "run", return_value=b"{}") as run:
+            client.remote("community-status")
+            client.remote("status", self.article["job_id"])
+        self.assertEqual(run.call_args_list[0].args[0], (*client.COMMUNITY_REMOTE, "community-status"))
+        self.assertEqual(run.call_args_list[1].args[0], (*client.REMOTE, "status", self.article["job_id"]))
+        self.assertEqual(client.COMMUNITY_REMOTE[:-1], client.REMOTE[:-1])
+        self.assertNotEqual(client.COMMUNITY_REMOTE[-1], client.REMOTE[-1])
+
     def test_regular_cdn_export_consumes_only_the_signed_stage_files(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
