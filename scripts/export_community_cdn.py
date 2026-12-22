@@ -174,8 +174,11 @@ def main() -> int:
         except (OSError, ValueError, TypeError, KeyError):
             raise SystemExit("Community editorial handoff is unavailable or invalid") from None
     expected_candidates = editorial_result.get("editorial_packet_candidate_sha256", {})
-    if args.workshop_editions_only and set(expected_candidates) != {"workshop-editions"}:
-        raise SystemExit("Workshop-only export requires the signed Workshop edition selection")
+    if args.workshop_editions_only:
+        if set(expected_candidates) != {"workshop-editions"}:
+            raise SystemExit("Workshop-only export requires the signed Workshop edition selection")
+        if candidate_receipt.get("preserved_parent_authority") != authority_hash:
+            raise SystemExit("Workshop-only export requires a certified copy of the current Community parent")
 
     try:
         if generation:

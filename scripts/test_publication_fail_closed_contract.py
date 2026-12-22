@@ -246,9 +246,17 @@ class PublicationFailClosedContractTest(unittest.TestCase):
             self.assertIn("token: " + expression, checkout)
             self.assertIn("persist-credentials: false", checkout)
             self.assertIn(f"ref: {pin}", checkout)
+        scoped = job.split("- name: Checkout the certified Workshop-only snapshot loader", 1)[1].split(
+            "\n      - name:", 1)[0]
+        self.assertIn("github.ref == 'refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once'", scoped)
+        self.assertIn("repository: statground/Statground_SQL", scoped)
+        self.assertIn("ref: ${{ env.WORKSHOP_SQL_LOADER_COMMIT_SHA }}", scoped)
+        self.assertIn("token: " + expression, scoped)
+        self.assertIn("persist-credentials: false", scoped)
+        self.assertIn('git -C statground-sql-workshop rev-parse HEAD)" = "$WORKSHOP_SQL_LOADER_COMMIT_SHA"', job)
         # No publisher client, token bundle or collection setting can receive
         # this checkout-only credential, and no broader GitHub token is used.
-        self.assertEqual(MAIN_WORKFLOW.count(expression), 2)
+        self.assertEqual(MAIN_WORKFLOW.count(expression), 3)
         self.assertEqual(BOOTSTRAP_WORKFLOW.count(expression), 1)
         self.assertNotIn("secrets.GITHUB_TOKEN", validation)
 

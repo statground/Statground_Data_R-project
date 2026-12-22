@@ -10,9 +10,9 @@ from qualify_webr_workshop_editions import KIND
 from webr_community_publication_fallback import WORKSHOP_EDITION_PARENT
 
 HANDOFF = Path(
-    "/var/lib/webr-community-editorial-verification/user2004-b1b473d1/editorial-handoff.json"
+    "/var/lib/webr-community-editorial-verification/user2004-f7b745bd/editorial-handoff.json"
 )
-TRANSFER = "aa5295196a95bda1496581ac1943ca8c2fa24759f2f527953ec8333c73dc30bf"
+TRANSFER = "316ca3cbf34dd86032add9bd91e2efeec46689b76c04f6493d519cb369cbb780"
 KEY = "62628a028e5fbea233ba3ff281fb7a5a8beeb79da50f896651409279fe0689ba"
 EVENT = "rconf-user-2004"
 
@@ -39,6 +39,7 @@ def main():
     if set(editions) != {EVENT}:
         raise Blocked("workshop_edition_protected_identity")
     if args.receipt is None:
+        item.verify_testgo()
         print(HANDOFF)
         return
     from workshop_edition_readback import verify_workshop_editions_published

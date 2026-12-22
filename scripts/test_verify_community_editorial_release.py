@@ -327,7 +327,18 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertIn('"previous_generation"', steps[loaded]["run"])
         export_script = steps[exported]["run"]
         self.assertIn('--locale-parent "$parent"', export_script)
-        tag = "refs/tags/webr-community-publish-user2004-editions-20261222-once"
+        tag = "refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once"
+        checkout = steps[names.index("Checkout the certified Workshop-only snapshot loader")]
+        self.assertEqual(checkout["if"],
+                         f"steps.publication_admission.outputs.publish == 'true' && github.ref == '{tag}'")
+        self.assertEqual(checkout["with"]["ref"], "${{ env.WORKSHOP_SQL_LOADER_COMMIT_SHA }}")
+        self.assertEqual(job["env"]["STATGROUND_SQL_COMMIT_SHA"], "bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c")
+        load_script = steps[loaded]["run"]
+        tag_guard = f'if [[ "$GITHUB_REF" == "{tag}" ]]; then'
+        self.assertLess(load_script.index(tag_guard), load_script.index('parent_args=(--preserve-parent'))
+        self.assertLess(load_script.index('python -B scripts/webr_workshop_edition_release.py'),
+                        load_script.index('parent_args=(--preserve-parent'))
+        self.assertEqual(load_script.count('"${parent_args[@]}"'), 2)
         workshop_branch = (
             f'if [[ "$GITHUB_REF" == "{tag}" ]]; then\n'
             '  handoff="$(python -B scripts/webr_workshop_edition_release.py)"\n'

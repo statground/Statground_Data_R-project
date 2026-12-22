@@ -11,7 +11,7 @@ import yaml
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 EDITORIAL_PUBLICATION_TAG = "refs/tags/webr-community-publish-bnlearn-user2027-20261213-once"
-WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-20261222-once"
+WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once"
 PUBLICATION_ADMISSION_CONDITION = (
     "always() && !cancelled() && github.run_attempt == '1' && "
     "((github.event_name == 'schedule' && github.ref == 'refs/heads/main') || "
@@ -236,6 +236,9 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
         self.assertTrue(evaluate(admission, "publication", 100, **workshop))
         self.assertFalse(evaluate(admission, "publication", 100, **{**workshop, "github.run_attempt": "2"}))
         self.assertFalse(evaluate(admission, "cdn", 100, **workshop))
+        self.assertFalse(evaluate(admission, "publication", 100, **{
+            **workshop, "github.ref": "refs/tags/webr-community-publish-user2004-editions-20261222-once",
+        }))
         for override in (
             {"github.actor": "other"}, {"github.run_attempt": "2"}, {"cancelled": True},
             {"github.ref": "refs/tags/webr-community-publish-signed-prepare-20261212-once"},
@@ -256,6 +259,9 @@ class WorkflowTargetConcurrencyTest(unittest.TestCase):
             elif step["name"] == "Verify the published useR! 2004 editions":
                 expected += f" && github.ref == '{WORKSHOP_EDITION_TAG}'"
                 self.assertIn("webr_workshop_edition_release.py", step["run"])
+            elif step["name"] == "Checkout the certified Workshop-only snapshot loader":
+                expected += f" && github.ref == '{WORKSHOP_EDITION_TAG}'"
+                self.assertEqual(step["with"]["persist-credentials"], False)
             self.assertEqual(step.get("if"), expected, step["name"])
 
     def test_export_job_regates_its_exact_write_target_before_mutation(self):

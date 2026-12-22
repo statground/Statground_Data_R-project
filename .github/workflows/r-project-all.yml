@@ -1287,7 +1287,7 @@ jobs:
       (github.event_name == 'push' && github.actor == 'statground' &&
       (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') ||
       github.ref == 'refs/tags/webr-community-publish-bnlearn-user2027-20261213-once' ||
-      github.ref == 'refs/tags/webr-community-publish-user2004-editions-20261222-once' ||
+      github.ref == 'refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once' ||
       github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) &&
       ((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') ||
       ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))
@@ -1299,6 +1299,7 @@ jobs:
     timeout-minutes: 45
     env:
       STATGROUND_SQL_COMMIT_SHA: bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c
+      WORKSHOP_SQL_LOADER_COMMIT_SHA: f843a4ad4256734aef29e10f4e0677450008f4a3
       CLICKHOUSE_CLIENT_VERSION: 26.1.2.11
       CLICKHOUSE_CLIENT_SHA512: 10a8e6bf05ddbbfeeedbf6fae7050b84e0104962a0ab8bf324b8bd83bf779fb87c00602e3660dc462d01b91b9f53c530498be32ba652e13a01cf86fd3edc33cc
       CLICKHOUSE_COMMON_STATIC_SHA512: cdcb883b3ea3632434da3014bd8bca00a0ba1a5a50571fe14bddbf859ce31da3c43306e3bcee66185276cf8c05f4743730d2751dd6a86ac9ec6494d77f9cc0fb
@@ -1496,12 +1497,33 @@ jobs:
             GIT_TERMINAL_PROMPT=0 git -C web-r_CDN2_community fetch --depth=1 --no-tags origin "$parent_commit"
           fi
 
+      - name: Checkout the certified Workshop-only snapshot loader
+        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once'
+        uses: actions/checkout@v7
+        with:
+          repository: statground/Statground_SQL
+          ref: ${{ env.WORKSHOP_SQL_LOADER_COMMIT_SHA }}
+          path: statground-sql-workshop
+          token: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+          persist-credentials: false
+
       - name: Preflight and load exact community generation
         if: steps.publication_admission.outputs.publish == 'true'
         id: community_loader
         run: |
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
-          loader="statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_loader.py"
+          sql_dir="docker-compose/50005_Clickhouse_Statground"
+          loader="statground-sql/$sql_dir/webr_community_generation_loader.py"
+          parent_args=()
+          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once" ]]; then
+            test "$(git -C statground-sql-workshop rev-parse HEAD)" = "$WORKSHOP_SQL_LOADER_COMMIT_SHA"
+            cmp "statground-sql/$sql_dir/webr_community_generation_publisher.py" \
+                "statground-sql-workshop/$sql_dir/webr_community_generation_publisher.py"
+            python -B scripts/webr_workshop_edition_release.py > /dev/null
+            parent_authority="$(PYTHONPATH=scripts python -B -c 'from webr_community_publication_fallback import WORKSHOP_EDITION_PARENT; print(WORKSHOP_EDITION_PARENT)')"
+            loader="statground-sql-workshop/$sql_dir/webr_community_generation_loader.py"
+            parent_args=(--preserve-parent "$parent_authority")
+          fi
           endpoints=(
             --endpoint "s1r1=$COMMUNITY_RUNTIME_DIR/endpoints/s1r1.xml"
             --endpoint "s1r2=$COMMUNITY_RUNTIME_DIR/endpoints/s1r2.xml"
@@ -1511,7 +1533,7 @@ jobs:
           preflight_generation="$("$client" --config-file "$COMMUNITY_RUNTIME_DIR/endpoints/s1r1.xml" \
             --query "SELECT toString(now64(6, 'UTC')) FORMAT TSVRaw")"
           python "$loader" preflight --generation "$preflight_generation" \
-            --clickhouse-client "$client" "${endpoints[@]}" \
+            --clickhouse-client "$client" "${endpoints[@]}" "${parent_args[@]}" \
             > "$COMMUNITY_RUNTIME_DIR/loader-preflight.json"
           generation="$("$client" --config-file "$COMMUNITY_RUNTIME_DIR/endpoints/s1r1.xml" \
             --query "SELECT toString(now64(6, 'UTC')) FORMAT TSVRaw")"
@@ -1520,7 +1542,7 @@ jobs:
             exit 1
           }
           python "$loader" load --generation "$generation" \
-            --clickhouse-client "$client" "${endpoints[@]}" \
+            --clickhouse-client "$client" "${endpoints[@]}" "${parent_args[@]}" \
             --cdn-projection-output "$COMMUNITY_RUNTIME_DIR/candidate-cdn-projection.json" \
             > "$COMMUNITY_RUNTIME_DIR/loader-receipt.json"
           GENERATION="$generation" python - <<'PY'
@@ -1575,7 +1597,7 @@ jobs:
               --verify-candidate "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl"
             editorial_gate+=(--require-editorial-workshop)
           fi
-          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-20261222-once" ]]; then
+          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once" ]]; then
             handoff="$(python -B scripts/webr_workshop_edition_release.py)"
             editorial_gate+=(--editorial-handoff "$handoff" --workshop-editions-only)
           fi
@@ -1601,7 +1623,7 @@ jobs:
           hashes = re.compile(r"[0-9a-f]{64}")
           if report.get("export_deferred") or report.get("generation") != generation or report.get("generation_complete") is not True:
               raise SystemExit("community export did not complete the exact loader generation")
-          if os.environ.get("GITHUB_REF") == "refs/tags/webr-community-publish-user2004-editions-20261222-once":
+          if os.environ.get("GITHUB_REF") == "refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once":
               if (report.get("editorial_handoff_status") != "selected"
                   or report.get("workshop_edition_selected_count") != 1
                   or report.get("workshop_edition_removed_count") != 0):
@@ -1767,7 +1789,7 @@ jobs:
           PY
 
       - name: Verify the published useR! 2004 editions
-        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-20261222-once'
+        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once'
         run: >-
           python -B scripts/webr_workshop_edition_release.py
           --receipt "$COMMUNITY_RUNTIME_DIR/community-publish-receipt.json"
