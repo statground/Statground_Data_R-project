@@ -85,6 +85,25 @@ class ProjectionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             protocol.verify(protocol.signed(self.signer, "load", changed), self.public)
 
+    def test_public_projection_preserves_parent_workshop_editions(self):
+        editions = {"source_sha256": "a" * 64, "variants": {"ko": {"title": "Workshop"}}}
+        before = {"items": {"original": {"editions": editions}}}
+        changed = {"source_sha256": "b" * 64, "variants": editions["variants"]}
+        decrypt = SimpleNamespace(decrypt_workshop=lambda raw, _key, _path: json.loads(raw))
+        with TemporaryDirectory() as temp:
+            tree = Path(temp)
+            index = tree / "community/ko/workshop/index.json"
+            index.parent.mkdir(parents=True)
+            with (patch.object(client, "load_module", return_value=decrypt),
+                  patch.object(client, "run", return_value=protocol.canonical(before))):
+                index.write_bytes(protocol.canonical(before))
+                client.verify_workshop_editions_preserved(tree, "a" * 40, tree, b"fixture")
+                for workshop in ({}, {"editions": changed}):
+                    with self.subTest(workshop=workshop):
+                        index.write_bytes(protocol.canonical({"items": {"original": workshop}}))
+                        with self.assertRaisesRegex(client.Pending, "existing_workshop_editions_would_change"):
+                            client.verify_workshop_editions_preserved(tree, "a" * 40, tree, b"fixture")
+
     def test_locale_projection_uses_its_separate_approval_and_exact_test_source(self):
         slug = self.article["slug"]
         approved_path = f"publication/owned-verified/notebook-locales/{slug}.json"

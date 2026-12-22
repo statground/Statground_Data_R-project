@@ -124,6 +124,21 @@ def verify_locale_parent(locale_parent, scripts, expected_generation, expected_c
         raise Pending("locale_parent_differs_across_public_readers") from None
 
 
+def verify_workshop_editions_preserved(tree, predecessor, scripts, key):
+    path = "community/ko/workshop/index.json"
+    verifier = load_module("projection_workshop_cdn_readback", scripts / "verify_community_generation_cdn.py")
+    previous = run(("git", "-C", str(tree), "show", f"{predecessor}:{path}"), "workshop_editions_parent")
+    candidate = read_bounded(tree / path, MAX_PUBLIC_BYTES)
+    before = verifier.decrypt_workshop(previous, key, path)["items"]
+    after = verifier.decrypt_workshop(candidate, key, path)["items"]
+    if not isinstance(before, dict) or not before or not isinstance(after, dict) or not after:
+        raise ValueError("Workshop edition catalogue is incomplete")
+    before_editions = {identity: row["editions"] for identity, row in before.items() if "editions" in row}
+    after_editions = {identity: row["editions"] for identity, row in after.items() if "editions" in row}
+    if before_editions != after_editions:
+        raise Pending("existing_workshop_editions_would_change")
+
+
 def export_candidate(article, status, store, cdn, scripts, env_file, locale_parent):
     generation = status["generation"]
     note = f"community/ko/notebook/{article['slug'][:4]}/{article['slug'][5:7]}/{article['uuid']}.json"
@@ -218,14 +233,15 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
     preserve_locales = (tree / "community/locales").is_dir()
     if preserve_locales:
         verify_locale_parent(locale_parent, scripts, saved_receipt["previous_generation"], predecessor)
+    exporter = load_module("projection_cdn_export", scripts / "export_community_cdn.py")
+    key = exporter.content_secret(exporter.load_env(env_file))
+    verify_workshop_editions_preserved(tree, predecessor, scripts, key)
     if parent == predecessor:
         git(tree, "push", "origin", "HEAD:refs/heads/main", timeout=145)
         if git(cdn, "ls-remote", "origin", "refs/heads/main").split()[0] != commit:
             raise Pending("published_cdn_identity")
     base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + commit
     proof = tree / "community/ko/generation-proof.json"
-    exporter = load_module("projection_cdn_export", scripts / "export_community_cdn.py")
-    key = exporter.content_secret(exporter.load_env(env_file))
     verify = [sys.executable, "-B", str(scripts / "verify_community_generation_cdn.py"), "--base-url", base,
               "--proof", str(proof), "--workshop-root", str(tree), "--attempts", "8", "--backoff-seconds", "5"]
     for name in ("community/ko/index.json", "community/ko/workshop/index.json"):
