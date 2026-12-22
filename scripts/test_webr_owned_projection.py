@@ -15,6 +15,9 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import webr_owned_projection_protocol as protocol
 import webr_owned_projection_server as server
 import webr_owned_projection_client as client
+from export_community_cdn import go_canonical_json_bytes
+from owned_publication import Blocked, COMMUNITY_NATIVE_STAGE_JOB, signed_receipt
+from webr_community_candidate_stage import scheduled_candidate_transfer
 
 
 class ProjectionTest(unittest.TestCase):
@@ -26,6 +29,39 @@ class ProjectionTest(unittest.TestCase):
                         "artifact_sha256": "c" * 64, "manifest_sha256": "d" * 64,
                         "document_sha256": "e" * 64, "rendered_sha256": "f" * 64,
                         "published_at": "2026-12-16T09:30:00+09:00"}
+
+    def test_regular_cdn_export_consumes_only_the_signed_stage_files(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = {"generation": "2026-12-23 01:37:00.001001", "fence_token": 41}
+            parent_path = root / "locale-parent.json"
+            protocol.save(parent_path, protocol.canonical(parent))
+            parent_sha = protocol.sha(go_canonical_json_bytes(parent))
+            inputs = dict(zip(client.FILES, (b'{"loader":true}', b'{"projection":true}', b'{"public_rows":true}\n'), strict=True))
+            for name, blob in inputs.items():
+                protocol.save(root / name, blob)
+            request = {"job_type": COMMUNITY_NATIVE_STAGE_JOB, "target_environment": "production",
+                       "expected_parent_generation": parent_sha}
+            job = {"job_id": protocol.sha(protocol.canonical(request)), "state": "validated", "request": request}
+            key = b"k" * 32
+            stage = {"publication_executed": False, "parent_sha256": parent_sha, "generation": "2026-12-23 02:07:00.001001",
+                     "loader_receipt_sha256": protocol.sha(inputs[client.FILES[0]]),
+                     "artifacts": {"projection_file_sha256": protocol.sha(inputs[client.FILES[1]]),
+                                   "public_rows_sha256": protocol.sha(inputs[client.FILES[2]])}}
+            job["receipt"] = signed_receipt(key, job, "validated", stage)
+            transfer, files = scheduled_candidate_transfer(job, key, root)
+            with patch.object(client, "export_generation", return_value={"cdn_commit": "3" * 40}) as export:
+                args = (transfer, files, job["job_id"], root, root, root, root, parent_path)
+                self.assertEqual(client.export_scheduled_candidate(*args), {"cdn_commit": "3" * 40})
+                self.assertEqual(export.call_args.args[-1](), inputs)
+                self.assertEqual(export.call_args.kwargs["stage_binding"]["stage_job_id"], job["job_id"])
+                protocol.save(root / client.FILES[2], b'{"public_rows":false}\n')
+                with self.assertRaisesRegex(Blocked, "stage_artifacts_changed"):
+                    scheduled_candidate_transfer(job, key, root)
+                files[client.FILES[2]] = b'{"public_rows":false}\n'
+                with self.assertRaisesRegex(ValueError, "staged bytes differ"):
+                    client.export_scheduled_candidate(*args)
+                export.assert_called_once()
 
     def test_released_projection_does_not_block_the_next_approved_notebook(self):
         old = self.article

@@ -13,7 +13,8 @@ from urllib.request import urlopen
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from webr_owned_projection_protocol import MAX_HANDOFF, MAX_PUBLIC_BYTES, NOTEBOOK_FIELDS, canonical, read_bounded, save, sha, signed
+from webr_owned_projection_protocol import (GENERATION, HASH, MAX_HANDOFF, MAX_PUBLIC_BYTES, NOTEBOOK_FIELDS, canonical,
+                                            read_bounded, save, sha, signed)
 
 REMOTE = ("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
           "-oConnectTimeout=7", "lv999@192.168.0.15", "/usr/local/bin/webr-owned-notebook-projection")
@@ -140,8 +141,38 @@ def verify_workshop_editions_preserved(tree, predecessor, scripts, key):
 
 
 def export_candidate(article, status, store, cdn, scripts, env_file, locale_parent):
-    generation = status["generation"]
     note = f"community/ko/notebook/{article['slug'][:4]}/{article['slug'][5:7]}/{article['uuid']}.json"
+
+    def fetch():
+        bundle = remote("export", article["job_id"])
+        return {name: base64.b64decode(raw, validate=True) for name, raw in bundle.items()}
+
+    return export_generation(status, store, cdn, scripts, env_file, locale_parent, fetch,
+                             notebook=(article["uuid"], note))
+
+
+def export_scheduled_candidate(transfer, files, stage_job_id, store, cdn, scripts, env_file, locale_parent):
+    from export_community_cdn import go_canonical_json_bytes
+
+    if (transfer["stage_job_id"] != stage_job_id or not HASH.fullmatch(stage_job_id)
+            or not HASH.fullmatch(transfer["stage_receipt_sha256"]) or not GENERATION.fullmatch(transfer["generation"])):
+        raise ValueError("regular Community transfer identity differs")
+    authority = json.loads(read_bounded(locale_parent, MAX_HANDOFF, os.geteuid()))
+    if sha(go_canonical_json_bytes(authority)) != transfer["parent_sha256"]:
+        raise ValueError("regular Community parent differs")
+    if (set(files) != set(FILES) or set(transfer["file_sha256"]) != set(FILES)
+            or any(not 0 < len(files[name]) <= maximum or sha(files[name]) != transfer["file_sha256"][name]
+                   for name, maximum in zip(FILES, (MAX_HANDOFF, 16 << 20, MAX_PUBLIC_BYTES), strict=True))):
+        raise ValueError("regular Community staged bytes differ")
+    status = {"generation": transfer["generation"], "loader_receipt_sha256": transfer["file_sha256"][FILES[0]]}
+    binding = {"stage_job_id": stage_job_id, "stage_receipt_sha256": transfer["stage_receipt_sha256"]}
+    return export_generation(status, store, cdn, scripts, env_file, locale_parent, lambda: files,
+                             stage_binding=binding)
+
+
+def export_generation(status, store, cdn, scripts, env_file, locale_parent, fetch, *, notebook=None, stage_binding=None):
+    generation = status["generation"]
+    note = notebook[1] if notebook is not None else None
     transfer = store / "cdn-transfer.json"
     tree = store / "cdn"
     if git(cdn, "remote", "get-url", "origin") != CDN_REPO:
@@ -149,7 +180,7 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
     parent = git(cdn, "ls-remote", "origin", "refs/heads/main").split()[0]
     if transfer.exists():
         checkpoint = json.loads(read_bounded(transfer, MAX_HANDOFF))
-        if checkpoint["generation"] != generation:
+        if checkpoint["generation"] != generation or checkpoint.get("stage_binding") != stage_binding:
             raise ValueError("local CDN handoff generation differs")
         commit = checkpoint["cdn_commit"]
         if git(tree, "rev-parse", "HEAD") != commit:
@@ -162,15 +193,18 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
     else:
         intent = store / "cdn-intent.json"
         if not intent.is_file():
-            save(intent, canonical({"parent": parent, "generation": generation}))
+            reservation = {"parent": parent, "generation": generation}
+            if stage_binding is not None:
+                reservation["stage_binding"] = stage_binding
+            save(intent, canonical(reservation))
         expected = json.loads(read_bounded(intent, MAX_HANDOFF))
-        if expected["generation"] != generation:
+        if expected["generation"] != generation or expected.get("stage_binding") != stage_binding:
             raise ValueError("local CDN export reservation differs")
-        bundle = remote("export", article["job_id"])
+        bundle = fetch()
         if set(bundle) != set(FILES):
             raise ValueError("Community candidate payload set differs")
         for name in FILES:
-            raw = base64.b64decode(bundle[name], validate=True)
+            raw = bundle[name]
             if not 0 < len(raw) <= MAX_PUBLIC_BYTES:
                 raise ValueError("Community candidate payload size differs")
             save(store / name, raw)
@@ -178,9 +212,10 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
         receipt = json.loads(receipt_raw)
         projection = json.loads(read_bounded(store / FILES[1], 16 << 20))
         if (sha(receipt_raw) != status["loader_receipt_sha256"] or receipt["generation"] != generation
-                or projection["generation"] != generation or article["uuid"] not in projection["items"]
+                or projection["generation"] != generation
+                or (notebook is not None and notebook[0] not in projection["items"])
                 or projection["projection_sha256"] != receipt["cdn_projection_sha256"]):
-            raise ValueError("Community candidate differs from the certified Notebook")
+            raise ValueError("Community candidate differs from the protected loader evidence")
         if not tree.exists():
             git(cdn, "fetch", "--quiet", "--no-tags", "origin", "refs/heads/main", timeout=115)
             if git(cdn, "rev-parse", "FETCH_HEAD") != parent:
@@ -190,27 +225,28 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
         if tree_head != expected["parent"]:
             proof = json.loads(read_bounded(tree / "community/ko/generation-proof.json", MAX_HANDOFF))
             if (git(tree, "rev-parse", "HEAD^") != expected["parent"] or proof["generation"] != generation
-                    or not (tree / note).is_file() or git(tree, "status", "--porcelain")):
+                    or (note is not None and not (tree / note).is_file()) or git(tree, "status", "--porcelain")):
                 raise Pending("cdn_worktree_parent_changed")
             save(transfer, canonical({**expected, "cdn_commit": tree_head}))
-            return export_candidate(article, status, store, cdn, scripts, env_file, locale_parent)
+            return export_generation(status, store, cdn, scripts, env_file, locale_parent, fetch,
+                                     notebook=notebook, stage_binding=stage_binding)
         if parent != expected["parent"]:
             raise Pending("cdn_remote_changed_during_candidate")
         preserve_locales = (tree / "community/locales").is_dir()
         preserve_covers = (tree / "community/ko/workshop/covers").is_dir()
-        if preserve_locales:
+        if preserve_locales or stage_binding is not None:
             verify_locale_parent(locale_parent, scripts, receipt["previous_generation"], parent)
         cmd = [sys.executable, "-B", str(scripts / "export_community_cdn.py"), "--env", str(env_file),
                "--cdn-root", str(tree), "--generation", generation, "--candidate-receipt", str(store / FILES[0]),
                "--candidate-projection", str(store / FILES[1]), "--generation-rows-file", str(store / FILES[2])]
-        if preserve_locales:
+        if preserve_locales or stage_binding is not None:
             cmd.extend(("--locale-parent", str(locale_parent)))
         report = json.loads(run(cmd, "community_export", timeout=210,
                                 env={**os.environ, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN": "false"}))
         if (report["generation"] != generation or report["export_deferred"] or not report["generation_complete"]
                 or not report["workshop_complete"] or report["workshop_export"] != report["workshop_item_count"]
                 or report.get("notebook_display_locales") != 23
-                or not (tree / note).is_file()):
+                or (note is not None and not (tree / note).is_file())):
             raise ValueError("certified Community export is incomplete")
         if preserve_locales and (report.get("locale_count") != 23
                                  or report.get("locale_retained_article_count", 0) < 1
@@ -224,18 +260,24 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
         staged = git(tree, "diff", "--cached", "--name-only").splitlines()
         if not staged or not all(name.startswith("community/") for name in staged):
             raise ValueError("Community CDN export staging differs")
+        message = "Publish exact Web-R Community generation"
+        if note is not None:
+            message += " with verified Notebook"
         git(tree, "-c", "user.name=statground-r-project-bot", "-c", "user.email=actions@users.noreply.github.com",
-            "commit", "-m", "Publish exact Web-R Community generation with verified Notebook")
+            "commit", "-m", message)
         commit = git(tree, "rev-parse", "HEAD")
-        save(transfer, canonical({"parent": parent, "generation": generation, "cdn_commit": commit}))
+        save(transfer, canonical({**expected, "cdn_commit": commit}))
     predecessor = git(tree, "rev-parse", "HEAD^")
     saved_receipt = json.loads(read_bounded(store / FILES[0], MAX_HANDOFF))
     preserve_locales = (tree / "community/locales").is_dir()
-    if preserve_locales:
+    if preserve_locales or stage_binding is not None:
         verify_locale_parent(locale_parent, scripts, saved_receipt["previous_generation"], predecessor)
     exporter = load_module("projection_cdn_export", scripts / "export_community_cdn.py")
     key = exporter.content_secret(exporter.load_env(env_file))
     verify_workshop_editions_preserved(tree, predecessor, scripts, exporter.derive_key(key))
+    if stage_binding is not None and git(tree, "diff", "--no-renames", "--name-only", "--diff-filter=DMT", predecessor, commit,
+                                         "--", "community/ko/workshop/covers"):
+        raise Pending("existing_workshop_cover_bytes_would_change")
     if parent == predecessor:
         git(tree, "push", "origin", "HEAD:refs/heads/main", timeout=145)
         if git(cdn, "ls-remote", "origin", "refs/heads/main").split()[0] != commit:
@@ -252,9 +294,10 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
         raise Pending("immutable_locale_readback")
     if verified.get("notebook_display_verified_objects") != 23:
         raise Pending("immutable_notebook_display_readback")
-    with urlopen(base + "/" + note, timeout=15) as retrieved:
-        if retrieved.geturl() != base + "/" + note or retrieved.read(8 << 20) != (tree / note).read_bytes():
-            raise ValueError("Notebook immutable CDN bytes differ")
+    if note is not None:
+        with urlopen(base + "/" + note, timeout=15) as retrieved:
+            if retrieved.geturl() != base + "/" + note or retrieved.read(8 << 20) != (tree / note).read_bytes():
+                raise ValueError("Notebook immutable CDN bytes differ")
     return {"generation": generation, "cdn_commit": commit, "proof_sha256": sha(proof.read_bytes()),
             "loader_receipt_sha256": status["loader_receipt_sha256"]}
 

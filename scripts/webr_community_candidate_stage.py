@@ -159,3 +159,28 @@ def stage_scheduled_candidate(jobs, key, now, preflight_job_id, native):
             return job
         ready = signed_receipt(key, job, "validated", {**summary, "artifacts": artifacts})
         return jobs.advance(job, "validated", ready)
+
+
+def scheduled_candidate_transfer(job, key, workspace):
+    """Read the public export inputs on the server that owns the stage receipt."""
+    if (job["state"] != "validated" or job["request"]["job_type"] != COMMUNITY_NATIVE_STAGE_JOB
+            or job["request"]["target_environment"] != "production"):
+        raise Blocked("regular_community_stage_differs")
+    receipt = verify_receipt(key, job["receipt"])
+    if receipt["stage"] != "validated" or receipt["request"] != job["request"]:
+        raise Blocked("regular_community_stage_receipt_differs")
+    stage = receipt["evidence"]
+    if (stage["publication_executed"] is not False
+            or stage["parent_sha256"] != job["request"]["expected_parent_generation"]
+            or "artifacts" not in stage):
+        raise Blocked("regular_community_stage_incomplete")
+    files = {"loader-receipt.json": read_bounded(workspace / "loader-receipt.json", MAX_HANDOFF),
+             "candidate-cdn-projection.json": read_bounded(workspace / "candidate-cdn-projection.json", 16 << 20),
+             "candidate-public-rows.jsonl": read_bounded(workspace / "candidate-public-rows.jsonl", MAX_PUBLIC_BYTES)}
+    hashes = {"loader-receipt.json": stage["loader_receipt_sha256"],
+              "candidate-cdn-projection.json": stage["artifacts"]["projection_file_sha256"],
+              "candidate-public-rows.jsonl": stage["artifacts"]["public_rows_sha256"]}
+    if any(digest(content) != hashes[name] for name, content in files.items()):
+        raise Blocked("regular_community_stage_artifacts_changed")
+    return {"stage_job_id": job["job_id"], "stage_receipt_sha256": digest(canonical(job["receipt"])),
+            "generation": stage["generation"], "parent_sha256": stage["parent_sha256"], "file_sha256": hashes}, files
