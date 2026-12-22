@@ -230,6 +230,16 @@ class Native:
         return value
 
     def load(self, article):
+        raw, loaded = self.load_candidate(
+            lambda generation: note(article, "loading", generation=generation),
+        )
+        receipt = json.loads(raw)
+        if article["uuid"] not in loaded["items"]:
+            raise Hold("expected_notebook_projection")
+        save(self.workspace / "loader-receipt.json", raw)
+        return receipt
+
+    def load_candidate(self, before_write, *, expected_parent=None):
         program = self.sql / "webr_community_generation_loader.py"
         common = ["--clickhouse-client", self.client, *self.endpoints]
         first = self.now()
@@ -237,11 +247,14 @@ class Native:
                                            "loader_preflight", 120))
         if readback.get("status") != "preflight_pass" or not readback.get("previous_generation"):
             raise Hold("prior_generation_missing")
+        if (expected_parent is not None
+                and self.current_parent(readback["previous_generation"]) != expected_parent):
+            raise Hold("candidate_parent_changed")
         self.pressure()
         generation = self.now()
         if generation == first:
             raise Hold("fresh_generation_missing")
-        note(article, "loading", generation=generation)
+        before_write(generation)
         projection = self.workspace / "candidate-cdn-projection.json"
         raw = self.execute(program, ["load", "--generation", generation, "--cdn-projection-output",
                                      str(projection), *common], "native_load", 200)
@@ -251,10 +264,9 @@ class Native:
                 or receipt["visible_row_count"] <= 0 or receipt["cdn_item_count"] <= 0):
             raise Hold("loader_receipt")
         loaded = json.loads(read_bounded(projection, 16 << 20, RUNNER[0]))
-        if article["uuid"] not in loaded["items"] or loaded["projection_sha256"] != receipt["cdn_projection_sha256"]:
-            raise Hold("expected_notebook_projection")
-        save(self.workspace / "loader-receipt.json", raw)
-        return receipt
+        if loaded["projection_sha256"] != receipt["cdn_projection_sha256"]:
+            raise Hold("candidate_projection_changed")
+        return raw, loaded
 
     def current_parent(self, generation):
         script = self.workspace / "read-parent.py"
@@ -276,13 +288,17 @@ print(json.dumps(publisher.latest_state().authority()))
             raise Hold("candidate_parent_changed")
         return authority
 
-    def export(self, article, receipt):
-        parent = self.current_parent(receipt["previous_generation"])
+    def capture_public_rows(self, generation):
         rows = self.workspace / "candidate-public-rows.jsonl"
         if not rows.is_file():
             self.execute(self.source / "scripts/dump_community_generation_rows.py",
                          ["--client", self.client, "--config", str(self.runtime / "endpoints/s1r1.xml"),
-                          "--generation", receipt["generation"], "--output", str(rows)], "public_candidate_rows", 140)
+                          "--generation", generation, "--output", str(rows)], "public_candidate_rows", 140)
+        return rows
+
+    def export(self, article, receipt):
+        parent = self.current_parent(receipt["previous_generation"])
+        rows = self.capture_public_rows(receipt["generation"])
         output = ROOT / "outbox" / article["job_id"]
         output.mkdir(mode=0o700, exist_ok=True)
         descriptor = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -301,21 +317,33 @@ print(json.dumps(publisher.latest_state().authority()))
              loader_receipt_sha256=sha((output / "loader-receipt.json").read_bytes()), parent_authority=parent)
 
     def publish(self, article, handoff, selected_parent):
-        generation = handoff["generation"]
         stored = read_bounded(self.workspace / "loader-receipt.json", MAX_HANDOFF, 0)
         receipt = json.loads(stored)
-        if receipt["generation"] != generation or sha(stored) != handoff["loader_receipt_sha256"]:
+        if receipt["generation"] != handoff["generation"] or sha(stored) != handoff["loader_receipt_sha256"]:
             raise Hold("loader_receipt_changed")
+        result = self.publish_candidate(
+            receipt, handoff.get("cdn_commit"), handoff.get("proof_sha256"), selected_parent,
+            lambda: note(article, "publishing", generation=handoff["generation"], cdn_commit=handoff["cdn_commit"]),
+        )
+        save(self.workspace / "publication-receipt.json", canonical(result))
+        note(article, "released", receipt=result, cdn_commit=handoff["cdn_commit"])
+        shutil.rmtree(self.runtime)
+
+    def publish_candidate(self, receipt, cdn_commit, proof_sha256, selected_parent, before_write):
+        generation = receipt["generation"]
         parent = self.current_parent(receipt["previous_generation"])
         if parent != selected_parent:
             raise Hold("candidate_parent_changed")
-        base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + handoff["cdn_commit"]
+        if (not isinstance(cdn_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", cdn_commit)
+                or not isinstance(proof_sha256, str) or not HASH.fullmatch(proof_sha256)):
+            raise Hold("candidate_cdn_identity")
+        base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + cdn_commit
         address = base + "/community/ko/generation-proof.json"
         with urlopen(address, timeout=20) as response:
             if response.geturl() != address:
                 raise Hold("cdn_redirect")
             raw = response.read(MAX_HANDOFF + 1)
-        if len(raw) > MAX_HANDOFF or sha(raw) != handoff["proof_sha256"]:
+        if len(raw) > MAX_HANDOFF or sha(raw) != proof_sha256:
             raise Hold("cdn_proof_changed")
         witness = json.loads(raw)
         if witness["generation"] != generation or witness["complete"] is not True:
@@ -339,7 +367,7 @@ print(json.dumps(publisher.latest_state().authority()))
             "raise SystemExit(invoke_prelease_publisher(sys.argv[1:]))\n"
         ).encode(), owner=RUNNER)
         self.pressure()
-        note(article, "publishing", generation=generation, cdn_commit=handoff["cdn_commit"])
+        before_write()
         raw = self.execute(launcher, ["publish", *common, "--reader-timeout-seconds", "90",
                                       "--expected-parent-authority-sha256", sha(canonical(parent))],
                            "native_publish", 850)
@@ -348,9 +376,7 @@ print(json.dumps(publisher.latest_state().authority()))
                 or result["reader_count"] != 2 or result["withdrawal_ack"] is not True or result["fence_token"] <= 0
                 or UUID(result["ack_uuid"]).int == 0 or UUID(result["transition_id"]).int == 0):
             raise Hold("native_publication_receipt")
-        save(self.workspace / "publication-receipt.json", canonical(result))
-        note(article, "released", receipt=result, cdn_commit=handoff["cdn_commit"])
-        shutil.rmtree(self.runtime)
+        return result
 
 
 def run_request(request):

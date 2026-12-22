@@ -2,7 +2,11 @@
 
 import re
 
-from owned_publication import Blocked, COMMUNITY_STAGE_JOB, canonical, digest, signed_receipt, verify_receipt
+from export_community_cdn import go_canonical_json_bytes
+from owned_publication import (Blocked, COMMUNITY_NATIVE_STAGE_JOB, COMMUNITY_STAGE_JOB, canonical, digest,
+                               signed_receipt, strict_json, verify_receipt)
+from webr_owned_community_schedule import PUBLISHER_PREFLIGHT_JOB, request_at
+from webr_owned_projection_protocol import MAX_HANDOFF, MAX_PUBLIC_BYTES, read_bounded, save
 
 
 def candidate_artifacts(candidate, parent_sha256, test_scope):
@@ -78,3 +82,80 @@ def stage_candidate(jobs, key, request, parent_sha256, test_scope, candidate, lo
             if job["state"] == "validated":
                 job = jobs.advance(job, "test_verified", signed_receipt(key, job, "test_verified", observed))
         return job
+
+
+def stage_scheduled_candidate(jobs, key, now, preflight_job_id, native):
+    """Materialize a private regular candidate using the current protected worker."""
+    request = request_at(now, native.head, COMMUNITY_NATIVE_STAGE_JOB)
+    preflight = jobs.get(preflight_job_id)
+    if (preflight is None or preflight["state"] != "test_verified"
+            or preflight["request"]["job_type"] != PUBLISHER_PREFLIGHT_JOB):
+        raise Blocked("community_native_stage_preflight_missing")
+    witness = verify_receipt(key, preflight["receipt"])
+    evidence = witness["evidence"]
+    if (witness["stage"] != "test_verified" or witness["request"] != preflight["request"]
+            or witness["request"]["run_key"] != request["run_key"]
+            or witness["request"]["commit_sha"] != native.head
+            or evidence["data_sha"] != native.head or evidence["sql_sha"] != native.sql_head
+            or evidence["scope"] != "read_only" or evidence["publication_executed"] is not False
+            or evidence["publisher_preflight"]["reader_count"] != 2
+            or evidence["publisher_preflight"]["current_generation"] != evidence["parent_generation"]):
+        raise Blocked("community_native_stage_preflight_differs")
+    parent_sha = evidence["testgo_authority_sha256"]
+    request.update(artifact_sha256=digest(canonical(preflight["receipt"])),
+                   manifest_sha256=digest(canonical(evidence)), expected_parent_generation=parent_sha)
+    submitted, _ = jobs.submit(request)
+    lock = jobs.lock(submitted["job_id"])
+    if lock is None:
+        return {"state": "running", "job_id": submitted["job_id"]}
+    with lock:
+        job = jobs.get(submitted["job_id"])
+        if job["state"] == "running":
+            return jobs.advance(job, "blocked", reason="community_native_stage_outcome_requires_reconciliation")
+        if job["state"] == "blocked":
+            return job
+        loader_path = native.workspace / "loader-receipt.json"
+        if job["state"] == "queued":
+            native.materialize()
+            parent = native.current_parent(evidence["parent_generation"])
+            if digest(go_canonical_json_bytes(parent)) != parent_sha or loader_path.exists():
+                raise Blocked("community_native_stage_parent_or_workspace_differs")
+            generation = None
+
+            def reserve(generation_id):
+                nonlocal generation, job
+                generation = generation_id
+                intent = {"generation": generation, "parent_sha256": parent_sha, "preflight_job_id": preflight_job_id}
+                job = jobs.advance(job, "running", signed_receipt(key, job, "running", intent))
+
+            raw, projection = native.load_candidate(reserve, expected_parent=parent)
+            receipt = strict_json(raw)
+            if (generation != receipt["generation"] or receipt["previous_generation"] != parent["generation"]
+                    or projection["generation"] != generation
+                    or projection["projection_sha256"] != receipt["cdn_projection_sha256"]):
+                raise Blocked("community_native_stage_generation_differs")
+            save(loader_path, raw)
+            ready = {"generation": generation, "parent_sha256": parent_sha, "preflight_job_id": preflight_job_id,
+                     "loader_receipt_sha256": digest(raw), "projection_sha256": projection["projection_sha256"],
+                     "publication_executed": False}
+            job = jobs.advance(job, "validated", signed_receipt(key, job, "validated", ready))
+        if job["state"] != "validated":
+            raise Blocked("community_native_stage_checkpoint_unknown")
+        stored = verify_receipt(key, job["receipt"])
+        if (stored["stage"] != "validated" or stored["request"] != job["request"]
+                or digest(read_bounded(loader_path, MAX_HANDOFF)) != stored["evidence"]["loader_receipt_sha256"]):
+            raise Blocked("community_native_stage_checkpoint_differs")
+        summary = stored["evidence"]
+        projection_bytes = read_bounded(native.workspace / "candidate-cdn-projection.json", 16 << 20)
+        projection = strict_json(projection_bytes)
+        if (projection["generation"] != summary["generation"]
+                or projection["projection_sha256"] != summary["projection_sha256"]):
+            raise Blocked("community_native_stage_projection_differs")
+        public_rows = read_bounded(native.capture_public_rows(summary["generation"]), MAX_PUBLIC_BYTES)
+        artifacts = {"projection_file_sha256": digest(projection_bytes), "public_rows_sha256": digest(public_rows)}
+        if "artifacts" in summary:
+            if artifacts != summary["artifacts"]:
+                raise Blocked("community_native_stage_artifacts_changed")
+            return job
+        ready = signed_receipt(key, job, "validated", {**summary, "artifacts": artifacts})
+        return jobs.advance(job, "validated", ready)

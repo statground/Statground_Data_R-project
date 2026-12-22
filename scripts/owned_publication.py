@@ -20,6 +20,7 @@ REQUEST_SCHEMA = "owned-publication.request.v1"
 RECEIPT_SCHEMA = "owned-publication.receipt.v1"
 COMMUNITY_STAGE_JOB = "community.generation.stage"
 COMMUNITY_RELEASE_JOB = "community.generation.release"
+COMMUNITY_NATIVE_STAGE_JOB = "community.generation.native-stage"
 RULES = {
     ("webr", "notebook.preview"): ("testgo", "statground/web-r_contents", "09:30"),
     ("webr", "notebook.publish"): ("testgo", "statground/web-r_contents", "09:30"),
@@ -32,6 +33,7 @@ RULES = {
     ("webr", "community.generation.publisher-preflight"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("webr", COMMUNITY_STAGE_JOB): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("webr", COMMUNITY_RELEASE_JOB): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
+    ("webr", COMMUNITY_NATIVE_STAGE_JOB): ("production", "statground/Statground_Data_R-project", ("07", "37")),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
 }
@@ -44,6 +46,7 @@ OWNER_SCHEDULE_KEYS = {
     "community.generation.publisher-preflight": "community-generation-publisher-preflight",
     COMMUNITY_STAGE_JOB: "community-generation-stage",
     COMMUNITY_RELEASE_JOB: "community-generation-release",
+    COMMUNITY_NATIVE_STAGE_JOB: "community-generation-native-stage",
 }
 REQUEST_FIELDS = {"schema", "app", "job_type", "target_environment", "run_key", "repository",
                   "commit_sha", "content_ids", "idempotency_key"}
@@ -102,7 +105,7 @@ def normalize(body):
         raise RequestError("invalid_request")
     app, kind = body["app"], body["job_type"]
     rule = RULES.get((app, kind))
-    carries_artifact = kind in SOURCE_JOB or kind in {COMMUNITY_STAGE_JOB, COMMUNITY_RELEASE_JOB}
+    carries_artifact = kind in SOURCE_JOB or kind in {COMMUNITY_STAGE_JOB, COMMUNITY_RELEASE_JOB, COMMUNITY_NATIVE_STAGE_JOB}
     fields = REQUEST_FIELDS | PUBLICATION_FIELDS if carries_artifact else REQUEST_FIELDS
     if rule is None or set(body) != fields or body["schema"] != REQUEST_SCHEMA:
         raise RequestError("unregistered_job")
