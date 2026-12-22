@@ -16,14 +16,15 @@ from export_community_cdn import go_canonical_json_bytes
 from owned_publication import Blocked, COMMUNITY_NATIVE_RELEASE_JOB, Jobs, private_path, verify_receipt
 from webr_community_candidate_release import publish_scheduled_candidate
 from webr_community_candidate_stage import scheduled_candidate_transfer, stage_scheduled_candidate
-from webr_owned_community_schedule import PUBLISHER_PREFLIGHT_JOB, native_readback, request_at, run_slot
+from webr_owned_community_schedule import COMMUNITY_SETTINGS, PUBLISHER_PREFLIGHT_JOB, native_readback, request_at, run_slot
 from webr_owned_projection_protocol import (COMMUNITY_EXPORT_FILES, HASH, MAX_HANDOFF, MAX_PUBLIC_BYTES, canonical,
                                             community_cdn_message, read_bounded, save, sha, verify_community_cdn)
 
 
 class CommunityWorker:
-    def __init__(self, projection):
+    def __init__(self, projection, source_settings=COMMUNITY_SETTINGS):
         self.projection = projection
+        self.source_settings = source_settings
         root = projection.ROOT
         self.private = root / "community-schedule"
         self.inbox = root / "community-inbox"
@@ -132,7 +133,7 @@ class CommunityWorker:
         public_key = bytes.fromhex(private_path(self.private / "cdn-public.key").read_text().strip())
         if len(key) != 32 or len(public_key) != 32:
             raise ValueError("Community owner keys differ")
-        config = json.loads(read_bounded(worker.SETTINGS, MAX_HANDOFF, os.geteuid()))
+        config = json.loads(read_bounded(self.source_settings, MAX_HANDOFF, os.geteuid()))
         jobs = Jobs(self.private / "jobs")
         try:
             active = json.loads(read_bounded(self.private / "active.json", MAX_HANDOFF, os.geteuid()))

@@ -44,11 +44,14 @@ class CommunityExchangeTest(unittest.TestCase):
         save(root / "community-schedule" / "receipt.key", ("4" * 64).encode())
         save(root / "community-schedule" / "cdn-public.key", public_key.hex().encode())
         save(root / "signer", key)
-        save(root / "settings.json", canonical({"data_commit": self.head, "sql_commit": self.sql}))
-        projection = SimpleNamespace(ROOT=root, SETTINGS=root / "settings.json", REQUESTER=os.geteuid(),
+        community_settings = root / "community-settings.json"
+        notebook_settings = root / "notebook-settings.json"
+        save(community_settings, canonical({"data_commit": self.head, "sql_commit": self.sql}))
+        save(notebook_settings, canonical({"data_commit": "a" * 40, "sql_commit": "b" * 40}))
+        projection = SimpleNamespace(ROOT=root, SETTINGS=notebook_settings, REQUESTER=os.geteuid(),
                                      RUNNER=(os.geteuid(), os.getegid()), Native=self.native,
                                      require_idle_runner=lambda: None)
-        self.worker = owner.CommunityWorker(projection)
+        self.worker = owner.CommunityWorker(projection, community_settings)
         workspace = root / "controller"
         workspace.mkdir(mode=0o700)
         self.controller = SimpleNamespace(workspace=workspace, signer=root / "signer", cdn=root, export_scripts=root,
@@ -61,7 +64,8 @@ class CommunityExchangeTest(unittest.TestCase):
             override.start()
             self.addCleanup(override.stop)
 
-    def preflight(self, _worker, _config, _mode):
+    def preflight(self, _worker, config, _mode):
+        self.assertEqual((config["data_commit"], config["sql_commit"]), (self.head, self.sql))
         return {"data_sha": self.head, "sql_sha": self.sql, "scope": "read_only", "publication_executed": False,
                 "parent_generation": self.parent["generation"], "testgo_authority_sha256": self.verify_authority(self.parent),
                 "publisher_preflight": {"reader_count": 2, "current_generation": self.parent["generation"]}}

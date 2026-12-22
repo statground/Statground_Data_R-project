@@ -20,6 +20,7 @@ from owned_publication import (Blocked, COMMUNITY_NATIVE_RELEASE_JOB, COMMUNITY_
 
 
 INSTALL = Path("/usr/local/libexec/webr-owned-notebook-projection")
+COMMUNITY_SETTINGS = Path("/etc/webr-owned-community.json")
 REPOSITORY = "statground/Statground_Data_R-project"
 JOB = "community.generation.verify"
 SOURCE_PLAN_JOB = "community.generation.prepare"
@@ -216,7 +217,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--receipt-key-file", type=Path, required=True)
-    parser.add_argument("--source-settings", type=Path,
+    parser.add_argument("--source-settings", type=Path, default=COMMUNITY_SETTINGS,
                         help="owner-private settings for the current Community publication source")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--source-plan", dest="kind", action="store_const", const=SOURCE_PLAN_JOB)
@@ -243,7 +244,7 @@ def main():
         except BlockingIOError:
             print(json.dumps({"state": "deferred", "reason": "owner_publisher_busy"}))
             return 3
-        config = strict_json(private_path(args.source_settings or worker.SETTINGS).read_bytes())
+        config = strict_json(private_path(args.source_settings).read_bytes())
         key = bytes.fromhex(private_path(args.receipt_key_file).read_text().strip())
         if len(key) != 32:
             raise SystemExit("Invalid private receipt credential")

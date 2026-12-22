@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 import webr_owned_projection_protocol as protocol
 import webr_owned_projection_server as server
 import webr_owned_projection_client as client
+from webr_owned_community_worker import CommunityWorker
 from export_community_cdn import go_canonical_json_bytes
 from owned_publication import Blocked, COMMUNITY_NATIVE_STAGE_JOB, signed_receipt
 from webr_community_candidate_stage import scheduled_candidate_transfer
@@ -38,6 +39,10 @@ class ProjectionTest(unittest.TestCase):
         self.assertEqual(run.call_args_list[1].args[0], (*client.REMOTE, "status", self.article["job_id"]))
         self.assertEqual(client.COMMUNITY_REMOTE[:-1], client.REMOTE[:-1])
         self.assertNotEqual(client.COMMUNITY_REMOTE[-1], client.REMOTE[-1])
+
+    def test_community_and_notebook_use_separate_source_settings(self):
+        self.assertEqual(CommunityWorker(server).source_settings, Path("/etc/webr-owned-community.json"))
+        self.assertNotEqual(CommunityWorker(server).source_settings, server.SETTINGS)
 
     def test_regular_cdn_export_consumes_only_the_signed_stage_files(self):
         with TemporaryDirectory() as directory:
