@@ -40,8 +40,8 @@ NOTEBOOK_RECOVERY_VISIBLE = {
         "8c9cc9814c8da0d92199265e1accc4923176fc76ac1d6fbe8d17ec46b3850db5",
     ),
 }
-WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-d5ecea71-20261222-once"
-WORKSHOP_EDITION_PARENT = "d5ecea71ebeb3a9ebd4ba29428492272568fabdedb9f9a11c06d1a1c691f038a"
+WORKSHOP_EDITION_TAG = "refs/tags/webr-community-publish-user2004-editions-c351105-20261222-once"
+WORKSHOP_EDITION_PARENT = "c351105352e3c419e28f0d21babbb017f498cc89f2ec4807a9c88d0ff1828bf4"
 KST = ZoneInfo("Asia/Seoul")
 MAX_RELEASE_AGE = dt.timedelta(hours=24)
 # The public preview exposes the candidate creation time. The existing publisher

@@ -10,9 +10,9 @@ from qualify_webr_workshop_editions import KIND
 from webr_community_publication_fallback import WORKSHOP_EDITION_PARENT
 
 HANDOFF = Path(
-    "/var/lib/webr-community-editorial-verification/user2004-f7b745bd/editorial-handoff.json"
+    "/var/lib/webr-community-editorial-verification/user2004-c512295/editorial-handoff.json"
 )
-TRANSFER = "316ca3cbf34dd86032add9bd91e2efeec46689b76c04f6493d519cb369cbb780"
+TRANSFER = "9bba874ab0d367ecab687d42c9b0dabd3b0aeb12069e5e8d2b413740532b2161"
 KEY = "62628a028e5fbea233ba3ff281fb7a5a8beeb79da50f896651409279fe0689ba"
 EVENT = "rconf-user-2004"
 
