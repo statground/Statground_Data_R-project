@@ -40,6 +40,7 @@ MANIFEST_SCHEMA = "web-r.community.manifest.plain.v1"
 GENERATION_MANIFEST_SCHEMA = "web-r.community.manifest.plain.v2"
 GENERATION_PROOF_SCHEMA = "web-r.community.generation-proof.v2"
 CANDIDATE_PROJECTION_SCHEMA = "web-r.community.candidate-cdn-projection.v1"
+CANDIDATE_PREVIEW_SCHEMA = "web-r.community.candidate-preview.v1"
 GENERATION_ROW_FIELDS = frozenset({
     "uuid", "source", "category", "category_url", "category_url_sub",
     "source_type", "source_id", "source_name", "platform", "title", "content",
@@ -121,6 +122,7 @@ def main() -> int:
     )
     parser.add_argument("--candidate-receipt", type=Path, help="exact SQL loader receipt for --generation")
     parser.add_argument("--candidate-projection", type=Path, help="owner-only SQL candidate CDN projection for --generation")
+    parser.add_argument("--candidate-preview", type=Path, help="owner-only candidate evidence for a dry-run export")
     parser.add_argument("--require-editorial-workshop", action="store_true")
     parser.add_argument(
         "--generation-rows-file", type=Path,
@@ -140,26 +142,37 @@ def main() -> int:
     # source bytes as a different language in a publishable CDN manifest.
     if language != "ko":
         raise SystemExit("community CDN export has only a Korean source contract")
+    if args.candidate_preview and (
+        not args.dry_run or not args.generation or not args.locale_parent or args.limit != 0
+        or args.candidate_receipt or args.candidate_projection or args.generation_rows_file
+        or args.require_editorial_workshop or args.locale_input or args.workshop_cover_input
+        or args.editorial_handoff or args.workshop_editions_only
+    ):
+        raise SystemExit("candidate preview requires a dry run, exact generation and locale parent only")
     repo_root = Path.cwd()
     env = load_env(repo_root / args.env)
     key = derive_key(content_secret(env))
     cdn_root = (repo_root / args.cdn_root).resolve()
     generation = normalize_generation(args.generation) if args.generation else ""
-    if generation:
+    candidate_receipt, candidate_projection = None, None
+    if generation and not args.candidate_preview:
         if language != "ko" or args.limit != 0 or not args.candidate_receipt or not args.candidate_projection:
             raise SystemExit("--generation requires ko, no --limit, and exact candidate receipt and projection")
         candidate_receipt = load_candidate_json(args.candidate_receipt, 64 * 1024)
         candidate_projection = load_candidate_json(args.candidate_projection, 16 * 1024 * 1024, owner_only=True)
-    else:
+    elif not generation:
         if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
                 or args.require_editorial_workshop or args.locale_input or args.locale_parent or args.workshop_cover_input
                 or args.editorial_handoff):
             raise SystemExit("candidate evidence requires --generation")
-        candidate_receipt = None
-        candidate_projection = None
 
     authority = load_candidate_json(args.locale_parent, 64 * 1024, owner_only=True) if args.locale_parent else None
     authority_hash = hashlib.sha256(go_canonical_json_bytes(authority)).hexdigest() if authority is not None else ""
+    preview_rows = None
+    if args.candidate_preview:
+        preview = load_candidate_json(args.candidate_preview, 64 * 1024, owner_only=True)
+        preview_rows = load_generation_rows_file(args.candidate_preview.with_name("public-rows.jsonl"))
+        verify_candidate_preview(generation, authority, authority_hash, preview, preview_rows)
     editorial, editorial_result = {}, {}
     if args.editorial_handoff:
         if authority is None or args.locale_input or args.workshop_cover_input:
@@ -182,7 +195,9 @@ def main() -> int:
 
     try:
         if generation:
-            if args.generation_rows_file:
+            if preview_rows is not None:
+                generation_rows = preview_rows
+            elif args.generation_rows_file:
                 generation_rows = load_generation_rows_file(args.generation_rows_file)
             else:
                 generation_rows = fetch_json_rows(
@@ -202,7 +217,7 @@ def main() -> int:
             workshop_event_rows = fetch_json_rows(env, workshop_event_sql(args.limit), query_name="community_workshop_event")
             workshop_post_rows = fetch_json_rows(env, workshop_post_sql(args.limit), query_name="community_workshop_post")
     except ClickHouseExportError as exc:
-        if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
+        if not args.candidate_preview and env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
             print(
                 f"[warn] Web-R community CDN export deferred query={exc.query_name} reason={exc.category}",
                 file=sys.stderr,
@@ -429,12 +444,8 @@ def main() -> int:
                     or registered.get("canonical_url") != expected["canonical_url"]):
                 raise SystemExit("the exact approved Workshop is missing from the publication export")
         generation_proof = community_generation_proof(generation, manifest_items, generation_rows)
-        verify_candidate_evidence(
-            generation_proof,
-            generation_rows,
-            candidate_receipt,
-            candidate_projection,
-        )
+        if preview_rows is None:
+            verify_candidate_evidence(generation_proof, generation_rows, candidate_receipt, candidate_projection)
         manifest = {
             "schema": GENERATION_MANIFEST_SCHEMA,
             "language": language,
@@ -472,7 +483,7 @@ def main() -> int:
                     query_name="community_notebook_display",
                 ))
         except ClickHouseExportError as exc:
-            if env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
+            if not args.candidate_preview and env_bool(env, "WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN", False) and is_transient_clickhouse_export_failure(exc.status_code, exc.category, exc.detail):
                 print(json.dumps(deferred_community_export_result(exc), ensure_ascii=False))
                 return 0
             raise SystemExit(str(exc)) from exc
@@ -549,6 +560,9 @@ def main() -> int:
         dry_result.update(workshop_edition_result)
         dry_result.update(locale_result)
         dry_result.update(cover_result)
+        if preview_rows is not None:
+            dry_result.update(candidate_loaded=False, preview_source_sha256=preview["source_sha256"],
+                              preview_rows_sha256=preview["public_rows_sha256"])
         print(json.dumps(dry_result, ensure_ascii=False))
         return 0
 
@@ -963,6 +977,19 @@ def load_generation_rows_file(path: Path) -> list[dict[str, Any]]:
 
 def candidate_projection_json_bytes(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def verify_candidate_preview(generation, authority, authority_hash, preview, rows):
+    if (preview.get("schema") != CANDIDATE_PREVIEW_SCHEMA or preview.get("candidate_loaded") is not False
+            or preview.get("generation") != generation or preview.get("previous_generation") != authority["generation"]
+            or preview.get("parent_sha256") != authority_hash or generation <= authority["generation"]):
+        raise SystemExit("candidate preview does not identify the active parent and a newer generation")
+    source_sha = preview.get("source_sha256")
+    if (not isinstance(source_sha, str) or not SHA256_RE.fullmatch(source_sha)
+            or preview.get("public_rows_sha256") != hashlib.sha256(candidate_projection_json_bytes(rows)).hexdigest()
+            or type(preview.get("row_count")) is not int or type(preview.get("visible_row_count")) is not int
+            or not preview["row_count"] >= preview["visible_row_count"] >= len(rows) > 0):
+        raise SystemExit("candidate preview public rows or counts differ from the captured source")
 
 
 def candidate_projection_item(row: dict[str, Any]) -> dict[str, str]:
