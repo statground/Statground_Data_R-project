@@ -354,7 +354,7 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertIn('"previous_generation"', steps[loaded]["run"])
         export_script = steps[exported]["run"]
         self.assertIn('--locale-parent "$parent"', export_script)
-        tag = "refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once"
+        tag = "refs/tags/webr-community-publish-user2004-editions-c351105-canonical-checkout-20261222-once"
         checkout = steps[names.index("Checkout the certified Workshop-only snapshot loader")]
         self.assertEqual(checkout["if"],
                          f"steps.publication_admission.outputs.publish == 'true' && github.ref == '{tag}'")
@@ -384,6 +384,8 @@ class EditorialReleaseTests(unittest.TestCase):
         self.assertLess(script.index("install -m 0600"), script.index("editorial_release.py prepare"))
         self.assertLess(script.index("editorial_release.py prepare"), script.index("editorial_release.py native-preflight"))
         self.assertIn('--runner-temp "$COMMUNITY_RUNTIME_DIR" --cdn-proof "$proof"', script)
+        self.assertLess(script.index("git remote get-url origin"), script.index("editorial_release.py native-preflight"))
+        self.assertIn("git remote set-url origin https://github.com/statground/Statground_Data_R-project.git", script)
         self.assertIn('--cdn-proof "$proof"', steps[published]["run"])
         verified = names.index("Verify the published useR! 2004 editions")
         self.assertIn("editorial_release.py released", steps[verified]["run"])
