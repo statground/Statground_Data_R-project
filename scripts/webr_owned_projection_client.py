@@ -235,7 +235,7 @@ def export_candidate(article, status, store, cdn, scripts, env_file, locale_pare
         verify_locale_parent(locale_parent, scripts, saved_receipt["previous_generation"], predecessor)
     exporter = load_module("projection_cdn_export", scripts / "export_community_cdn.py")
     key = exporter.content_secret(exporter.load_env(env_file))
-    verify_workshop_editions_preserved(tree, predecessor, scripts, key)
+    verify_workshop_editions_preserved(tree, predecessor, scripts, exporter.derive_key(key))
     if parent == predecessor:
         git(tree, "push", "origin", "HEAD:refs/heads/main", timeout=145)
         if git(cdn, "ls-remote", "origin", "refs/heads/main").split()[0] != commit:
