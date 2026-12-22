@@ -23,6 +23,7 @@ INSTALL = Path("/usr/local/libexec/webr-owned-notebook-projection")
 REPOSITORY = "statground/Statground_Data_R-project"
 JOB = "community.generation.verify"
 SOURCE_PLAN_JOB = "community.generation.prepare"
+PUBLISHER_PREFLIGHT_JOB = "community.generation.publisher-preflight"
 KST = ZoneInfo("Asia/Seoul")
 CDN = re.compile(r"https://cdn[.]jsdelivr[.]net/gh/statground/web-r_CDN2_community@([a-f0-9]{40})")
 TEST_ORIGIN = "https://testgo.web-r.org"
@@ -95,7 +96,7 @@ def published_proof(opener, parent):
             or any(type(proof.get(field)) is not type(parent[key]) or proof[field] != parent[key]
                    for field, key in PROOF_FIELDS.items())):
         raise Blocked("community_schedule_cdn_proof_changed")
-    return match[1], digest(raw)
+    return match[1], raw
 
 
 def read_testgo(opener):
@@ -135,7 +136,29 @@ def candidate_source_plan(native, previous_generation):
             "source_sha256": evidence["source_sha256"], "candidate_loaded": False}
 
 
-def native_readback(worker, config, include_source_plan=False):
+def publisher_preflight(native, generation, base_url, proof_file, expected_parent):
+    reply = native.execute(
+        native.sql / "webr_community_generation_publisher.py",
+        ["preflight", "--generation", generation, "--cdn-proof", str(proof_file), "--cdn-base-url", base_url,
+         "--reader-inventory", str(native.runtime / "reader-inventory.json"),
+         "--clickhouse-client", native.client, *native.endpoints],
+        "community_schedule_publisher_preflight", 120,
+    )
+    result = strict_json(reply)
+    if (not isinstance(result, dict) or result.get("status") != "preflight_pass" or result.get("generation") != generation
+            or result.get("current_generation") != expected_parent
+            or result.get("reader_count") != 2
+            or any(type(result.get(field)) is not int or result[field] <= 0
+                   for field in ("current_fence_token", "row_count", "visible_row_count"))
+            or result["visible_row_count"] > result["row_count"]
+            or not re.fullmatch(r"[a-f0-9]{64}", result.get("reader_inventory_sha256", ""))
+            or result.get("orphan_bootstrap_ready") is not False):
+        raise Blocked("community_schedule_publisher_preflight_changed")
+    return {field: result[field] for field in ("generation", "current_generation", "reader_count", "current_fence_token",
+                                               "row_count", "visible_row_count", "reader_inventory_sha256")}
+
+
+def native_readback(worker, config, kind=JOB):
     with TemporaryDirectory(prefix=".community-schedule-proof-", dir=worker.ROOT / "jobs") as directory:
         work = Path(directory)
         os.chown(work, *worker.RUNNER)
@@ -160,11 +183,22 @@ print(json.dumps(capture_locale_parent(runtime, sql)))
         parent = json.loads(native.execute(probe, args, "community_schedule_reader_and_parent", 55))
         native.pressure()
         opener = build_opener(NoRedirect())
-        cdn_commit, proof_sha = published_proof(opener, parent)
+        cdn_commit, proof = published_proof(opener, parent)
+        proof_sha = digest(proof)
         test_authority = read_testgo(opener)
         if test_authority != digest(canonical(parent)):
             raise Blocked("community_schedule_testgo_parent_changed")
-        plan = candidate_source_plan(native, parent["generation"]) if include_source_plan else None
+        checks = {}
+        if kind == SOURCE_PLAN_JOB:
+            checks["source_plan"] = candidate_source_plan(native, parent["generation"])
+        if kind == PUBLISHER_PREFLIGHT_JOB:
+            proof_file = work / "generation-proof.json"
+            worker.save(proof_file, proof, owner=worker.RUNNER)
+            check = publisher_preflight(native, parent["generation"], parent["cdn_base_url"], proof_file,
+                                        parent["generation"])
+            if check["visible_row_count"] != parent["visible_row_count"]:
+                raise Blocked("community_schedule_publisher_visibility_changed")
+            checks["publisher_preflight"] = check
         if json.loads(native.execute(probe, args, "community_schedule_parent_recheck", 55)) != parent:
             raise Blocked("community_schedule_parent_changed")
         # An existing runtime is revalidated against the original owner input.
@@ -173,9 +207,7 @@ print(json.dumps(capture_locale_parent(runtime, sql)))
                     "parent_generation": parent["generation"], "cdn_commit": cdn_commit,
                     "cdn_proof_sha256": proof_sha, "testgo_authority_sha256": test_authority,
                     "native_replica_count": len(worker.ENDPOINTS), "publication_executed": False}
-        if plan is not None:
-            evidence["source_plan"] = plan
-        return evidence
+        return {**evidence, **checks}
 
 
 def main():
@@ -185,7 +217,10 @@ def main():
     parser.add_argument("--receipt-key-file", type=Path, required=True)
     parser.add_argument("--source-settings", type=Path,
                         help="owner-private settings for the current Community publication source")
-    parser.add_argument("--source-plan", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--source-plan", dest="kind", action="store_const", const=SOURCE_PLAN_JOB)
+    modes.add_argument("--publisher-preflight", dest="kind", action="store_const", const=PUBLISHER_PREFLIGHT_JOB)
+    parser.set_defaults(kind=JOB)
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit("Protected Server-web runner required")
@@ -214,14 +249,13 @@ def main():
 
         def inspect():
             try:
-                return native_readback(worker, config, args.source_plan)
+                return native_readback(worker, config, args.kind)
             except worker.Hold as error:
                 raise Blocked(str(error)) from None
             except (OSError, subprocess.SubprocessError, TypeError, ValueError, KeyError):
                 raise Blocked("community_schedule_readback_unavailable") from None
 
-        kind = SOURCE_PLAN_JOB if args.source_plan else JOB
-        job = run_slot(Jobs(args.state), key, request_at(datetime.now(timezone.utc), config["data_commit"], kind), inspect)
+        job = run_slot(Jobs(args.state), key, request_at(datetime.now(timezone.utc), config["data_commit"], args.kind), inspect)
         print(json.dumps(job, sort_keys=True))
         return 0 if job["state"] == "test_verified" else 2
 

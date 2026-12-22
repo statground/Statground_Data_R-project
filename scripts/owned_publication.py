@@ -27,13 +27,18 @@ RULES = {
     ("webr", "community.digest.apply"): ("testgo", "statground/Statground_Data_R-project", "16:51"),
     ("webr", "community.generation.verify"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("webr", "community.generation.prepare"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
+    ("webr", "community.generation.publisher-preflight"): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
 }
 SOURCE_JOB = {"notebook.publish": "notebook.preview", "community.publish": "community.review",
               "community.digest.apply": "community.digest",
               "editorial.publish": "editorial.prepare"}
-OWNER_SCHEDULE_KEYS = {"community.generation.verify": "community-generation", "community.generation.prepare": "community-generation-prepare"}
+OWNER_SCHEDULE_KEYS = {
+    "community.generation.verify": "community-generation",
+    "community.generation.prepare": "community-generation-prepare",
+    "community.generation.publisher-preflight": "community-generation-publisher-preflight",
+}
 REQUEST_FIELDS = {"schema", "app", "job_type", "target_environment", "run_key", "repository",
                   "commit_sha", "content_ids", "idempotency_key"}
 PUBLICATION_FIELDS = {"artifact_sha256", "manifest_sha256", "expected_parent_generation"}

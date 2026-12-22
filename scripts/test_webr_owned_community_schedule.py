@@ -7,8 +7,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from owned_publication import Blocked, Conflict, Jobs, RequestError, canonical, digest, normalize, verify_receipt
-from webr_owned_community_schedule import (PROOF_FIELDS, SOURCE_PLAN_JOB, candidate_source_plan, published_proof,
-                                           native_readback, read_testgo, request_at, run_slot)
+from webr_owned_community_schedule import (PROOF_FIELDS, PUBLISHER_PREFLIGHT_JOB, SOURCE_PLAN_JOB, candidate_source_plan,
+                                           native_readback, published_proof, publisher_preflight, read_testgo, request_at,
+                                           run_slot)
 
 
 COMMIT = "a" * 40
@@ -113,7 +114,7 @@ class ScheduleTest(unittest.TestCase):
 
     @patch("webr_owned_community_schedule.os.chown")
     @patch("webr_owned_community_schedule.read_testgo")
-    @patch("webr_owned_community_schedule.published_proof", return_value=(COMMIT, "b" * 64))
+    @patch("webr_owned_community_schedule.published_proof", return_value=(COMMIT, b"exact proof"))
     def test_revalidates_the_owner_input_after_public_readback(self, cdn, read_test, chown):
         parent = {"generation": "current"}
         read_test.return_value = digest(canonical(parent))
@@ -137,6 +138,34 @@ class ScheduleTest(unittest.TestCase):
                 native_readback(worker, {})
             self.assertEqual(worker.Native.return_value.materialize.call_count, 2)
             self.assertEqual(worker.Native.return_value.execute.call_count, 2)
+
+    def test_publisher_preflight_binds_exact_candidate_and_parent_without_activating_either(self):
+        run_at = datetime.fromisoformat("2026-12-22T15:40:00+09:00")
+        request = request_at(run_at, COMMIT, PUBLISHER_PREFLIGHT_JOB)
+        self.assertEqual(normalize(request)["idempotency_key"], "community-generation-publisher-preflight:20261222T1537")
+        native = Mock(sql=Path("/owner/sql"), runtime=Path("/owner/runtime"), client="/owner/client",
+                      endpoints=["--endpoint", "s1r1=private"])
+        outcome = {"status": "preflight_pass", "generation": "candidate", "current_generation": "current",
+                   "reader_count": 2, "current_fence_token": 63, "row_count": 80, "visible_row_count": 24,
+                   "reader_inventory_sha256": "c" * 64, "orphan_bootstrap_ready": False}
+        native.execute.return_value = canonical(outcome)
+        base = "https://cdn.jsdelivr.net/gh/statground/web-r_CDN2_community@" + COMMIT
+        proof = Path("/owner/generation-proof.json")
+        result = publisher_preflight(native, "candidate", base, proof, "current")
+        self.assertEqual(result["generation"], "candidate")
+        self.assertEqual(result["current_fence_token"], 63)
+        native.execute.assert_called_once_with(
+            Path("/owner/sql/webr_community_generation_publisher.py"),
+            ["preflight", "--generation", "candidate", "--cdn-proof", str(proof), "--cdn-base-url", base,
+             "--reader-inventory", "/owner/runtime/reader-inventory.json", "--clickhouse-client", "/owner/client",
+             "--endpoint", "s1r1=private"],
+            "community_schedule_publisher_preflight", 120,
+        )
+        for drift in ({"current_generation": "moved"}, {"reader_count": 1}, {"orphan_bootstrap_ready": True}):
+            with self.subTest(drift=drift):
+                native.execute.return_value = canonical(outcome | drift)
+                with self.assertRaisesRegex(Blocked, "community_schedule_publisher_preflight_changed"):
+                    publisher_preflight(native, "candidate", base, proof, "current")
 
 
 if __name__ == "__main__":
