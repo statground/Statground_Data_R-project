@@ -494,7 +494,22 @@ def main():
             result = verify_checkpoint(args.checkpoint)
     except (Blocked, FallbackError) as exc:
         parser.exit(1, f"{exc}\n")
-    except (OSError, KeyError, ValueError, RuntimeInputError, TypeError, BadZipFile):
+    except RuntimeInputError as exc:
+        public_diagnostics = {
+            "owner input directory identity or mode differs",
+            "owner input parent is not trusted",
+            "owner input file identity, mode or size differs",
+            "native owner runtime parent is not canonical",
+            "native owner runtime parent is unavailable",
+            "native preflight client package differs",
+            "native preflight candidate or reader verification failed",
+            "native preflight receipt or serving parent differs",
+        }
+        reason = str(exc)
+        if args.mode == "native-preflight" and reason in public_diagnostics:
+            parser.exit(1, f"community_native_preflight: {reason}\n")
+        parser.exit(1, "community_postflight_evidence_invalid\n")
+    except (OSError, KeyError, ValueError, TypeError, BadZipFile):
         parser.exit(1, "community_postflight_evidence_invalid\n")
     if result["status"] == "verified":
         result = {**{key: value for key, value in result.items() if key != "batches"},

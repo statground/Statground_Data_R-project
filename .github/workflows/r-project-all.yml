@@ -1287,7 +1287,7 @@ jobs:
       (github.event_name == 'push' && github.actor == 'statground' &&
       (startsWith(github.ref, 'refs/tags/webr-community-publish-fallback-') ||
       github.ref == 'refs/tags/webr-community-publish-bnlearn-user2027-20261213-once' ||
-      github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once' ||
+      github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once' ||
       github.ref == 'refs/tags/webr-community-publish-notebook-20261213-cdn-recovery-once') && inputs.scope == 'publication')) &&
       ((inputs.scope == 'publication' && needs.collect.result == 'skipped' && needs.cdn-export.result == 'skipped') ||
       ((inputs.scope == 'all' || inputs.scope == 'cdn') && needs.collect.result == 'success' && needs.cdn-export.result == 'success'))
@@ -1498,7 +1498,7 @@ jobs:
           fi
 
       - name: Checkout the certified Workshop-only snapshot loader
-        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once'
+        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once'
         uses: actions/checkout@v7
         with:
           repository: statground/Statground_SQL
@@ -1515,7 +1515,7 @@ jobs:
           sql_dir="docker-compose/50005_Clickhouse_Statground"
           loader="statground-sql/$sql_dir/webr_community_generation_loader.py"
           parent_args=()
-          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once" ]]; then
+          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once" ]]; then
             test "$(git -C statground-sql-workshop rev-parse HEAD)" = "$WORKSHOP_SQL_LOADER_COMMIT_SHA"
             cmp "statground-sql/$sql_dir/webr_community_generation_publisher.py" \
                 "statground-sql-workshop/$sql_dir/webr_community_generation_publisher.py"
@@ -1597,7 +1597,7 @@ jobs:
               --verify-candidate "$COMMUNITY_RUNTIME_DIR/candidate-public-rows.jsonl"
             editorial_gate+=(--require-editorial-workshop)
           fi
-          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once" ]]; then
+          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once" ]]; then
             handoff="$(python -B scripts/webr_workshop_edition_release.py)"
             editorial_gate+=(--editorial-handoff "$handoff" --workshop-editions-only)
           fi
@@ -1623,7 +1623,7 @@ jobs:
           hashes = re.compile(r"[0-9a-f]{64}")
           if report.get("export_deferred") or report.get("generation") != generation or report.get("generation_complete") is not True:
               raise SystemExit("community export did not complete the exact loader generation")
-          if os.environ.get("GITHUB_REF") == "refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once":
+          if os.environ.get("GITHUB_REF") == "refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once":
               if (report.get("editorial_handoff_status") != "selected"
                   or report.get("workshop_edition_selected_count") != 1
                   or report.get("workshop_edition_removed_count") != 0):
@@ -1704,7 +1704,7 @@ jobs:
           cat "$COMMUNITY_RUNTIME_DIR/community-cdn-verified.json"
 
       - name: Prepare the signed Workshop publication journal
-        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once'
+        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once'
         run: |
           umask 077
           handoff="$(python -B scripts/webr_workshop_edition_release.py)"
@@ -1714,14 +1714,14 @@ jobs:
             --runtime-dir "$COMMUNITY_RUNTIME_DIR" --handoff "$handoff"
           python -B scripts/verify_community_editorial_release.py native-preflight \
             --runtime-dir "$COMMUNITY_RUNTIME_DIR" --source-sha "$GITHUB_SHA" \
-            --runner-temp "$RUNNER_TEMP" --cdn-proof "$proof" \
+            --runner-temp "$COMMUNITY_RUNTIME_DIR" --cdn-proof "$proof" \
             --client-archive "$COMMUNITY_RUNTIME_DIR/clickhouse-archives/clickhouse-common-static.tgz"
 
       - name: Preflight exact application reader transition
         if: steps.publication_admission.outputs.publish == 'true'
         id: community_preflight
         run: |
-          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once" ]]; then
+          if [[ "$GITHUB_REF" == "refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once" ]]; then
             test -s "$COMMUNITY_RUNTIME_DIR/editorial-readback-plan.json"
             test -s "$COMMUNITY_RUNTIME_DIR/publisher-preflight.json"
             exit 0
@@ -1763,7 +1763,7 @@ jobs:
           client="$COMMUNITY_RUNTIME_DIR/clickhouse-client/bin/clickhouse-client"
           publisher="statground-sql/docker-compose/50005_Clickhouse_Statground/webr_community_generation_publisher.py"
           proof=web-r_CDN2_community/community/ko/generation-proof.json
-          if [[ "${GITHUB_REF:-}" == "refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once" ]]; then
+          if [[ "${GITHUB_REF:-}" == "refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once" ]]; then
             proof="$COMMUNITY_RUNTIME_DIR/signed-generation-proof.json"
           fi
           parent_sha256="$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["locale_parent_authority"])' \
@@ -1812,7 +1812,7 @@ jobs:
           PY
 
       - name: Verify the published useR! 2004 editions
-        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-journal-20261222-once'
+        if: steps.publication_admission.outputs.publish == 'true' && github.ref == 'refs/tags/webr-community-publish-user2004-editions-c351105-private-runtime-20261222-once'
         run: >-
           python -B scripts/verify_community_editorial_release.py released
           --runtime-dir "$COMMUNITY_RUNTIME_DIR"
