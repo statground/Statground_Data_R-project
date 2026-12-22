@@ -15,8 +15,8 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zoneinfo import ZoneInfo
 
-from owned_publication import (Blocked, COMMUNITY_NATIVE_STAGE_JOB, Jobs, OWNER_SCHEDULE_KEYS, REQUEST_SCHEMA, canonical, digest,
-                               private_path, signed_receipt, strict_json, verify_receipt)
+from owned_publication import (Blocked, COMMUNITY_NATIVE_RELEASE_JOB, COMMUNITY_NATIVE_STAGE_JOB, Jobs, OWNER_SCHEDULE_KEYS,
+                               REQUEST_SCHEMA, canonical, digest, private_path, signed_receipt, strict_json, verify_receipt)
 
 
 INSTALL = Path("/usr/local/libexec/webr-owned-notebook-projection")
@@ -43,7 +43,7 @@ def request_at(now, commit, kind=JOB):
     local = now.astimezone(KST)
     base = local.replace(minute=7, second=0, microsecond=0)
     slot = base + timedelta(minutes=30 * ((local.minute - 7) // 30))
-    environment = "production" if kind == COMMUNITY_NATIVE_STAGE_JOB else "testgo"
+    environment = "production" if kind in {COMMUNITY_NATIVE_STAGE_JOB, COMMUNITY_NATIVE_RELEASE_JOB} else "testgo"
     return {"schema": REQUEST_SCHEMA, "app": "webr", "job_type": kind, "target_environment": environment,
             "repository": REPOSITORY, "run_key": slot.isoformat(), "commit_sha": commit,
             "content_ids": ["r-community-generation"],

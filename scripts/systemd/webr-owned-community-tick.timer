@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule the protected Web-R Community publisher
+
+[Timer]
+OnCalendar=*-*-* *:07,37:00 Asia/Seoul
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

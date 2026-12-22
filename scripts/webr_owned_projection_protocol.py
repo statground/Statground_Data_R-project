@@ -12,6 +12,8 @@ from uuid import NAMESPACE_URL, uuid5
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 SCHEMA = "webr.owned-notebook-projection.v1"
+COMMUNITY_CDN_SCHEMA = "webr.owned-community-cdn.v1"
+COMMUNITY_EXPORT_FILES = ("loader-receipt.json", "candidate-cdn-projection.json", "candidate-public-rows.jsonl")
 PUBLIC_KEY = "60a00f32de709efb1783d6d455dc25896b19487b32a1bfdd5fd38914ef7e08e9"
 ORIGINS = ("https://testgo.web-r.org", "https://www.web-r.org", "https://web-r.org")
 NOTEBOOK_FIELDS = ("title", "description", "data_markdown", "data_rcode", "data_rcode_result",
@@ -44,6 +46,36 @@ def exact_fields(doc, fields):
 def signed(private, operation, article, handoff=None):
     body = {"schema": SCHEMA, "operation": operation, "article": article, "handoff": handoff}
     return canonical({**body, "signature": private.sign(canonical(body)).hex()})
+
+
+def sign_community_cdn(private, stage, handoff):
+    body = {"schema": COMMUNITY_CDN_SCHEMA, "stage_job_id": stage["stage_job_id"],
+            "stage_receipt_sha256": stage["stage_receipt_sha256"], "parent_sha256": stage["parent_sha256"],
+            "handoff": handoff}
+    return canonical({**body, "signature": private.sign(canonical(body)).hex()})
+
+
+def community_cdn_message(raw):
+    if not 0 < len(raw) <= MAX_HANDOFF:
+        raise ValueError("Community CDN handoff size differs")
+    record = json.loads(raw)
+    exact_fields(record, ("schema", "stage_job_id", "stage_receipt_sha256", "parent_sha256", "handoff", "signature"))
+    exact_fields(record["handoff"], ("generation", "cdn_commit", "proof_sha256", "loader_receipt_sha256"))
+    handoff = record["handoff"]
+    if (canonical(record) != raw or record["schema"] != COMMUNITY_CDN_SCHEMA
+            or not all(HASH.fullmatch(record[k]) for k in ("stage_job_id", "stage_receipt_sha256", "parent_sha256"))
+            or not GENERATION.fullmatch(handoff["generation"]) or not HEAD.fullmatch(handoff["cdn_commit"])
+            or not all(HASH.fullmatch(handoff[k]) for k in ("proof_sha256", "loader_receipt_sha256"))
+            or not re.fullmatch(r"[0-9a-f]{128}", record["signature"])):
+        raise ValueError("Community CDN handoff identity differs")
+    return record
+
+
+def verify_community_cdn(raw, public_key):
+    record = community_cdn_message(raw)
+    signature = bytes.fromhex(record.pop("signature"))
+    Ed25519PublicKey.from_public_bytes(public_key).verify(signature, canonical(record))
+    return record
 
 
 def verify(raw, public_key=PUBLIC_KEY):

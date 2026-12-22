@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for verified Web-R Community CDN handoffs
+
+[Path]
+PathChanged=/var/lib/webr-owned-notebook-projection/community-inbox
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Export and verify a protected Web-R Community CDN candidate
+ConditionPathExists=%h/.config/webr-owned-community-cdn.env
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=20min
+EnvironmentFile=%h/.config/webr-owned-community-cdn.env
+ExecStart=/usr/bin/python3 -B ${WEBR_COMMUNITY_CDN_CLIENT} --community --workspace ${WEBR_COMMUNITY_CDN_STATE} --cdn ${WEBR_COMMUNITY_CDN_CHECKOUT} --export-scripts ${WEBR_COMMUNITY_CDN_SCRIPTS} --env-file ${WEBR_COMMUNITY_CONTENT_ENV} --signer ${WEBR_COMMUNITY_CDN_SIGNER}

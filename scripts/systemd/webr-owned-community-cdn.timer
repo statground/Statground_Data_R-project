@@ -1,0 +1,9 @@
+[Unit]
+Description=Poll for an owned Web-R Community CDN candidate
+
+[Timer]
+OnCalendar=*-*-* *:*:10 Asia/Seoul
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

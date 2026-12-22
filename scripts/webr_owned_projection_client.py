@@ -13,13 +13,13 @@ from urllib.request import urlopen
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from webr_owned_projection_protocol import (GENERATION, HASH, MAX_HANDOFF, MAX_PUBLIC_BYTES, NOTEBOOK_FIELDS, canonical,
-                                            read_bounded, save, sha, signed)
+from webr_owned_projection_protocol import (COMMUNITY_EXPORT_FILES, GENERATION, HASH, MAX_HANDOFF, MAX_PUBLIC_BYTES,
+                                            NOTEBOOK_FIELDS, canonical, read_bounded, save, sha, sign_community_cdn, signed)
 
 REMOTE = ("ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
           "-oConnectTimeout=7", "lv999@192.168.0.15", "/usr/local/bin/webr-owned-notebook-projection")
 CDN_REPO = "git@github.com:statground/web-r_CDN2_community.git"
-FILES = ("loader-receipt.json", "candidate-cdn-projection.json", "candidate-public-rows.jsonl")
+FILES = COMMUNITY_EXPORT_FILES
 
 
 class Pending(RuntimeError):
@@ -36,7 +36,7 @@ def run(argv, phase, *, data=None, timeout=45, env=None):
 def remote(action, job_id=None, data=None):
     args = (*REMOTE, action) if job_id is None else (*REMOTE, action, job_id)
     raw = run(args, "owner_exchange_" + action, data=data, timeout=45)
-    if len(raw) > (64 << 20 if action == "export" else MAX_HANDOFF):
+    if len(raw) > (64 << 20 if action in {"export", "community-export"} else MAX_HANDOFF):
         raise ValueError("projection exchange response size differs")
     return json.loads(raw)
 
@@ -323,18 +323,58 @@ def reconcile(args):
     return remote("submit", data=signed(private, "publish", article, handoff))
 
 
+def reconcile_community(args):
+    status = remote("community-status")
+    if status["state"] in {"live_verified", "superseded"}:
+        stage_id = status["stage_job_id"]
+        if not HASH.fullmatch(stage_id):
+            raise ValueError("Community terminal stage identity differs")
+        store = args.workspace / stage_id
+        tree = store / "cdn"
+        if tree.exists():
+            record = json.loads(read_bounded(store / "cdn-transfer.json", MAX_HANDOFF, os.geteuid()))
+            if record["stage_binding"]["stage_job_id"] != stage_id or git(tree, "rev-parse", "HEAD") != record["cdn_commit"]:
+                raise Pending("community_worktree_cleanup_identity_differs")
+            git(args.cdn, "worktree", "remove", str(tree))
+    if status["state"] != "candidate_loaded":
+        return status
+    stage_id = status["stage_job_id"]
+    if not HASH.fullmatch(stage_id):
+        raise ValueError("Community stage identity differs")
+    bundle = remote("community-export", stage_id)
+    transfer = bundle["transfer"]
+    if (transfer["stage_job_id"] != stage_id or transfer["stage_receipt_sha256"] != status["stage_receipt_sha256"]
+            or transfer["parent_sha256"] != status["parent_sha256"]
+            or bundle["parent_authority"] != status["parent_authority"]):
+        raise Pending("community_stage_changed_during_exchange")
+    private = Ed25519PrivateKey.from_private_bytes(read_bounded(args.signer, 32, os.geteuid()))
+    store = args.workspace / stage_id
+    store.mkdir(mode=0o700, exist_ok=True)
+    locale_parent = store / "locale-parent.json"
+    save(locale_parent, canonical(bundle["parent_authority"]))
+    files = {name: base64.b64decode(raw, validate=True) for name, raw in bundle["files"].items()}
+    handoff = export_scheduled_candidate(transfer, files, stage_id, store, args.cdn, args.export_scripts,
+                                         args.env_file, locale_parent)
+    return remote("community-submit", stage_id, data=sign_community_cdn(private, transfer, handoff))
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("repository", "state", "workspace", "cdn", "publisher", "signer", "env-file", "export-scripts"):
+    parser.add_argument("--community", action="store_true")
+    for name in ("workspace", "cdn", "signer", "env-file", "export-scripts"):
         parser.add_argument("--" + name, type=Path, required=True)
+    for name in ("repository", "state", "publisher"):
+        parser.add_argument("--" + name, type=Path)
     parser.add_argument("--locale-parent", type=Path)
     args = parser.parse_args()
+    if not args.community and any(getattr(args, name) is None for name in ("repository", "state", "publisher")):
+        parser.error("Notebook mode requires --repository, --state and --publisher")
     args.workspace.mkdir(mode=0o700, exist_ok=True)
     with (args.workspace / "controller.lock").open("ab") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            result = reconcile(args)
+            result = reconcile_community(args) if args.community else reconcile(args)
         except (OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError, Pending) as error:
             result = {"state": "queued", "stage": str(error) if isinstance(error, Pending) else type(error).__name__}
         print(json.dumps(result, sort_keys=True), flush=True)

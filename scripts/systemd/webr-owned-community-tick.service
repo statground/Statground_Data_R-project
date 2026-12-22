@@ -1,0 +1,10 @@
+[Unit]
+Description=Stage the scheduled Web-R Community generation
+After=network-online.target
+ConditionPathExists=/var/lib/webr-owned-notebook-projection/community-schedule/receipt.key
+
+[Service]
+Type=oneshot
+UMask=0077
+TimeoutStartSec=20min
+ExecStart=/usr/local/bin/webr-owned-notebook-projection community-tick

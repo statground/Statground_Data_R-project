@@ -21,6 +21,7 @@ RECEIPT_SCHEMA = "owned-publication.receipt.v1"
 COMMUNITY_STAGE_JOB = "community.generation.stage"
 COMMUNITY_RELEASE_JOB = "community.generation.release"
 COMMUNITY_NATIVE_STAGE_JOB = "community.generation.native-stage"
+COMMUNITY_NATIVE_RELEASE_JOB = "community.generation.native-release"
 RULES = {
     ("webr", "notebook.preview"): ("testgo", "statground/web-r_contents", "09:30"),
     ("webr", "notebook.publish"): ("testgo", "statground/web-r_contents", "09:30"),
@@ -34,6 +35,7 @@ RULES = {
     ("webr", COMMUNITY_STAGE_JOB): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("webr", COMMUNITY_RELEASE_JOB): ("testgo", "statground/Statground_Data_R-project", ("07", "37")),
     ("webr", COMMUNITY_NATIVE_STAGE_JOB): ("production", "statground/Statground_Data_R-project", ("07", "37")),
+    ("webr", COMMUNITY_NATIVE_RELEASE_JOB): ("production", "statground/Statground_Data_R-project", ("07", "37")),
     ("mirtype", "editorial.prepare"): ("test", "statground/mirtype_contents", "09:00"),
     ("mirtype", "editorial.publish"): ("test", "statground/mirtype_contents", "09:00"),
 }
@@ -47,7 +49,9 @@ OWNER_SCHEDULE_KEYS = {
     COMMUNITY_STAGE_JOB: "community-generation-stage",
     COMMUNITY_RELEASE_JOB: "community-generation-release",
     COMMUNITY_NATIVE_STAGE_JOB: "community-generation-native-stage",
+    COMMUNITY_NATIVE_RELEASE_JOB: "community-generation-native-release",
 }
+COMMUNITY_ARTIFACT_JOBS = {COMMUNITY_STAGE_JOB, COMMUNITY_RELEASE_JOB, COMMUNITY_NATIVE_STAGE_JOB, COMMUNITY_NATIVE_RELEASE_JOB}
 REQUEST_FIELDS = {"schema", "app", "job_type", "target_environment", "run_key", "repository",
                   "commit_sha", "content_ids", "idempotency_key"}
 PUBLICATION_FIELDS = {"artifact_sha256", "manifest_sha256", "expected_parent_generation"}
@@ -105,7 +109,7 @@ def normalize(body):
         raise RequestError("invalid_request")
     app, kind = body["app"], body["job_type"]
     rule = RULES.get((app, kind))
-    carries_artifact = kind in SOURCE_JOB or kind in {COMMUNITY_STAGE_JOB, COMMUNITY_RELEASE_JOB, COMMUNITY_NATIVE_STAGE_JOB}
+    carries_artifact = kind in SOURCE_JOB or kind in COMMUNITY_ARTIFACT_JOBS
     fields = REQUEST_FIELDS | PUBLICATION_FIELDS if carries_artifact else REQUEST_FIELDS
     if rule is None or set(body) != fields or body["schema"] != REQUEST_SCHEMA:
         raise RequestError("unregistered_job")
@@ -235,6 +239,13 @@ class Jobs:
     def get(self, job_id):
         with closing(self.connect()) as db:
             return self.row(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+
+    def by_idempotency_key(self, key):
+        with closing(self.connect()) as db:
+            return self.row(db.execute(
+                "SELECT jobs.* FROM jobs JOIN request_keys ON jobs.id = request_keys.job_id WHERE request_keys.key = ?",
+                (key,),
+            ).fetchone())
 
     def pending(self):
         with closing(self.connect()) as db:

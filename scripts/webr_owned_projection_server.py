@@ -133,6 +133,12 @@ def request_json(origin, route, data):
     return json.loads(raw)
 
 
+def require_idle_runner():
+    workers = command(["/usr/bin/ps", "-U", str(RUNNER[0]), "-o", "comm="], "runner_status", 5)
+    if not all(x in {"MainThread", "Runner.Listener", "runsvc.sh"} for x in workers.decode().split()):
+        raise Hold("runner_busy")
+
+
 def check_readers(article):
     title = None
     for origin in ORIGINS:
@@ -400,9 +406,7 @@ def run_request(request):
     if request["operation"] == "load" and state.get("state") == "candidate_loaded":
         return
     try:
-        workers = command(["/usr/bin/ps", "-U", str(RUNNER[0]), "-o", "comm="], "runner_status", 5)
-        if not all(x in {"MainThread", "Runner.Listener", "runsvc.sh"} for x in workers.decode().split()):
-            raise Hold("runner_busy")
+        require_idle_runner()
         check_readers(article)
         config = json.loads(read_bounded(SETTINGS, MAX_HANDOFF, 0))
         if not work.exists():
@@ -488,11 +492,16 @@ def exchange(action, job_id=None):
 def main():
     os.umask(0o077)
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action", choices=("run", "submit", "status", "export"))
+    cli.add_argument("action", choices=("run", "submit", "status", "export", "community-tick", "community-drain",
+                                        "community-status", "community-export", "community-submit"))
     cli.add_argument("job_id", nargs="?")
     arguments = cli.parse_args()
     if arguments.action == "run":
         server()
+    elif arguments.action.startswith("community-"):
+        from webr_owned_community_worker import main as community
+
+        return community(arguments.action, arguments.job_id)
     else:
         print(json.dumps(exchange(arguments.action, arguments.job_id), sort_keys=True))
 
