@@ -23,7 +23,7 @@ def candidate_artifacts(candidate, parent_sha256, test_scope):
             "expected_parent_generation": parent_sha256}
 
 
-def proof_evidence(proof, candidate):
+def proof_evidence(proof, candidate, test_scope):
     if (proof.generation_id != candidate.generation or proof.row_count != len(candidate.rows)
             or proof.cdn_item_count <= 0 or not 0 < proof.cdn_item_count <= proof.visible_row_count <= proof.row_count
             or any(getattr(proof, field) != getattr(candidate, field) for field in
@@ -31,7 +31,8 @@ def proof_evidence(proof, candidate):
         raise Blocked("community_candidate_stage_proof_differs")
     return {"generation": proof.generation_id, "rows": proof.row_count, "visible_rows": proof.visible_row_count,
             "cdn_rows": proof.cdn_item_count, "cdn_identity_hash": proof.cdn_identity_hash,
-            "native_proof_sha256": digest(canonical(proof.shared())), "publication_executed": False}
+            "native_proof_sha256": digest(canonical(proof.shared())), "test_scope": test_scope,
+            "publication_executed": False}
 
 
 def require_test_endpoints(loader, test_scope):
@@ -64,14 +65,14 @@ def stage_candidate(jobs, key, request, parent_sha256, test_scope, candidate, lo
         if job["state"] == "queued":
             require_test_endpoints(loader, test_scope)
             job = jobs.advance(job, "running")
-            evidence = proof_evidence(loader.load(candidate), candidate)
+            evidence = proof_evidence(loader.load(candidate), candidate, test_scope)
             job = jobs.advance(job, "validated", signed_receipt(key, job, "validated", evidence))
         if job["state"] in {"validated", "test_verified"}:
             receipt = verify_receipt(key, job["receipt"])
             if receipt["request"] != job["request"] or receipt["stage"] != job["state"]:
                 raise Blocked("community_candidate_stage_checkpoint_differs")
             require_test_endpoints(loader, test_scope)
-            observed = proof_evidence(loader.publisher.evidence(candidate.generation), candidate)
+            observed = proof_evidence(loader.publisher.evidence(candidate.generation), candidate, test_scope)
             if observed != receipt["evidence"]:
                 raise Blocked("community_candidate_stage_readback_differs")
             if job["state"] == "validated":
