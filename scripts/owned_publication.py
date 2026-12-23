@@ -173,6 +173,9 @@ class Jobs:
                 CREATE TABLE IF NOT EXISTS request_keys(
                     key TEXT PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id)
                 );
+                CREATE TABLE IF NOT EXISTS dot_test_status(
+                    job_id TEXT PRIMARY KEY REFERENCES jobs(id), summary BLOB NOT NULL, checked_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS shadow_heads(lane TEXT PRIMARY KEY, generation TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS shadow_handoffs(
                     identity TEXT PRIMARY KEY, lane TEXT NOT NULL, generation TEXT NOT NULL,
@@ -225,6 +228,32 @@ class Jobs:
                 "OR (state='test_verified' AND json_extract(CAST(request AS TEXT),'$.artifact_sha256') IS NOT NULL) "
                 "ORDER BY created_at,id"
             )]
+
+    def dot_relay_batch(self, app, limit):
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT j.id,j.request FROM jobs j LEFT JOIN dot_test_status t ON j.id=t.job_id "
+                "WHERE json_extract(CAST(j.request AS TEXT),'$.app')=? "
+                "AND COALESCE(json_extract(CAST(t.summary AS TEXT),'$.state'),'') NOT IN ('test_verified','live_verified') "
+                "ORDER BY COALESCE(t.checked_at,''),j.created_at,j.id LIMIT ?", (app, limit),
+            )
+            return [(row["id"], json.loads(row["request"])) for row in rows]
+
+    def dot_test_status(self, job_id):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT summary,checked_at FROM dot_test_status WHERE job_id=?", (job_id,)).fetchone()
+            return {**json.loads(row["summary"]), "checked_at": row["checked_at"]} if row else None
+
+    def record_dot_test_status(self, job_id, summary):
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT INTO dot_test_status VALUES(?,?,?) "
+                "ON CONFLICT(job_id) DO UPDATE SET checked_at=excluded.checked_at,summary=CASE "
+                "WHEN json_extract(CAST(excluded.summary AS TEXT),'$.reason')='test_intake_unavailable' "
+                "AND json_extract(CAST(dot_test_status.summary AS TEXT),'$.state')<>'queued' "
+                "THEN dot_test_status.summary ELSE excluded.summary END",
+                (job_id, canonical(summary), timestamp()),
+            )
 
     def waiting_for_owner_selection(self):
         with closing(self.connect()) as db:
@@ -405,7 +434,11 @@ def handler(jobs, credentials, dot_states=None):
                 job = store.get(route[2]) if route[1] == app else None
                 if not job or job["request"]["app"] != app or job["request"]["job_type"] not in DOT_JOBS[app]:
                     return self.respond(404, {"error": "not_found"})
-                return self.respond(200, dot_job(job))
+                status = dot_job(job)
+                observed = store.dot_test_status(job["job_id"])
+                if observed is not None:
+                    status["test"] = observed
+                return self.respond(200, status)
             path = re.fullmatch(API_PATH + r"/([a-f0-9]{64})(/receipt)?", self.path)
             if not path or jobs is None:
                 return self.respond(404, {"error": "not_found"})

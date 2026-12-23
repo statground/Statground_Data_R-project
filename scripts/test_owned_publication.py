@@ -21,6 +21,7 @@ from owned_publication_workers import (Worker, build_community_digest, discover_
                                        discover_notebook, scheduled_requests, stage_mirtype_test, verify_community, verify_community_digest,
                                        verify_l0, verify_notebook)
 import publish_webr_editorial_notebook as notebook
+from relay_dot_publication import observe, relay_request
 import qualify_webr_community_locales as locale_preflight
 import qualify_webr_workshop_covers as cover_preflight
 
@@ -614,6 +615,34 @@ class OwnedPublicationTests(unittest.TestCase):
             self.assertIsNotNone(mirtype_state.get(body["job_id"]))
             self.assertIsNone(self.jobs.get(body["job_id"]))
             self.assertEqual(404, self.call(origin, API_PATH, "webr", "submit", request())[0])
+
+    def test_operations_ingress_relays_to_test_without_replacing_terminal_proof(self):
+        owner_queue = Jobs(self.root / "owner-ingress")
+        job, created = owner_queue.submit(request())
+        self.assertTrue(created)
+        job_id = job["job_id"]
+        (exported, original), = owner_queue.dot_relay_batch("webr", 12)
+        self.assertEqual(job_id, exported)
+
+        def test_submit(body):
+            state, _ = self.jobs.submit(body)
+            return {"job_id": state["job_id"], "state": state["state"], "checkpoint": state["checkpoint"],
+                    "receipt_available": bool(state["receipt"])}
+
+        summary = relay_request(exported, original, test_submit)
+        self.assertEqual("queued", summary["state"])
+        self.assertEqual(summary, relay_request(exported, original, test_submit))
+        self.assertEqual([job_id], self.jobs.pending())
+        with self.assertRaisesRegex(ValueError, "request identity"):
+            relay_request(exported, {**original, "commit_sha": "c" * 40}, test_submit)
+        observe({"webr": owner_queue}, [["webr", job_id, {**summary, "state": "validated", "checkpoint": "validated"}]])
+        delayed = {**summary, "reason": "test_intake_unavailable"}
+        observe({"webr": owner_queue}, [["webr", job_id, delayed]])
+        self.assertEqual("validated", owner_queue.dot_test_status(job_id)["state"])
+        observe({"webr": owner_queue}, [["webr", job_id, {**summary, "state": "test_verified", "checkpoint": "test_verified"}]])
+        self.assertEqual([], owner_queue.dot_relay_batch("webr", 12))
+        self.assertEqual("queued", owner_queue.get(job_id)["state"])
+        self.assertEqual(0, self.effect_count())
 
     def test_owner_tick_reopens_only_jobs_with_new_exact_selection(self):
         job, _ = self.jobs.submit(request())
