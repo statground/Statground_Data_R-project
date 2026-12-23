@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from owned_publication import (API_PATH, REQUEST_SCHEMA, Blocked, Conflict, Credentials, Jobs, RequestError,
+from owned_publication import (API_PATH, DOT_PATH, REQUEST_SCHEMA, Blocked, Conflict, Credentials, Jobs, RequestError,
                                canonical, digest, handler, signed_receipt, verify_receipt)
 from owned_publication_workers import (Worker, build_community_digest, discover_community_digest,
                                        discover_community_digest_application,
@@ -554,6 +554,58 @@ class OwnedPublicationTests(unittest.TestCase):
             self.assertEqual(400, self.call(origin, API_PATH, "webr", "submit", request(run_key="2026-12-14T09:31:00+09:00"))[0])
             alias = request(idempotency_key="same-request-other-producer")
             self.assertEqual(job_id, self.call(origin, API_PATH, "webr", "submit", alias)[1]["job_id"])
+
+    def test_dot_submission_reuses_scheduled_job_without_publication_authority(self):
+        dot = {app: {role: secrets.token_hex(32) for role in ("read", "submit")}
+               for app in ("webr", "mirtype")}
+        credentials = Credentials(self.tokens, dot)
+        for app, roles in dot.items():
+            self.tokens[app].update({"dot_" + name: token for name, token in roles.items()})
+        webr, mirtype = f"{DOT_PATH}/webr/jobs", f"{DOT_PATH}/mirtype/jobs"
+        with service(self.jobs, credentials) as origin, ThreadPoolExecutor(max_workers=8) as pool:
+            responses = list(pool.map(lambda _: self.call(origin, webr, "webr", "dot_submit", request()), range(8)))
+            self.assertEqual([202] + [200] * 7, sorted((code for code, _ in responses), reverse=True))
+            ids = {body["job_id"] for _, body in responses}
+            self.assertEqual(1, len(ids))
+            job_id = ids.pop()
+            code, from_timer = self.call(origin, API_PATH, "webr", "submit", request())
+            self.assertEqual((200, job_id), (code, from_timer["job_id"]))
+            self.assertEqual([job_id], self.jobs.pending())
+            self.assertEqual(409, self.call(origin, webr, "webr", "dot_submit", request(commit_sha="b" * 40))[0])
+            self.assertEqual(400, self.call(origin, webr, "webr", "dot_submit", request(target_environment="prod"))[0])
+            apply = request(job_type="notebook.publish", artifact_sha256=PARENT, manifest_sha256=PARENT,
+                            expected_parent_generation=PARENT)
+            self.assertEqual(403, self.call(origin, webr, "webr", "dot_submit", apply)[0])
+            self.assertEqual(403, self.call(origin, mirtype, "webr", "dot_submit", request())[0])
+            self.assertEqual(401, self.call(origin, API_PATH, "webr", "dot_submit", request())[0])
+            self.assertEqual(401, self.call(origin, webr, "webr", "submit", request())[0])
+            self.assertEqual(401, self.call(origin, webr, "webr", "dot_read", request())[0])
+            self.assertEqual(404, self.call(origin, f"{DOT_PATH}/statground/jobs", "webr", "dot_submit", request())[0])
+
+            first = Worker(self.jobs, credentials.keys, [], {}).run(job_id)
+            self.assertEqual("blocked", first["state"])
+            status = webr + "/" + job_id
+            code, body = self.call(origin, status, "webr", "dot_read")
+            self.assertEqual((200, "blocked", False), (code, body["state"], body["receipt_available"]))
+            self.assertNotIn("receipt", body)
+            self.assertEqual(404, self.call(origin, status + "/receipt", "webr", "dot_read")[0])
+            self.assertEqual(404, self.call(origin, status, "mirtype", "dot_read")[0])
+            self.assertEqual(401, self.call(origin, status, "webr", "dot_submit")[0])
+            self.assertEqual(0, self.effect_count())
+
+            article = request(app="mirtype", job_type="editorial.prepare", target_environment="test",
+                              repository="statground/mirtype_contents", run_key="2026-12-14T09:00:00+09:00")
+            code, body = self.call(origin, mirtype, "mirtype", "dot_submit", article)
+            self.assertEqual(202, code)
+            self.assertEqual(200, self.call(origin, mirtype + "/" + body["job_id"], "mirtype", "dot_read")[0])
+
+    def test_dot_credentials_cannot_reuse_owner_tokens_or_enable_unbound_apps(self):
+        duplicate = {"webr": {"read": self.tokens["webr"]["read"], "submit": secrets.token_hex(32)}}
+        with self.assertRaisesRegex(ValueError, "distinct per-app"):
+            Credentials(self.tokens, duplicate)
+        unbound = {"statground": {"read": secrets.token_hex(32), "submit": secrets.token_hex(32)}}
+        with self.assertRaisesRegex(ValueError, "invalid Dot role"):
+            Credentials(self.tokens, unbound)
 
     def test_signature_rejects_tampering(self):
         job, _ = self.jobs.submit(request())

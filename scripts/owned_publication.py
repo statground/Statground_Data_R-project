@@ -40,6 +40,11 @@ HEX = re.compile(r"[a-f0-9]{64}")
 KEY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:-]{7,159}")
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:00\+09:00")
 API_PATH = "/internal/v1/jobs"
+DOT_PATH = "/internal/v1/dot"
+DOT_JOBS = {"webr": frozenset({"notebook.preview", "community.review"}),
+            "mirtype": frozenset({"editorial.prepare"})}
+DOT_ROUTE = re.compile(re.escape(DOT_PATH) + r"/([a-z]+)/jobs(?:/([a-f0-9]{64}))?")
+PUBLIC_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
 MAX_REQUEST = 24 * 1024
 
 
@@ -281,7 +286,7 @@ class Jobs:
 
 
 class Credentials:
-    def __init__(self, config):
+    def __init__(self, config, dot=None):
         self.roles = []
         fingerprints = set()
         for app, roles in config.items():
@@ -294,6 +299,18 @@ class Credentials:
                 if role != "receipt_key":
                     self.roles.append((app, role, token))
         self.keys = {app: bytes.fromhex(roles["receipt_key"]) for app, roles in config.items()}
+        if dot is None:
+            dot = {}
+        if not isinstance(dot, dict):
+            raise ValueError("invalid Dot credential configuration")
+        for app, roles in dot.items():
+            if app not in DOT_JOBS or app not in config or not isinstance(roles, dict) or set(roles) != {"read", "submit"}:
+                raise ValueError("invalid Dot role configuration")
+            for role, token in roles.items():
+                if not matches(HEX, token) or token in fingerprints:
+                    raise ValueError("distinct per-app credentials required")
+                fingerprints.add(token)
+                self.roles.append((app, "dot_" + role, token))
 
     def lookup(self, header, role):
         if not header or not header.startswith("Bearer "):
@@ -308,6 +325,13 @@ class Credentials:
 def public_job(job):
     return {"schema": "owned-publication.state.v1", **{k: v for k, v in job.items() if k != "receipt"},
             "receipt_available": job["receipt"] is not None}
+
+
+def dot_job(job):
+    status = public_job(job)
+    if status["reason"] and not matches(PUBLIC_REASON, status["reason"]):
+        status["reason"] = "owner_review_required"
+    return status
 
 
 def handler(jobs, credentials):
@@ -325,13 +349,17 @@ def handler(jobs, credentials):
             self.wfile.write(body)
 
         def do_POST(self):
-            if self.path != API_PATH:
+            route = DOT_ROUTE.fullmatch(self.path)
+            if self.path != API_PATH and (route is None or route[2] is not None or route[1] not in DOT_JOBS):
                 return self.respond(404, {"error": "not_found"})
-            app = credentials.lookup(self.headers.get("Authorization"), "submit")
+            role = "dot_submit" if route else "submit"
+            app = credentials.lookup(self.headers.get("Authorization"), role)
             if app is None:
                 return self.respond(401, {"error": "unauthorized"})
+            if route and route[1] != app:
+                return self.respond(403, {"error": "app_scope"})
             try:
-                length = self.headers.get("Content-Length", "")
+                length, = self.headers.get_all("Content-Length", [])
                 if (self.headers.get("Transfer-Encoding") or not length.isascii() or not length.isdecimal()
                         or not 0 < int(length) <= MAX_REQUEST or self.headers.get_content_type() != "application/json"):
                     raise RequestError("invalid_body")
@@ -339,7 +367,13 @@ def handler(jobs, credentials):
                 data = normalize(strict_json(self.rfile.read(int(length))))
                 if data["app"] != app:
                     return self.respond(403, {"error": "app_scope"})
+                if route:
+                    if data["job_type"] not in DOT_JOBS[app]:
+                        return self.respond(403, {"error": "job_scope"})
+                    data["idempotency_key"] = "dot:" + app + ":" + digest(data["idempotency_key"].encode("ascii"))
                 job, created = jobs.submit(data)
+                if route:
+                    return self.respond(202 if created else 200, dot_job(job))
                 self.respond(201 if created else 200, public_job(job))
             except Conflict:
                 self.respond(409, {"error": "idempotency_conflict"})
@@ -347,6 +381,17 @@ def handler(jobs, credentials):
                 self.respond(400, {"error": "invalid_request"})
 
         def do_GET(self):
+            route = DOT_ROUTE.fullmatch(self.path)
+            if route:
+                if route[1] not in DOT_JOBS or route[2] is None:
+                    return self.respond(404, {"error": "not_found"})
+                app = credentials.lookup(self.headers.get("Authorization"), "dot_read")
+                if app is None:
+                    return self.respond(401, {"error": "unauthorized"})
+                job = jobs.get(route[2]) if route[1] == app else None
+                if not job or job["request"]["app"] != app or job["request"]["job_type"] not in DOT_JOBS[app]:
+                    return self.respond(404, {"error": "not_found"})
+                return self.respond(200, dot_job(job))
             path = re.fullmatch(API_PATH + r"/([a-f0-9]{64})(/receipt)?", self.path)
             if not path:
                 return self.respond(404, {"error": "not_found"})
@@ -367,10 +412,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", required=True, type=Path)
     parser.add_argument("--credentials", required=True, type=Path)
+    parser.add_argument("--dot-credentials", type=Path, help="private credentials for TEST-only Dot intake")
     parser.add_argument("--port", type=int, default=9081)
     args = parser.parse_args()
     os.umask(0o077)
-    credentials = Credentials(strict_json(private_path(args.credentials).read_bytes()))
+    dot = strict_json(private_path(args.dot_credentials).read_bytes()) if args.dot_credentials else None
+    credentials = Credentials(strict_json(private_path(args.credentials).read_bytes()), dot)
     jobs = Jobs(args.state)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler(jobs, credentials)) as server:
         server.serve_forever()
