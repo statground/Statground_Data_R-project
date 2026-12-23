@@ -54,8 +54,8 @@ def notebook_fixture(body, _approval, _out):
 
 
 @contextmanager
-def service(store, creds):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler(store, creds))
+def service(store, creds, dot_states=None):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler(store, creds, dot_states))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -598,6 +598,22 @@ class OwnedPublicationTests(unittest.TestCase):
             code, body = self.call(origin, mirtype, "mirtype", "dot_submit", article)
             self.assertEqual(202, code)
             self.assertEqual(200, self.call(origin, mirtype + "/" + body["job_id"], "mirtype", "dot_read")[0])
+
+    def test_dot_only_service_uses_distinct_state_and_hides_owner_api(self):
+        dot = {app: {role: secrets.token_hex(32) for role in ("read", "submit")}
+               for app in ("webr", "mirtype")}
+        credentials = Credentials({}, dot, dot_only=True)
+        for app, roles in dot.items():
+            self.tokens[app].update({"dot_" + name: token for name, token in roles.items()})
+        mirtype_state = Jobs(self.root / "mirtype")
+        with service(None, credentials, {"webr": self.jobs, "mirtype": mirtype_state}) as origin:
+            article = request(app="mirtype", job_type="editorial.prepare", target_environment="test",
+                              repository="statground/mirtype_contents", run_key="2026-12-14T09:00:00+09:00")
+            code, body = self.call(origin, f"{DOT_PATH}/mirtype/jobs", "mirtype", "dot_submit", article)
+            self.assertEqual(202, code)
+            self.assertIsNotNone(mirtype_state.get(body["job_id"]))
+            self.assertIsNone(self.jobs.get(body["job_id"]))
+            self.assertEqual(404, self.call(origin, API_PATH, "webr", "submit", request())[0])
 
     def test_owner_tick_reopens_only_jobs_with_new_exact_selection(self):
         job, _ = self.jobs.submit(request())

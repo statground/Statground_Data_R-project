@@ -294,7 +294,7 @@ class Jobs:
 
 
 class Credentials:
-    def __init__(self, config, dot=None):
+    def __init__(self, config, dot=None, *, dot_only=False):
         self.roles = []
         fingerprints = set()
         for app, roles in config.items():
@@ -312,7 +312,8 @@ class Credentials:
         if not isinstance(dot, dict):
             raise ValueError("invalid Dot credential configuration")
         for app, roles in dot.items():
-            if app not in DOT_JOBS or app not in config or not isinstance(roles, dict) or set(roles) != {"read", "submit"}:
+            if (app not in DOT_JOBS or not (dot_only or app in config)
+                    or not isinstance(roles, dict) or set(roles) != {"read", "submit"}):
                 raise ValueError("invalid Dot role configuration")
             for role, token in roles.items():
                 if not matches(HEX, token) or token in fingerprints:
@@ -342,7 +343,7 @@ def dot_job(job):
     return status
 
 
-def handler(jobs, credentials):
+def handler(jobs, credentials, dot_states=None):
     class API(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -358,7 +359,10 @@ def handler(jobs, credentials):
 
         def do_POST(self):
             route = DOT_ROUTE.fullmatch(self.path)
-            if self.path != API_PATH and (route is None or route[2] is not None or route[1] not in DOT_JOBS):
+            if route:
+                if route[2] is not None or route[1] not in DOT_JOBS:
+                    return self.respond(404, {"error": "not_found"})
+            elif self.path != API_PATH or jobs is None:
                 return self.respond(404, {"error": "not_found"})
             role = "dot_submit" if route else "submit"
             app = credentials.lookup(self.headers.get("Authorization"), role)
@@ -379,7 +383,8 @@ def handler(jobs, credentials):
                     if data["job_type"] not in DOT_JOBS[app]:
                         return self.respond(403, {"error": "job_scope"})
                     data["idempotency_key"] = "dot:" + app + ":" + digest(data["idempotency_key"].encode("ascii"))
-                job, created = jobs.submit(data)
+                store = dot_states[app] if route and dot_states is not None else jobs
+                job, created = store.submit(data)
                 if route:
                     return self.respond(202 if created else 200, dot_job(job))
                 self.respond(201 if created else 200, public_job(job))
@@ -396,12 +401,13 @@ def handler(jobs, credentials):
                 app = credentials.lookup(self.headers.get("Authorization"), "dot_read")
                 if app is None:
                     return self.respond(401, {"error": "unauthorized"})
-                job = jobs.get(route[2]) if route[1] == app else None
+                store = dot_states[app] if dot_states is not None else jobs
+                job = store.get(route[2]) if route[1] == app else None
                 if not job or job["request"]["app"] != app or job["request"]["job_type"] not in DOT_JOBS[app]:
                     return self.respond(404, {"error": "not_found"})
                 return self.respond(200, dot_job(job))
             path = re.fullmatch(API_PATH + r"/([a-f0-9]{64})(/receipt)?", self.path)
-            if not path:
+            if not path or jobs is None:
                 return self.respond(404, {"error": "not_found"})
             app = credentials.lookup(self.headers.get("Authorization"), "read")
             if app is None:
@@ -418,16 +424,32 @@ def handler(jobs, credentials):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state", required=True, type=Path)
-    parser.add_argument("--credentials", required=True, type=Path)
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--credentials", type=Path)
+    parser.add_argument("--dot-states", type=Path, help="private per-app state bindings for Dot-only intake")
     parser.add_argument("--dot-credentials", type=Path, help="private credentials for TEST-only Dot intake")
     parser.add_argument("--port", type=int, default=9081)
     args = parser.parse_args()
     os.umask(0o077)
     dot = strict_json(private_path(args.dot_credentials).read_bytes()) if args.dot_credentials else None
-    credentials = Credentials(strict_json(private_path(args.credentials).read_bytes()), dot)
-    jobs = Jobs(args.state)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler(jobs, credentials)) as server:
+    if args.dot_states:
+        if args.state or args.credentials or not dot:
+            parser.error("Dot-only intake requires Dot state and credentials files")
+        bindings = strict_json(private_path(args.dot_states).read_bytes())
+        if not isinstance(bindings, dict) or set(bindings) != set(dot):
+            parser.error("Dot state and credential apps must match")
+        paths = [Path(value) for value in bindings.values()]
+        if any(not path.is_absolute() for path in paths) or len(set(path.resolve() for path in paths)) != len(paths):
+            parser.error("Dot state directories must be distinct absolute paths")
+        credentials = Credentials({}, dot, dot_only=True)
+        states = {app: Jobs(Path(root)) for app, root in bindings.items()}
+        api = handler(None, credentials, states)
+    else:
+        if not args.state or not args.credentials:
+            parser.error("owner API requires state and credentials files")
+        credentials = Credentials(strict_json(private_path(args.credentials).read_bytes()), dot)
+        api = handler(Jobs(args.state), credentials)
+    with ThreadingHTTPServer(("127.0.0.1", args.port), api) as server:
         server.serve_forever()
 
 
