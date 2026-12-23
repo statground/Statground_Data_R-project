@@ -226,6 +226,14 @@ class Jobs:
                 "ORDER BY created_at,id"
             )]
 
+    def waiting_for_owner_selection(self):
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT id,request FROM jobs WHERE state='blocked' AND checkpoint='queued' "
+                "AND reason='owner_selection_missing' ORDER BY created_at,id"
+            )
+            return [(row["id"], json.loads(row["request"])) for row in rows]
+
     def advance(self, job, state, receipt=None, reason=None):
         old = job["checkpoint"]
         checkpoint = old if state in {"failed", "blocked"} else state

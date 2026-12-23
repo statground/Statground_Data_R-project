@@ -873,16 +873,20 @@ VERIFY = {"notebook.preview": verify_notebook, "community.review": verify_commun
           "editorial.prepare": verify_mirtype}
 
 
-def approval_for(approvals, request):
+def find_approval(approvals, request):
     kind = SOURCE_JOB.get(request["job_type"], request["job_type"])
     fields = ("app", "repository", "commit_sha", "content_ids")
     selected = [a for a in approvals if a.get("job_type") == kind
                 and all(a.get(k) == request[k] for k in fields)
                 and (a.get("run_key") == request["run_key"]
                      or kind == "community.digest" and a.get("run_key") == "daily")]
-    if len(selected) != 1:
+    return selected[0] if len(selected) == 1 else None
+
+
+def approval_for(approvals, request):
+    approval = find_approval(approvals, request)
+    if approval is None:
         raise Blocked("owner_selection_missing")
-    approval = selected[0]
     exact_repo(approval["repository_path"], request["repository"], request["commit_sha"])
     return approval
 
@@ -932,12 +936,23 @@ class Worker:
             raise Blocked("artifact_proof_mismatch")
         return artifact, evidence
 
-    def run(self, job_id, *, retry=False):
+    def run_due(self):
+        for identifier in self.jobs.pending():
+            yield self.run(identifier)
+        for identifier, request in self.jobs.waiting_for_owner_selection():
+            if find_approval(self.approvals, request) is not None:
+                yield self.run(identifier, retry=True, only_if_waiting_for_selection=True)
+
+    def run(self, job_id, *, retry=False, only_if_waiting_for_selection=False):
         lock = self.jobs.lock(job_id)
         if lock is None:
             return None
         with lock:
             job = self.jobs.get(job_id)
+            if only_if_waiting_for_selection and (
+                    job["state"], job["checkpoint"], job["reason"]) != (
+                    "blocked", "queued", "owner_selection_missing"):
+                return job
             request = job["request"]
             kind = request["job_type"]
             if (job["state"] in {"blocked", "failed"} and not retry or job["state"] == "live_verified"
@@ -1250,8 +1265,8 @@ def main():
     worker = Worker(jobs, creds.keys, json.loads(private_path(args.approvals).read_bytes()))
     if args.retry is not None and (not matches(HEX, args.retry) or jobs.get(args.retry) is None):
         parser.error("unknown job")
-    for identifier in ([args.retry] if args.retry is not None else jobs.pending()):
-        result = worker.run(identifier, retry=args.retry is not None)
+    results = [worker.run(args.retry, retry=True)] if args.retry is not None else worker.run_due()
+    for result in results:
         if result is not None:
             print(canonical({k: result[k] for k in ("job_id", "state", "checkpoint", "reason")}).decode())
 

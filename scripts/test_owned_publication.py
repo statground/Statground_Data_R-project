@@ -599,6 +599,25 @@ class OwnedPublicationTests(unittest.TestCase):
             self.assertEqual(202, code)
             self.assertEqual(200, self.call(origin, mirtype + "/" + body["job_id"], "mirtype", "dot_read")[0])
 
+    def test_owner_tick_reopens_only_jobs_with_new_exact_selection(self):
+        job, _ = self.jobs.submit(request())
+        candidate = Worker(self.jobs, self.credentials.keys, [], {})
+        self.assertEqual("owner_selection_missing", list(candidate.run_due())[0]["reason"])
+        self.assertEqual([], list(candidate.run_due()))
+        wrong_head = Worker(self.jobs, self.credentials.keys, [{**self.approval, "commit_sha": "b" * 40}], {})
+        self.assertEqual([], list(wrong_head.run_due()))
+
+        check = Mock(side_effect=Blocked("notebook_testgo_readback"))
+        approved = Worker(self.jobs, self.credentials.keys, [self.approval], {"notebook.preview": check})
+        with (patch("owned_publication_workers.exact_repo"),
+              patch.dict("owned_publication_workers.BUILD", {"notebook.preview": notebook_fixture})):
+            resumed, = approved.run_due()
+            self.assertEqual((job["job_id"], "blocked", "validated", "notebook_testgo_readback"),
+                             (resumed["job_id"], resumed["state"], resumed["checkpoint"], resumed["reason"]))
+            self.assertEqual([], list(approved.run_due()))
+            check.assert_called_once()
+        self.assertEqual(0, self.effect_count())
+
     def test_dot_credentials_cannot_reuse_owner_tokens_or_enable_unbound_apps(self):
         duplicate = {"webr": {"read": self.tokens["webr"]["read"], "submit": secrets.token_hex(32)}}
         with self.assertRaisesRegex(ValueError, "distinct per-app"):
