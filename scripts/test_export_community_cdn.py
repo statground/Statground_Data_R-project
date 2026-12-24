@@ -60,6 +60,26 @@ class CommunityCDNExportTest(unittest.TestCase):
                 with self.assertRaisesRegex(Blocked, "inheritance_parent_changed"):
                     workshop_cover_documents(root, items, {}, token, parent_revision=parent_revision)
 
+    def test_article_release_keeps_the_certified_workshop_cover_metadata(self):
+        from community_workshop_cdn import workshop_cover_documents
+
+        body = b"RIFFabcdWEBPapproved"
+        path = f"community/ko/workshop/covers/{hashlib.sha256(body).hexdigest()}.webp"
+        token = "a" * 64
+        parent_revision = "b" * 40
+        asset = {"uuid": "event", "path": path, "alt": "Localized cover text"}
+        original = {"slug": "event", "uuid": "event", "active": True,
+                    "cover_image_path": path, "cover_image_alt": "Certified cover text"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            items = {"event": dict(original)}
+            with (patch("community_workshop_cdn.live_covers", return_value=(token, {"event": asset})),
+                  patch("community_workshop_cdn.source_file", return_value=body)):
+                self.assertEqual(workshop_cover_documents(
+                    Path(directory), items, {}, token, parent_revision=parent_revision, preserve_metadata=True,
+                ), {path: body})
+            self.assertEqual(items["event"], original)
+
     def test_reviewed_cover_updates_the_existing_item_and_detail_only(self) -> None:
         items = {}
         payloads = {}

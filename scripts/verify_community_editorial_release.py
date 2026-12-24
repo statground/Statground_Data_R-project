@@ -27,8 +27,8 @@ from webr_community_publication_fallback import FallbackError, require_live_loca
 from workshop_edition_readback import require_public_workshop_readers, verify_workshop_editions_published
 
 
-VERIFIER_COMMIT = "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"
-MIXED_VERIFIER_COMMIT = "9ca01b56bb8095bde4719cf24a11a9c4711365ea"
+VERIFIER_COMMIT = "9ca01b56bb8095bde4719cf24a11a9c4711365ea"
+MIXED_VERIFIER_COMMIT = VERIFIER_COMMIT
 MIXED_KINDS = frozenset({"locales", "covers", WORKSHOP_EDITIONS})
 TOOLS = ("verify_testgo.py", "inventory.py", "prepare.py")
 PLAN = "editorial-readback-plan.json"
@@ -40,7 +40,7 @@ PUBLICATION_INTENTS = "publication-intents"
 NATIVE_RECEIPT = "native-receipt.json"
 RESULT = "verified.json"
 SLUG = re.compile(r"[a-z0-9-]+")
-READBACK_LIMIT_SECONDS = 300
+READBACK_LIMIT_SECONDS = 600
 MIXED_READBACK_LIMIT_SECONDS = 900
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 

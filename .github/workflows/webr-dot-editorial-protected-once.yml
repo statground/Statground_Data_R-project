@@ -2,7 +2,7 @@ name: Publish the approved Web-R Dot editorial batch once
 
 on:
   push:
-    tags: [webr-dot-six-community-locales-20261225-once]
+    tags: [webr-dot-six-community-locales-20261225-preserved-retry]
 
 permissions:
   contents: read

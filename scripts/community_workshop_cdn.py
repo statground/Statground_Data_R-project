@@ -46,7 +46,11 @@ def live_covers(origin):
     return authority, covers
 
 
-def workshop_cover_documents(root: Path, items, approved, expected_parent=None, *, parent_revision=None):
+def workshop_cover_documents(
+    root: Path, items, approved, expected_parent=None, *, parent_revision=None, preserve_metadata=False,
+):
+    if preserve_metadata and (approved or parent_revision is None):
+        raise Blocked("workshop_cover_metadata_preservation_scope")
     retained = {}
     if parent_revision is not None or (root / WORKSHOP_COVER_DIR).is_dir():
         authority, retained = live_covers(PUBLIC_ORIGINS[0])
@@ -77,5 +81,9 @@ def workshop_cover_documents(root: Path, items, approved, expected_parent=None, 
                 body = source_file(root, parent_revision, path)
                 validate_cover(path, body)
                 documents[path] = body
-        item["cover_image_path"], item["cover_image_alt"] = cover["path"], cover["alt"]
+        if preserve_metadata:
+            if item.get("cover_image_path") != cover["path"]:
+                raise Blocked("workshop_cover_preserved_path_changed")
+        else:
+            item["cover_image_path"], item["cover_image_alt"] = cover["path"], cover["alt"]
     return documents

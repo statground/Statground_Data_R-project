@@ -21,11 +21,19 @@ from workshop_edition_readback import require_public_workshop_readers
 from webr_community_publication_fallback import capture_locale_parent, FallbackError
 
 
-TAG = "refs/tags/webr-dot-six-community-locales-20261225-once"
+TAG = "refs/tags/webr-dot-six-community-locales-20261225-preserved-retry"
 WORKFLOW = "statground/Statground_Data_R-project/.github/workflows/webr-dot-editorial-protected-once.yml"
 PARENT = '3574d32e56a98542a8e7b7cdc8c317fe362d00612584c4f4dd5bf70633bb732e'
 TRANSFER = '171d32bd729e94d28da14d0b742227ca08db4b3e0260c9b834369ae4dc926951'
-HANDOFF = Path("/var/lib/webr-community-editorial-verification/dot-six-held-20261225-61ae1563d894e3480409f52c87aa11c2acac3a9c8e24d23b5d3fb263286db895/editorial-handoff.json")
+HANDOFF = Path("/var/lib/webr-community-editorial-verification/dot-six-held-retry-20261225-61ae1563d894e3480409f52c87aa11c2acac3a9c8e24d23b5d3fb263286db895/editorial-handoff.json")
+APPROVED_PREPARED_LOAD = {'digests': {'candidate-cdn-projection.json': '3a363a0e73bc5ee6f2e1aec4a87866542dbbeeca276f08f184d7815d646b66d1',
+             'candidate-public-rows.jsonl': 'd0e5832eceaceb5566bedb61ba959e6341e605464c9f19ba9b7d7810d1cff031',
+             'generation-intent.json': '78c90515a4289d3f2906d8f6e60271c91f48291b02d5b4578eac274a839805f7',
+             'loader-receipt.json': '87315ef6831ee8dee4ce03e7f8bd35bd38304ef0ed86a36826774113f4379e25',
+             'locale-parent.json': '3574d32e56a98542a8e7b7cdc8c317fe362d00612584c4f4dd5bf70633bb732e'},
+ 'generation': '2026-12-24 16:57:28.889716',
+ 'runtime': '55dcf0be29b6ec78c08abd61a4dc497036751ea5ab486a16758df8d69fac2add',
+ 'source': 'f886d9726f2a6a7a5ac76638da8d6710c5c840ec'}
 EXPORT_KEYS = ("R_ECOSYSTEM_CONTENT_KEY", "CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER",
                "CLICKHOUSE_PASSWORD", "CLICKHOUSE_PROTOCOL", "CLICKHOUSE_SECURE", "CLICKHOUSE_HTTP_URL_PATH", ENDPOINT_ENV,
                "CLICKHOUSE_DEFAULT_DATABASE", "WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME",
@@ -98,13 +106,15 @@ def main():
             git(cdn, "remote", "add", "origin", CDN_HTTPS)
             cdn_remote_git(cdn, "fetch", "--depth=1", "--no-tags", "origin", "refs/heads/main:refs/remotes/origin/main")
             tip = git(cdn, "rev-parse", "refs/remotes/origin/main").decode().strip()
+            if tip != '58ec720b1e2f012577762f2a324872982641fce3':
+                raise Blocked("community_native_dot_editorial_cdn_tip_changed")
             if tip != base.group(1):
                 cdn_remote_git(cdn, "fetch", "--depth=1", "--no-tags", "origin", base.group(1))
             git(cdn, "checkout", "--detach", tip)
             cdn_remote_git(cdn, "push", "--dry-run", "--porcelain", "origin", "HEAD:refs/heads/main")
             stage = "build_once"
             candidate = build_candidate(HANDOFF, parent_file, cdn, export_file, archive, source,
-                                        checkout_parent=tip)
+                                        checkout_parent=tip, approved_load=APPROVED_PREPARED_LOAD)
             print(json.dumps({"stage": stage, "result": candidate}, sort_keys=True), flush=True)
             if candidate.get("status") != "candidate_committed_locally" or not matches(HEX, candidate.get("intent_sha256")):
                 return 1
@@ -120,6 +130,7 @@ def main():
                 "locale_removed_article_count": 0,
                 "workshop_item_count": 42,
                 "workshop_cover_asset_count": 42,
+                "workshop_content_hash": 'dd99952fe68975cf7a082fa5543f8c8a0f93116332600a26b6f997d927aaede4',
                 "workshop_edition_retained_count": 5,
                 "workshop_edition_changed_count": 0,
                 "workshop_edition_removed_count": 0,

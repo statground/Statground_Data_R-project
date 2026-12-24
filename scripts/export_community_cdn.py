@@ -391,6 +391,7 @@ def main() -> int:
             cover_documents = workshop_cover_documents(
                 cdn_root, workshop_manifest_items, approved_covers, expected_parent,
                 parent_revision=parent_revision,
+                preserve_metadata=args.editorial_only and editorial_scope == {"locales"},
             )
             if any((cdn_root / path).resolve() != cdn_root / path for path in cover_documents):
                 raise Blocked("workshop_cover_output_path")
