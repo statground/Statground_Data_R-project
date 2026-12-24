@@ -2,7 +2,7 @@ name: Publish the approved Web-R Dot editorial batch once
 
 on:
   push:
-    tags: [webr-dot-editorial-owner-cover-parity-20261225-once]
+    tags: [webr-dot-six-community-locales-20261225-once]
 
 permissions:
   contents: read
@@ -50,7 +50,7 @@ jobs:
           scoped_sql="$(git -C statground-sql-workshop remote get-url origin)"
           [[ "$scoped_sql" == "$sql" || "$scoped_sql" == "$sql.git" ]]
           git -C statground-sql-workshop remote set-url origin "$sql.git"
-      - name: Publish the approved 7 articles, 2 covers and 4 Workshop editions
+      - name: Publish the six approved R Community article revisions
         env:
           STATGROUND_CDN2_ADMIN_TOKEN: ${{ secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
           R_ECOSYSTEM_CONTENT_KEY: ${{ secrets.R_ECOSYSTEM_CONTENT_KEY }}

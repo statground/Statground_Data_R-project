@@ -214,7 +214,7 @@ def local_cdn_candidate(runtime, repo, request, receipt, handoff, export_path):
                     and (report.get("workshop_cover_selected_count") != request["cover_count"]
                          or report.get("workshop_cover_asset_count", 0) < request["cover_count"]))
                 or (request.get("preserve_parent")
-                    and (report.get("workshop_edition_selected_count") != request["edition_count"]
+                    and (report.get("workshop_edition_selected_count", 0) != request["edition_count"]
                          or report.get("workshop_edition_removed_count") != 0))
                 or any(report.get(key) != value for key, value in request["handoff"].items())):
             raise Blocked("community_native_export_incomplete")
@@ -386,7 +386,9 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
                "parent_authority": parent_sha, "parent_generation": parent["generation"],
                "cdn_parent_commit": checkout_parent or cdn_parent.group(1),
                "cover_count": sum(len(item.selection["existing_workshop_cover_ids"]) for item in inputs.values())}
-    if set(inputs) == MIXED_KINDS:
+    if set(inputs) == {"locales"}:
+        request.update(preserve_parent=True, edition_count=0)
+    elif set(inputs) == MIXED_KINDS:
         request.update(preserve_parent=True, edition_count=len(inputs["workshop-editions"].candidate["workshop_editions"]))
     root = private_path(handoff.parent, directory=True) / "editorial-candidates"
     root.mkdir(mode=0o700, exist_ok=True)

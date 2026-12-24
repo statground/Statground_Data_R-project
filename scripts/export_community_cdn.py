@@ -177,8 +177,9 @@ def main() -> int:
     expected_candidates = editorial_result.get("editorial_packet_candidate_sha256", {})
     preserve_parent = args.workshop_editions_only or args.editorial_only
     if args.editorial_only:
-        if args.workshop_editions_only or set(expected_candidates) != {"locales", "covers", "workshop-editions"}:
-            raise SystemExit("Mixed editorial export requires the exact signed editorial scope")
+        editorial_scope = set(expected_candidates)
+        if args.workshop_editions_only or editorial_scope not in ({"locales"}, {"locales", "covers", "workshop-editions"}):
+            raise SystemExit("Editorial export requires a signed article selection or the exact combined editorial scope")
         if candidate_receipt.get("preserved_parent_authority") != authority_hash:
             raise SystemExit("Editorial export requires a certified copy of the current Community parent")
     elif args.workshop_editions_only:
