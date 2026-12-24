@@ -43,7 +43,7 @@ HEX = re.compile(r"[0-9a-f]{64}")
 PAIRS = frozenset({"operator", "verification"})
 RESULT_STATES = {"queued", "running", "validated", "test_verified", "blocked", "failed", "reconcile_required"}
 REASON = re.compile(r"[a-z][a-z0-9_]{0,63}")
-READY_LIFETIME = 300
+READY_LIFETIME = 900
 ACCESS_LIFETIME = 3600
 REFRESH_LIFETIME = 86400
 
@@ -131,11 +131,12 @@ class OAuth:
         return self.issuer + "/consent?request=" + pending
 
     async def consent(self, request):
+        # Browsers apply form-action to the OAuth callback after the consent POST.
         pending = request.query_params.get("request", "")
         headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
-                   "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"}
+                   "Content-Security-Policy": "default-src 'none'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'; base-uri 'none'"}
         if not re.fullmatch(r"[A-Za-z0-9_-]{32}", pending) or not self.store.get("pending", pending):
-            return HTMLResponse("Connection request expired. Restart the ChatGPT connection.", 400, headers)
+            return HTMLResponse("연결 요청이 만료됐거나 이미 승인에 사용됐습니다. ChatGPT 플러그인 화면에서 연결을 다시 시작해 주세요.", 400, headers)
         if request.method == "GET":
             action = escape(self.issuer + "/consent?request=" + pending, quote=True)
             return HTMLResponse(f'''<!doctype html><html lang="ko"><meta charset="utf-8"><title>Dot TEST 연결</title>
