@@ -714,6 +714,9 @@ def verify_community_selection(repo, rev, tools_commit, selection, expected_loca
     edition_ids = workshop_edition_ids(selection)
     readback = {"origin": notebook.TESTGO, "checks": [], "ids": ids, "article_locale_sha256": expected_locales}
     if articles or covers:
+        localized_reads = sum(len(locales) for locales in expected_locales.values())
+        # Each locale checks the detail, title search and public page. Keep large signed batches bounded.
+        timeout = min(480, 150 + 2 * localized_reads)
         with TemporaryDirectory() as temp:
             scratch = Path(temp)
             tools = community_review_inputs(repo, rev, tools_commit, scratch,
@@ -723,7 +726,7 @@ def verify_community_selection(repo, rev, tools_commit, selection, expected_loca
             path.write_bytes(canonical(selection))
             try:
                 result = json.loads(command([sys.executable, "-B", str(tools / "verify_testgo.py"), str(path)],
-                                            timeout=150))
+                                            timeout=timeout))
             except (ValueError, Blocked):
                 raise Blocked("community_testgo_readback") from None
         if result["verified_community_uuids"] != articles or result["verified_cover_ids"] != covers:
