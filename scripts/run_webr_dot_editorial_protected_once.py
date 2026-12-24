@@ -21,11 +21,11 @@ from workshop_edition_readback import require_public_workshop_readers
 from webr_community_publication_fallback import capture_locale_parent, FallbackError
 
 
-TAG = "refs/tags/webr-dot-editorial-owner-publication-20261224-once"
+TAG = "refs/tags/webr-dot-editorial-owner-publication-20261225-once"
 WORKFLOW = "statground/Statground_Data_R-project/.github/workflows/webr-dot-editorial-protected-once.yml"
-PARENT = "e04af719e0ad29937c5c53507b4ccc3da71559e463078afb33add177954f9541"
-TRANSFER = "9781d80c944650c00e3cad1d3b18077b25fb33ef6c65a1d2016f4c9a24d02cb9"
-HANDOFF = Path("/var/lib/webr-community-editorial-verification/dot-20261224-3f1385c0b47c274321e0b8113eda258c4aec41f70c8e920851f6b1755456e9ab/editorial-handoff.json")
+PARENT = "5da6e95ba039019561763cb316ce646b1d3bb1174cda386b3dd75054d3720321"
+TRANSFER = "64578df29de5a8377533f3653ba29419fe9b2dd1448f1dcfcff3bad17571cc89"
+HANDOFF = Path("/var/lib/webr-community-editorial-verification/dot-20261225-b7b8bdb535eec77399b02f5fe5423dc37322b722503ba1cfe6c309786cee9ff2/editorial-handoff.json")
 EXPORT_KEYS = ("R_ECOSYSTEM_CONTENT_KEY", "CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER",
                "CLICKHOUSE_PASSWORD", "CLICKHOUSE_PROTOCOL", "CLICKHOUSE_SECURE", "CLICKHOUSE_HTTP_URL_PATH", ENDPOINT_ENV,
                "CLICKHOUSE_DEFAULT_DATABASE", "WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME",

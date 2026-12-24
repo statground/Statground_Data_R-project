@@ -2,7 +2,7 @@ name: Publish the approved Web-R Dot editorial batch once
 
 on:
   push:
-    tags: [webr-dot-editorial-owner-publication-20261224-once]
+    tags: [webr-dot-editorial-owner-publication-20261225-once]
 
 permissions:
   contents: read
