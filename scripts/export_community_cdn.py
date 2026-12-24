@@ -378,6 +378,7 @@ def main() -> int:
                 approved_covers, cover_result = qualify_workshop_covers(
                     cover_settings, expected_candidate_sha256=expected_candidates.get("covers"),
                 )
+                cover_result["workshop_cover_selected_count"] = len(approved_covers)
             parent_revision = None
             expected_parent = cover_result.get("workshop_cover_public_parent")
             if authority is not None:

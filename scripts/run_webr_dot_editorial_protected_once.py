@@ -21,11 +21,19 @@ from workshop_edition_readback import require_public_workshop_readers
 from webr_community_publication_fallback import capture_locale_parent, FallbackError
 
 
-TAG = "refs/tags/webr-dot-editorial-owner-publication-20261225-once"
+TAG = "refs/tags/webr-dot-editorial-owner-cover-parity-20261225-once"
 WORKFLOW = "statground/Statground_Data_R-project/.github/workflows/webr-dot-editorial-protected-once.yml"
 PARENT = "5da6e95ba039019561763cb316ce646b1d3bb1174cda386b3dd75054d3720321"
 TRANSFER = "64578df29de5a8377533f3653ba29419fe9b2dd1448f1dcfcff3bad17571cc89"
 HANDOFF = Path("/var/lib/webr-community-editorial-verification/dot-20261225-b7b8bdb535eec77399b02f5fe5423dc37322b722503ba1cfe6c309786cee9ff2/editorial-handoff.json")
+APPROVED_PREPARED_LOAD = {'digests': {'candidate-cdn-projection.json': 'dbd47db66329aa49fdd43cf36165700050b8ccdba71e38dd5d0244af5d471c51',
+             'candidate-public-rows.jsonl': 'd0e5832eceaceb5566bedb61ba959e6341e605464c9f19ba9b7d7810d1cff031',
+             'generation-intent.json': '0beb989e110728ad44f9c23d7c2f2f9f7810a587bf214b762fbd820220e17ba9',
+             'loader-receipt.json': '4e665aec92d1c8933371439a6f948c59b45381b2969269277de7d91c1536d06d',
+             'locale-parent.json': '5da6e95ba039019561763cb316ce646b1d3bb1174cda386b3dd75054d3720321'},
+ 'generation': '2026-12-24 15:21:22.225051',
+ 'runtime': '618e0d7f30175a63949b7fae89dd45597030ca7d5c85f71148236591a54ed2f9',
+ 'source': 'b894cc3eb5a011c64856f96e31de144a5e19c096'}
 EXPORT_KEYS = ("R_ECOSYSTEM_CONTENT_KEY", "CLICKHOUSE_HOST", "CLICKHOUSE_PORT", "CLICKHOUSE_USER",
                "CLICKHOUSE_PASSWORD", "CLICKHOUSE_PROTOCOL", "CLICKHOUSE_SECURE", "CLICKHOUSE_HTTP_URL_PATH", ENDPOINT_ENV,
                "CLICKHOUSE_DEFAULT_DATABASE", "WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME",
@@ -103,7 +111,8 @@ def main():
             git(cdn, "checkout", "--detach", tip)
             cdn_remote_git(cdn, "push", "--dry-run", "--porcelain", "origin", "HEAD:refs/heads/main")
             stage = "build_once"
-            candidate = build_candidate(HANDOFF, parent_file, cdn, export_file, archive, source, checkout_parent=tip)
+            candidate = build_candidate(HANDOFF, parent_file, cdn, export_file, archive, source,
+                                        checkout_parent=tip, approved_load=APPROVED_PREPARED_LOAD)
             print(json.dumps({"stage": stage, "result": candidate}, sort_keys=True), flush=True)
             if candidate.get("status") != "candidate_committed_locally" or not matches(HEX, candidate.get("intent_sha256")):
                 return 1

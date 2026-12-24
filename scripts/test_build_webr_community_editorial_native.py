@@ -113,6 +113,8 @@ class CandidateTests(unittest.TestCase):
         parent = git("rev-parse", "HEAD")
         git("checkout", "--quiet", "--detach", parent)
         self.request["cdn_parent_commit"] = parent
+        self.request["identity"]["candidates"]["covers"] = "e" * 64
+        self.request["cover_count"] = 2
 
         proof = {"generation": GENERATION, "complete": True, "item_count": 1,
                  "identity_hash": "c" * 64, "content_hash": "f" * 64}
@@ -120,7 +122,8 @@ class CandidateTests(unittest.TestCase):
                   "generation_complete": True, "workshop_complete": True, "generation_item_count": 1,
                   "generation_identity_hash": "c" * 64, "generation_content_hash": "f" * 64,
                   "locale_parent_generation": PARENT,
-                  "locale_parent_authority": "a" * 64, "locale_count": 23}
+                  "locale_parent_authority": "a" * 64, "locale_count": 23,
+                  "workshop_cover_selected_count": 2, "workshop_cover_asset_count": 28}
 
         def export(args, *, timeout):
             self.assertIn("--editorial-handoff", args)
@@ -135,6 +138,27 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual(second, first)
         self.assertEqual(git("rev-list", "--count", "HEAD"), "2")
         self.assertEqual(first["cdn_proof_sha256"], digest(canonical(proof)))
+
+    def test_resume_keeps_the_proved_load_and_refuses_changed_rows(self):
+        request = {**self.request, "preserve_parent": True, "source_sha": "f" * 40}
+        source = "a" * 40
+        files = {
+            native.LOAD_INTENT: canonical({"request": {**request, "source_sha": source}, "generation": GENERATION}),
+            native.LOAD_RECEIPT: canonical({**self.receipt, "preserved_parent_authority": request["parent_authority"]}),
+            native.PROJECTION: canonical(self.projection),
+            native.ROWS: b"{}\n",
+            "locale-parent.json": b"{}\n",
+        }
+        for file, body in files.items():
+            write_owner_only(self.runtime / file, body)
+        approved = {"runtime": self.runtime.name, "source": source, "generation": GENERATION,
+                    "digests": {file: digest(body) for file, body in files.items()}}
+        receipt = native.proved_load_for_export(self.runtime, request, {ID}, approved)
+        self.assertEqual(receipt["generation"], GENERATION)
+        self.assertEqual((self.runtime / native.LOAD_INTENT).read_bytes(), files[native.LOAD_INTENT])
+        (self.runtime / native.ROWS).write_bytes(b"{\"changed\":true}\n")
+        with self.assertRaisesRegex(Blocked, "recovered_load_evidence"):
+            native.proved_load_for_export(self.runtime, request, {ID}, approved)
 
 
 if __name__ == "__main__":

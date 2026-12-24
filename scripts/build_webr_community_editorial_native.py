@@ -18,7 +18,7 @@ from community_editorial_handoff import SignedEditorialInput, editorial_path, re
 from dump_community_generation_rows import DumpError, dump_rows
 from export_community_cdn import candidate_projection_json_bytes, go_canonical_json_bytes, load_env
 from materialize_community_publication_runtime import (
-    ENDPOINTS, GENERATION, SQL_SHA, RuntimeInputError, install_native_preflight_client, materialize,
+    ENDPOINTS, GENERATION, MAX_BUNDLE_BYTES, SQL_SHA, RuntimeInputError, install_native_preflight_client, materialize,
     native_owner_input_bundles, native_runtime_parent, private_owner_bytes, write_owner_only,
 )
 from owned_publication import HEX, Blocked, canonical, digest, matches, private_path, strict_json
@@ -211,7 +211,8 @@ def local_cdn_candidate(runtime, repo, request, receipt, handoff, export_path):
                 or report.get("locale_parent_authority") != request["parent_authority"]
                 or ("locales" in request["identity"]["candidates"] and report.get("locale_count") != len(LOCALES))
                 or ("covers" in request["identity"]["candidates"]
-                    and report.get("workshop_cover_asset_count") != request["cover_count"])
+                    and (report.get("workshop_cover_selected_count") != request["cover_count"]
+                         or report.get("workshop_cover_asset_count", 0) < request["cover_count"]))
                 or (request.get("preserve_parent")
                     and (report.get("workshop_edition_selected_count") != request["edition_count"]
                          or report.get("workshop_edition_removed_count") != 0))
@@ -344,7 +345,29 @@ def upload_candidate(runtime, repo, request, candidate):
     return receipt
 
 
-def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_archive, source_sha, *, checkout_parent=None):
+def proved_load_for_export(runtime, request, articles, approved_load):
+    if (not request.get("preserve_parent") or runtime.name != approved_load["runtime"]
+            or (runtime / COMMIT_INTENT).exists() or (runtime / EXPORT).exists()
+            or (runtime / UPLOAD_RECEIPT).exists() or (runtime.parent.parent / "editorial-readbacks").exists()):
+        raise Blocked("community_native_recovered_load_scope")
+    limits = {LOAD_INTENT: MAX_BUNDLE_BYTES, LOAD_RECEIPT: MAX_BUNDLE_BYTES, PROJECTION: 16 << 20,
+              ROWS: 64 << 20, "locale-parent.json": MAX_BUNDLE_BYTES}
+    if set(limits) != set(approved_load["digests"]):
+        raise Blocked("community_native_recovered_load_evidence")
+    for name, limit in limits.items():
+        if digest(private_owner_bytes(runtime / name, limit)) != approved_load["digests"][name]:
+            raise Blocked("community_native_recovered_load_evidence")
+    intent, _ = read_settings(runtime / LOAD_INTENT)
+    receipt, _ = read_settings(runtime / LOAD_RECEIPT)
+    if (intent["request"] != {**request, "source_sha": approved_load["source"]}
+            or intent["generation"] != approved_load["generation"]):
+        raise Blocked("community_native_recovered_load_request")
+    check_loader_receipt(receipt, intent, runtime / PROJECTION, articles)
+    return receipt
+
+
+def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_archive, source_sha, *,
+                    checkout_parent=None, approved_load=None):
     qualified_source(source_sha)
     handoff = editorial_path(handoff)
     locale_parent = editorial_path(locale_parent)
@@ -392,6 +415,9 @@ def build_candidate(handoff, locale_parent, cdn_root, export_env_file, client_ar
         except BlockingIOError:
             return {"status": "running", "intent_sha256": runtime.name}
         write_stage_bytes(runtime / "locale-parent.json", canonical(parent))
+        if approved_load is not None:
+            receipt = proved_load_for_export(runtime, request, articles, approved_load)
+            return local_cdn_candidate(runtime, cdn_root, request, receipt, handoff, export_env_file)
         if (runtime / LOAD_INTENT).exists():
             intent, _ = read_settings(runtime / LOAD_INTENT)
             if intent.get("request") != request:
