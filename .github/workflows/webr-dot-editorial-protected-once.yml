@@ -1,0 +1,78 @@
+name: Publish the approved Web-R Dot editorial batch once
+
+on:
+  push:
+    tags: [webr-dot-editorial-owner-publication-20261224-once]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r-project-publication
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.actor == 'statground' && github.run_attempt == 1
+    runs-on: [self-hosted, linux, x64, webr-community-publisher]
+    environment: web-r-community-publication
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: statground/Statground_SQL
+          ref: bb496e25d6e2f55f631b6ba318f3e2ac5dbf7a3c
+          token: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+          path: statground-sql
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: statground/Statground_SQL
+          ref: f843a4ad4256734aef29e10f4e0677450008f4a3
+          token: ${{ secrets.STATGROUND_SQL_READ_TOKEN || secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+          path: statground-sql-workshop
+          persist-credentials: false
+      - name: Confirm canonical source remotes
+        run: |
+          set -euo pipefail
+          data='https://github.com/statground/Statground_Data_R-project'
+          sql='https://github.com/statground/Statground_SQL'
+          read_data="$(git remote get-url origin)"
+          read_sql="$(git -C statground-sql remote get-url origin)"
+          [[ "$read_data" == "$data" || "$read_data" == "$data.git" ]]
+          [[ "$read_sql" == "$sql" || "$read_sql" == "$sql.git" ]]
+          git remote set-url origin "$data.git"
+          git -C statground-sql remote set-url origin "$sql.git"
+          scoped_sql="$(git -C statground-sql-workshop remote get-url origin)"
+          [[ "$scoped_sql" == "$sql" || "$scoped_sql" == "$sql.git" ]]
+          git -C statground-sql-workshop remote set-url origin "$sql.git"
+      - name: Publish the approved 7 articles, 2 covers and 4 Workshop editions
+        env:
+          STATGROUND_CDN2_ADMIN_TOKEN: ${{ secrets.STATGROUND_CDN2_ADMIN_TOKEN }}
+          R_ECOSYSTEM_CONTENT_KEY: ${{ secrets.R_ECOSYSTEM_CONTENT_KEY }}
+          CLICKHOUSE_HOST: ${{ secrets.CH_HOST || secrets.CLICKHOUSE_HOST }}
+          CLICKHOUSE_PORT: ${{ secrets.CH_PORT || secrets.CLICKHOUSE_PORT }}
+          CLICKHOUSE_USER: ${{ secrets.CH_USER || secrets.CLICKHOUSE_USER }}
+          CLICKHOUSE_PASSWORD: ${{ secrets.CH_PASSWORD || secrets.CLICKHOUSE_PASSWORD }}
+          CLICKHOUSE_PROTOCOL: ${{ secrets.CH_PROTOCOL || secrets.CLICKHOUSE_PROTOCOL }}
+          CLICKHOUSE_SECURE: ${{ secrets.CH_SECURE || secrets.CLICKHOUSE_SECURE || 'false' }}
+          CLICKHOUSE_HTTP_URL_PATH: ${{ secrets.CH_HTTP_URL_PATH || secrets.CLICKHOUSE_HTTP_URL_PATH }}
+          CLICKHOUSE_DIRECT_ENDPOINT_HOSTNAME: clickhouse-s1-r1
+          CLICKHOUSE_DEFAULT_DATABASE: Clickhouse_Statground
+          WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME: ${{ vars.WEBR_COMMUNITY_CDN_CH_MAX_EXECUTION_TIME || '120' }}
+          WEBR_COMMUNITY_CDN_HTTP_TIMEOUT: ${{ vars.WEBR_COMMUNITY_CDN_HTTP_TIMEOUT || '150' }}
+          WEBR_COMMUNITY_CDN_CH_MAX_THREADS: ${{ vars.WEBR_COMMUNITY_CDN_CH_MAX_THREADS || '2' }}
+          WEBR_COMMUNITY_CDN_EXPORT_TRANSIENT_FAIL_OPEN: 'false'
+        run: |
+          umask 077
+          archive_dir="$(mktemp -d "$RUNNER_TEMP/webr-dot-editorial-client.XXXXXXXX")"
+          trap 'rm -f -- "$archive_dir/client.tgz"; rmdir -- "$archive_dir"' EXIT
+          archive="$archive_dir/client.tgz"
+          curl --proto '=https' --tlsv1.2 --fail --show-error --silent --max-time 180 \
+            --output "$archive" \
+            'https://packages.clickhouse.com/tgz/stable/clickhouse-common-static-26.1.2.11-amd64.tgz'
+          WEBR_DOT_EDITORIAL_CLIENT_ARCHIVE="$archive" python3 -B scripts/run_webr_dot_editorial_protected_once.py

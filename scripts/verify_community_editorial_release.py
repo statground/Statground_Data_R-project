@@ -28,6 +28,8 @@ from workshop_edition_readback import require_public_workshop_readers, verify_wo
 
 
 VERIFIER_COMMIT = "c3876e7e7564b4dc076b959d9f7d4c6b25337b56"
+MIXED_VERIFIER_COMMIT = "9ca01b56bb8095bde4719cf24a11a9c4711365ea"
+MIXED_KINDS = frozenset({"locales", "covers", WORKSHOP_EDITIONS})
 TOOLS = ("verify_testgo.py", "inventory.py", "prepare.py")
 PLAN = "editorial-readback-plan.json"
 SCHEMA = "webr.r-community.editorial-postflight.v1"
@@ -39,6 +41,7 @@ NATIVE_RECEIPT = "native-receipt.json"
 RESULT = "verified.json"
 SLUG = re.compile(r"[a-z0-9-]+")
 READBACK_LIMIT_SECONDS = 300
+MIXED_READBACK_LIMIT_SECONDS = 900
 MAX_RECORD_BYTES = 16 * 1024 * 1024
 
 
@@ -56,7 +59,7 @@ def journal_identity(path, *, create=False):
     return {"path": str(path), "device": current.st_dev, "inode": current.st_ino}
 
 
-def prepare_batch(kind, settings, export):
+def prepare_batch(kind, settings, export, *, verifier_commit=VERIFIER_COMMIT):
     if kind == WORKSHOP_EDITIONS:
         if (not isinstance(settings, SignedEditorialInput)
                 or export["workshop_edition_test_job_id"] != settings.entry["test_job_id"]
@@ -70,7 +73,7 @@ def prepare_batch(kind, settings, export):
         if (export[f"{prefix}_test_job_id"] != settings.entry["test_job_id"]
                 or export[f"{prefix}_candidate_sha256"] != settings.entry["candidate_sha256"]):
             raise Blocked("community_postflight_export_job")
-        exact_repo(settings.repo, REPOSITORY, VERIFIER_COMMIT)
+        exact_repo(settings.repo, REPOSITORY, verifier_commit)
         return plan_batch(kind, settings.repo, settings.entry["source_commit"], settings.selection,
                           settings.candidate["test_article_locale_sha256"])
     job = settings["test_job_id"]
@@ -85,7 +88,7 @@ def prepare_batch(kind, settings, export):
     repo = private_path(state / "git", directory=True)
     commit = signed["request"]["commit_sha"]
     exact_repo(repo, REPOSITORY, commit)
-    exact_repo(repo, REPOSITORY, VERIFIER_COMMIT)
+    exact_repo(repo, REPOSITORY, verifier_commit)
     selection = strict_json(source_file(repo, commit, settings["selection"]))
     if selection != strict_json(artifact.files()["community-test-selection.json"]):
         raise Blocked("community_postflight_selection")
@@ -102,8 +105,10 @@ def plan_batch(kind, repo, commit, selection, hashes):
     return {"repo": str(repo), "source_commit": commit, "selection": selection, "locale_hashes": hashes}
 
 
-def prepare(runtime, handoff):
+def prepare(runtime, handoff, *, expected_export_sha=None):
     export, export_sha = read_settings(runtime / "community-export.json")
+    if expected_export_sha is not None and export_sha != expected_export_sha:
+        raise Blocked("community_prelease_stage_changed")
     if export.get("editorial_handoff_status") != "selected":
         return {"status": "not_selected"}
     cdn, cdn_sha = read_settings(runtime / "community-cdn-verified.json")
@@ -115,7 +120,10 @@ def prepare(runtime, handoff):
         raise Blocked("community_postflight_handoff_changed")
     if "locales" in inputs and cdn.get("locale_complete") is not True:
         raise Blocked("community_postflight_cdn_locales")
-    batches = {kind: prepare_batch(kind, settings, export) for kind, settings in inputs.items()}
+    mixed = set(inputs) == MIXED_KINDS
+    verifier_commit = MIXED_VERIFIER_COMMIT if mixed else VERIFIER_COMMIT
+    batches = {kind: prepare_batch(kind, settings, export, verifier_commit=verifier_commit) if mixed
+               else prepare_batch(kind, settings, export) for kind, settings in inputs.items()}
     journal = handoff.parent / "editorial-readbacks"
     identity = journal_identity(journal, create=True)
     # The reader receipt must survive the publisher's temporary runtime cleanup.
@@ -125,7 +133,7 @@ def prepare(runtime, handoff):
         probe.flush()
         os.fsync(probe.fileno())
     plan = {"schema": SCHEMA, "generation": export["generation"], "cdn_commit": cdn["commit_sha"],
-            "verifier_commit": VERIFIER_COMMIT, "handoff_sha256": provenance["editorial_handoff_sha256"],
+            "verifier_commit": verifier_commit, "handoff_sha256": provenance["editorial_handoff_sha256"],
             "journal": identity, "batches": batches}
     if "editorial_transfer_receipt_sha256" in provenance:
         plan["staging"] = signed_stage_binding(export, export_sha, cdn, cdn_sha)
@@ -147,9 +155,14 @@ def signed_stage_binding(export, export_sha, cdn, cdn_sha):
             "export_sha256": export_sha, "cdn_receipt_sha256": cdn_sha}
 
 
+def check_verifier_commit(plan):
+    expected = MIXED_VERIFIER_COMMIT if set(plan["batches"]) == MIXED_KINDS else VERIFIER_COMMIT
+    return plan.get("verifier_commit") == expected
+
+
 def check_signed_stage(plan, export, export_sha, cdn, cdn_sha):
     binding = signed_stage_binding(export, export_sha, cdn, cdn_sha)
-    if (plan.get("schema") != SCHEMA or plan.get("verifier_commit") != VERIFIER_COMMIT
+    if (plan.get("schema") != SCHEMA or not check_verifier_commit(plan)
             or plan.get("staging") != binding or plan["generation"] != cdn["generation"]
             or plan["cdn_commit"] != cdn["commit_sha"] or plan["handoff_sha256"] != export["editorial_handoff_sha256"]
             or ("locales" in plan["batches"] and cdn.get("locale_complete") is not True)):
@@ -233,6 +246,63 @@ def signed_publication_operands(argv, plan):
         raise Blocked("community_prelease_proof_changed")
 
 
+def signed_intent_path(journal, plan, export):
+    candidates = export["editorial_packet_candidate_sha256"]
+    if (set(candidates) != set(plan["batches"]) or not candidates
+            or not all(matches(HEX, value) for value in candidates.values())):
+        raise Blocked("community_publication_intent_candidates")
+    identity = {"parent_authority": plan["staging"]["parent_authority"], "candidates": candidates}
+    return journal / PUBLICATION_INTENTS / digest(canonical(identity)), identity
+
+
+def required_prelease(runtime, plan, plan_sha, parent_generation, source_sha, bundle_sha256):
+    try:
+        proof, _ = read_record(runtime / PRELEASE)
+    except FileNotFoundError:
+        raise Blocked("community_workshop_native_preflight_missing") from None
+    expected = {
+        "schema": PRELEASE_SCHEMA, "status": "preflight_pass", "postflight_plan_sha256": plan_sha,
+        "staging": plan["staging"], "generation": plan["generation"], "cdn_commit": plan["cdn_commit"],
+        "cdn_proof_sha256": plan["staging"]["proof_sha256"], "current_generation": parent_generation,
+        "source_sha": source_sha, "bundle_sha256": bundle_sha256,
+    }
+    if (any(proof.get(key) != value for key, value in expected.items())
+            or type(proof.get("reader_count")) is not int or proof["reader_count"] <= 0):
+        raise Blocked("community_workshop_native_preflight_changed")
+
+
+def publication_status(journal, intent_sha256):
+    if not matches(HEX, intent_sha256):
+        raise Blocked("community_publication_intent_candidates")
+    location = journal_identity(journal)
+    root = journal / PUBLICATION_INTENTS / intent_sha256
+    try:
+        intent, _ = read_record(root / "intent.json")
+    except FileNotFoundError:
+        if (root / NATIVE_RECEIPT).exists():
+            raise Blocked("community_publication_intent_changed") from None
+        return {"status": "not_submitted"}
+    plan = intent["plan"]
+    if (intent["schema"] != PUBLICATION_INTENT_SCHEMA or digest(canonical(intent["identity"])) != intent_sha256
+            or plan["schema"] != SCHEMA or plan["journal"] != location):
+        raise Blocked("community_publication_intent_changed")
+    try:
+        receipt, _ = read_record(root / NATIVE_RECEIPT)
+    except FileNotFoundError:
+        return {"status": "reconcile_required", "reason": "community_publication_outcome_unknown"}
+    release = release_identity(receipt, plan)
+    result = journal / release["transition_id"] / RESULT
+    status = "applied"
+    if result.exists():
+        checkpoint, checksum = read_record(result.parent / "request.json")
+        verified, _ = read_record(result)
+        if (checkpoint["plan"] != plan or checkpoint["release"] != release or verified["status"] != "verified"
+                or verified["request_sha256"] != checksum):
+            raise Blocked("community_postflight_result_binding")
+        status = "verified"
+    return {"status": status, "generation": plan["generation"], "cdn_commit": plan["cdn_commit"], **release}
+
+
 def run_signed_publication(runtime, argv, publish):
     """Retain one native release receipt across transient publisher runtimes."""
     export_path = runtime / "community-export.json"
@@ -262,14 +332,10 @@ def run_signed_publication(runtime, argv, publish):
     journal = Path(plan["journal"]["path"])
     if journal_identity(journal) != plan["journal"]:
         raise Blocked("community_postflight_journal_changed")
-    candidates = export["editorial_packet_candidate_sha256"]
-    if (set(candidates) != set(plan["batches"]) or not candidates
-            or not all(matches(HEX, value) for value in candidates.values())):
-        raise Blocked("community_publication_intent_candidates")
-    identity = {"parent_authority": binding["parent_authority"], "candidates": candidates}
-    requests = journal / PUBLICATION_INTENTS
+    root, identity = signed_intent_path(journal, plan, export)
+    requests = root.parent
     requests.mkdir(mode=0o700, exist_ok=True)
-    root = private_path(requests, directory=True) / digest(canonical(identity))
+    private_path(requests, directory=True)
     root.mkdir(mode=0o700, exist_ok=True)
     private_path(root, directory=True)
     intent = {"schema": PUBLICATION_INTENT_SCHEMA, "identity": identity, "plan": plan}
@@ -407,7 +473,7 @@ def verify_checkpoint(checkpoint, incoming=None):
         checkpoint_data, checksum = read_record(request_path)
         plan, release = checkpoint_data["plan"], checkpoint_data["release"]
         transition = nonzero_uuid(release["transition_id"])
-        if root.name != transition or plan["schema"] != SCHEMA or plan["verifier_commit"] != VERIFIER_COMMIT:
+        if root.name != transition or plan["schema"] != SCHEMA or not check_verifier_commit(plan):
             raise Blocked("community_postflight_checkpoint")
         if incoming is not None and (plan, release) != (incoming["plan"], incoming["release"]):
             raise Blocked("community_postflight_transition_conflict")
@@ -417,7 +483,8 @@ def verify_checkpoint(checkpoint, incoming=None):
             if report["status"] != "verified" or report["request_sha256"] != checksum:
                 raise Blocked("community_postflight_result_binding")
             return report
-        deadline = time.monotonic() + READBACK_LIMIT_SECONDS
+        limit = MIXED_READBACK_LIMIT_SECONDS if set(plan["batches"]) == MIXED_KINDS else READBACK_LIMIT_SECONDS
+        deadline = time.monotonic() + limit
         batches = {}
         for kind, batch in plan["batches"].items():
             try:

@@ -131,6 +131,7 @@ def main() -> int:
     parser.add_argument("--workshop-cover-input", type=Path, help="owner-only input for verified covers on existing Workshops")
     parser.add_argument("--editorial-handoff", type=Path, help="owner-only selection of verified editorial inputs")
     parser.add_argument("--workshop-editions-only", action="store_true", help="preserve all unrelated published items")
+    parser.add_argument("--editorial-only", action="store_true", help="apply a signed mixed selection to a certified copy of the parent")
     parser.add_argument("--dry-run", action="store_true", help="query and encrypt without writing files")
     args = parser.parse_args()
 
@@ -153,7 +154,7 @@ def main() -> int:
     else:
         if (args.candidate_receipt or args.candidate_projection or args.generation_rows_file
                 or args.require_editorial_workshop or args.locale_input or args.locale_parent or args.workshop_cover_input
-                or args.editorial_handoff):
+                or args.editorial_handoff or args.workshop_editions_only or args.editorial_only):
             raise SystemExit("candidate evidence requires --generation")
         candidate_receipt = None
         candidate_projection = None
@@ -174,7 +175,13 @@ def main() -> int:
         except (OSError, ValueError, TypeError, KeyError):
             raise SystemExit("Community editorial handoff is unavailable or invalid") from None
     expected_candidates = editorial_result.get("editorial_packet_candidate_sha256", {})
-    if args.workshop_editions_only:
+    preserve_parent = args.workshop_editions_only or args.editorial_only
+    if args.editorial_only:
+        if args.workshop_editions_only or set(expected_candidates) != {"locales", "covers", "workshop-editions"}:
+            raise SystemExit("Mixed editorial export requires the exact signed editorial scope")
+        if candidate_receipt.get("preserved_parent_authority") != authority_hash:
+            raise SystemExit("Editorial export requires a certified copy of the current Community parent")
+    elif args.workshop_editions_only:
         if set(expected_candidates) != {"workshop-editions"}:
             raise SystemExit("Workshop-only export requires the signed Workshop edition selection")
         if candidate_receipt.get("preserved_parent_authority") != authority_hash:
@@ -197,7 +204,7 @@ def main() -> int:
             digest_rows = fetch_json_rows(env, digest_sql(args.limit), query_name="community_digest")
             notebook_rows = fetch_json_rows(env, notebook_sql(args.limit), query_name="community_notebook")
         workshop_rows, workshop_event_rows, workshop_post_rows = [], [], []
-        if not args.workshop_editions_only:
+        if not preserve_parent:
             workshop_rows = fetch_json_rows(env, workshop_sql(args.limit), query_name="community_workshop")
             workshop_event_rows = fetch_json_rows(env, workshop_event_sql(args.limit), query_name="community_workshop_event")
             workshop_post_rows = fetch_json_rows(env, workshop_post_sql(args.limit), query_name="community_workshop_post")
@@ -349,7 +356,7 @@ def main() -> int:
         payloads["workshop:" + uuid] = (rel_path, {"schema": WORKSHOP_CONTENT_SCHEMA, "workshop": item, "posts": posts})
         workshop_manifest_items[uuid] = item
 
-    if args.workshop_editions_only:
+    if preserve_parent:
         workshop_manifest_items, workshop_posts = preserve_workshop_catalog(cdn_root, key, authority, payloads)
     else:
         add_r_project_conference_fallbacks(workshop_manifest_items, payloads, workshop_posts, language)
@@ -457,7 +464,7 @@ def main() -> int:
             "items": manifest_items,
         }
     notebook_locale_documents = {}
-    if args.workshop_editions_only:
+    if preserve_parent:
         notebook_locale_documents = preserve_workshop_release_notebooks(cdn_root, key, authority, manifest)
     elif generation:
         notebook_ids = sorted(
@@ -507,8 +514,10 @@ def main() -> int:
                 if not parent_matches or not cover_matches:
                     raise Blocked("community_locale_export_parent_changed")
                 indexes, locale_documents, retained = retained_locale_documents(cdn_root, key, authority, manifest, locale_documents)
-                if args.workshop_editions_only and (retained["locale_changed_article_count"] or retained["locale_removed_article_count"]):
-                    raise Blocked("workshop_edition_export_article_changed")
+                if preserve_parent and (retained["locale_changed_article_count"] or retained["locale_removed_article_count"]):
+                    reason = ("editorial_export_unselected_article_changed" if args.editorial_only
+                              else "workshop_edition_export_article_changed")
+                    raise Blocked(reason)
                 locale_result.update(retained, locale_parent_generation=authority["generation"],
                                      locale_parent_authority=authority_hash)
             elif (cdn_root / "community/locales").is_dir():
@@ -746,7 +755,7 @@ def generation_community_item(row: dict[str, Any], language: str) -> dict[str, A
 
 
 def preserve_workshop_catalog(root, key, parent, payloads):
-    """Keep existing events, timestamps and posts for a Workshop-only release."""
+    """Keep existing events, timestamps and posts for a parent-preserving release."""
     from verify_community_generation_cdn import decrypt_workshop, workshop_inventory
 
     index = "community/ko/workshop/index.json"
