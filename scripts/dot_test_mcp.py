@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import ssl
 import time
 from typing import Literal
 from urllib.parse import urlsplit
@@ -37,7 +38,10 @@ import uvicorn
 SCOPE = "dot:test"
 RESOURCE_PATH = "/dot-test-mcp/mcp"
 ISSUER_PATH = "/dot-test-mcp"
-EXPECTED = {"webr": ("testgo", "community.review"), "mirtype": ("test", "editorial.prepare")}
+EXISTING_CASES = {"webr": ("testgo", "community.review"), "mirtype": ("test", "editorial.prepare")}
+EXPECTED = {**EXISTING_CASES, "statground": ("testgo", "runtime.verify")}
+STATGROUND_TEST_UPSTREAM = "https://192.168.0.8:19083"
+TestService = Literal["webr", "mirtype", "statground"]
 CLIENT_CALLBACK = re.compile(r"/connector/oauth/[A-Za-z0-9_-]{12,120}")
 HEX = re.compile(r"[0-9a-f]{64}")
 PAIRS = frozenset({"operator", "verification"})
@@ -215,10 +219,10 @@ class OAuth:
 
 
 def parse_cases(cases):
-    if set(cases) != set(EXPECTED):
-        raise ValueError("expected precisely Web-R and MirType verification cases")
-    for service, (env, job_type) in EXPECTED.items():
-        case = cases[service]
+    if set(cases) not in (set(EXISTING_CASES), set(EXPECTED)):
+        raise ValueError("TEST verification scope differs from the registered services")
+    for service, case in cases.items():
+        env, job_type = EXPECTED[service]
         content = case["request"]
         expected_fields = {"app", "schema", "target_environment", "job_type", "repository", "commit_sha",
                            "content_ids", "run_key", "idempotency_key"}
@@ -232,13 +236,16 @@ def parse_cases(cases):
     return cases
 
 
-def create_app(origin, state, config, credentials, upstream="http://127.0.0.1:19082"):
+def create_app(origin, state, config, credentials, upstream="http://127.0.0.1:19082", statground_ca=None):
     cases = parse_cases(config["cases"])
     if set(credentials) != set(cases) or any(set(v) != {"submit", "read"} for v in credentials.values()):
         raise ValueError("missing scoped owner credentials")
     scoped = [token for v in credentials.values() for token in v.values()]
     if len(scoped) != len(set(scoped)) or not all(HEX.fullmatch(token) for token in scoped):
         raise ValueError("invalid scoped owner credentials")
+    if ("statground" in cases) != (statground_ca is not None):
+        raise ValueError("The private Statground TEST connection requires its pinned CA")
+    statground_tls = ssl.create_default_context(cafile=str(statground_ca)) if statground_ca else None
     pairs = config["pairing"]
     if set(pairs) != PAIRS or not all(HEX.fullmatch(v["sha256"]) for v in pairs.values()):
         raise ValueError("invalid pairing configuration")
@@ -252,15 +259,22 @@ def create_app(origin, state, config, credentials, upstream="http://127.0.0.1:19
                          allowed_hosts=[urlsplit(origin).netloc], allowed_origins=[origin, "https://chatgpt.com"]))
 
     async def owner_job(service, submit):
+        if service not in cases:
+            return {"service": service, "state": "unregistered_job"}
         case = cases[service]
         route = f"/internal/v1/dot/{service}/jobs"
         headers = {"Authorization": "Bearer " + credentials[service]["submit" if submit else "read"]}
-        async with httpx.AsyncClient(base_url=upstream, timeout=10, trust_env=False) as client:
+        if service == "statground":
+            transport = {"base_url": STATGROUND_TEST_UPSTREAM, "verify": statground_tls}
+        else:
+            transport = {"base_url": upstream}
+        async with httpx.AsyncClient(**transport, timeout=10, trust_env=False) as client:
             if submit:
                 r = await client.post(route, headers=headers, json=case["request"])
             else:
                 r = await client.get(f"{route}/{case['job_id']}", headers=headers)
-        if r.status_code not in ((200, 202) if submit else (200,)):
+        submit_codes = (200, 201) if service == "statground" else (200, 202)
+        if r.status_code not in (submit_codes if submit else (200,)):
             return {"service": service, "environment": EXPECTED[service][0], "http_status": r.status_code,
                     "state": "owner_request_failed"}
         item = r.json()
@@ -272,20 +286,22 @@ def create_app(origin, state, config, credentials, upstream="http://127.0.0.1:19
         for field in ("state", "checkpoint"):
             if target.get(field) in RESULT_STATES:
                 result[field] = target[field]
+        if service == "statground" and target.get("runtime_probe_http") == 200:
+            result["runtime_probe_http"] = 200
         reason = target.get("reason")
         if isinstance(reason, str) and REASON.fullmatch(reason):
             result["reason"] = reason
         return result
 
     @server.tool(structured_output=True, annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-    async def submit_test_job(service: Literal["webr", "mirtype"]) -> dict[str, str | int | bool]:
+    async def submit_test_job(service: TestService) -> dict[str, str | int | bool]:
         """Submit the one registered, nonpublishing TEST verification case for the selected service."""
         return await owner_job(service, submit=True)
 
     @server.tool(structured_output=True, annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-    async def get_test_job(service: Literal["webr", "mirtype"], job_id: str) -> dict[str, str | int | bool]:
+    async def get_test_job(service: TestService, job_id: str) -> dict[str, str | int | bool]:
         """Look up the job ID returned by submit_test_job for the same service."""
-        if not HEX.fullmatch(job_id) or not compare_digest(cases[service]["job_id"], job_id):
+        if service not in cases or not HEX.fullmatch(job_id) or not compare_digest(cases[service]["job_id"], job_id):
             return {"service": service, "state": "unregistered_job"}
         return await owner_job(service, submit=False)
 
@@ -302,10 +318,16 @@ def main():
     parser.add_argument("--credentials", type=Path, required=True)
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--socket-fd", type=int, default=3)
+    parser.add_argument("--statground-ca", type=Path)
+    parser.add_argument("--statground-credentials", type=Path)
     options = parser.parse_args()
     config = json.loads(options.config.read_bytes())
     credentials = json.loads(options.credentials.read_bytes())
-    app = create_app(config["origin"], options.state, config, credentials)
+    if options.statground_credentials:
+        if "statground" in credentials:
+            raise ValueError("The Statground TEST credential has a separate owner scope")
+        credentials["statground"] = json.loads(options.statground_credentials.read_bytes())
+    app = create_app(config["origin"], options.state, config, credentials, statground_ca=options.statground_ca)
     uvicorn.run(app, fd=options.socket_fd, access_log=False, log_level="warning", server_header=False, timeout_keep_alive=5)
 
 
