@@ -1,0 +1,80 @@
+name: Web-R same-CURRENT maintenance slot
+
+on:
+  push:
+    tags:
+      - webr-current-maintenance-slot-check-20261225
+      - webr-current-maintenance-slot-window-20261225
+
+permissions: {}
+
+jobs:
+  reserve:
+    if: >-
+      github.repository == 'statground/Statground_Data_R-project' &&
+      github.actor == 'statground' &&
+      github.run_attempt == '1'
+    concurrency:
+      group: r-project-publication
+      queue: max
+      cancel-in-progress: false
+    runs-on: [self-hosted, linux, x64, webr-community-publisher]
+    environment: web-r-community-publication
+    timeout-minutes: 12
+    steps:
+      - name: Reserve the publication slot without starting publication
+        run: |
+          /usr/bin/python3 -I -B - <<'PY'
+          from datetime import datetime, timezone
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import stat
+          import time
+
+          seconds_by_ref = {
+              "refs/tags/webr-current-maintenance-slot-check-20261225": 30,
+              "refs/tags/webr-current-maintenance-slot-window-20261225": 600,
+          }
+
+          def require(value, error):
+              if not value:
+                  raise SystemExit(error)
+
+          uid = os.geteuid()
+          seconds = seconds_by_ref.get(os.environ.get("GITHUB_REF"))
+          run_id = os.environ.get("GITHUB_RUN_ID", "")
+          source = os.environ.get("GITHUB_SHA", "")
+          require(uid == 994 and os.environ.get("RUNNER_NAME") == "webr-community-publisher-local"
+                  and os.environ.get("RUNNER_ENVIRONMENT") == "self-hosted", "Publisher runner identity differs")
+          require(seconds and re.fullmatch(r"[1-9][0-9]{1,19}", run_id)
+                  and re.fullmatch(r"[a-f0-9]{40}", source), "Invalid maintenance run identity")
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          info = temporary.lstat()
+          require(temporary.is_absolute() and temporary.resolve() == temporary and stat.S_ISDIR(info.st_mode)
+                  and info.st_uid == uid and not info.st_mode & 0o022, "Publisher temporary directory custody differs")
+          directory = temporary / f"webr-current-maintenance-slot-{run_id}"
+          directory.mkdir(mode=0o700)
+          marker = directory / "slot.json"
+          deadline = time.monotonic() + seconds
+          receipt = {
+              "schema": "sg.webr.community.maintenance-slot.v1",
+              "run_id": run_id,
+              "ref": os.environ["GITHUB_REF"],
+              "source": source,
+              "pid": os.getpid(),
+              "uid": uid,
+              "deadline_monotonic": deadline,
+              "started_at": datetime.now(timezone.utc).isoformat(),
+          }
+          fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+          with os.fdopen(fd, "w") as stream:
+              json.dump(receipt, stream, separators=(",", ":"))
+              stream.flush()
+              os.fsync(stream.fileno())
+          print(f"publication slot ready for run {run_id}", flush=True)
+          while (remaining := deadline - time.monotonic()) > 0:
+              time.sleep(min(remaining, 1))
+          print(f"publication slot expired for run {run_id}", flush=True)
+          PY
