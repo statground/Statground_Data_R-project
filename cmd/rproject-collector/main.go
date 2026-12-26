@@ -275,6 +275,8 @@ func main() {
 	ctx := context.Background()
 	var err error
 	switch os.Args[1] {
+	case "collection-evidence":
+		err = collectionEvidence(os.Stdin, os.Stdout)
 	case "package":
 		err = runPackage(ctx, os.Args[2:])
 	case "youtube":

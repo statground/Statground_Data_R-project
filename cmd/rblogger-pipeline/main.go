@@ -24,6 +24,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"statground_data_r_project/internal/rblogger"
+
 	"github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/sasl/plain"
 )
@@ -2815,32 +2817,7 @@ func compactArticleLog(a Article, hash string) any {
 	return map[string]any{"truncated": true, "json_prefix": string(payload[:6000])}
 }
 
-func canonicalizeURL(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	parsed.Scheme = "https"
-	parsed.Host = strings.ToLower(parsed.Host)
-	parsed.Fragment = ""
-	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	q := url.Values{}
-	for key, values := range parsed.Query() {
-		lower := strings.ToLower(key)
-		if strings.HasPrefix(lower, "utm_") || lower == "ref" || lower == "source" || lower == "fbclid" || lower == "gclid" {
-			continue
-		}
-		for _, value := range values {
-			q.Add(key, value)
-		}
-	}
-	parsed.RawQuery = q.Encode()
-	return parsed.String()
-}
+func canonicalizeURL(raw string) string { return rblogger.CanonicalURL(raw) }
 
 func resolveURL(baseURL, href string) string {
 	href = strings.TrimSpace(href)
