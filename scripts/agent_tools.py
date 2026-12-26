@@ -1,5 +1,6 @@
 """Authenticated MCP surface for fixed, nonpublishing service jobs."""
 
+import logging
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
@@ -148,6 +149,7 @@ class StrictMCP(FastMCP):
     async def list_tools(self):
         tools = await super().list_tools()
         if reader_request():
+            logging.getLogger("statground.reader").info("reader.tool_catalog")
             tools = [tool for tool in tools if tool.name in READER_TOOLS]
             for tool in tools:
                 if tool.name in {"get_test_job", "get_job_status", "get_job_result", "validate_content"}:
@@ -233,6 +235,8 @@ def install(server, gateway, profiles, evidence):
     @server.tool(annotations=READ)
     def list_available_jobs() -> dict[str, Any]:
         """List scoped jobs including paused definitions and per-principal eligibility."""
+        if reader_request():
+            logging.getLogger("statground.reader").info("reader.job_catalog")
         return {"jobs": [definition(k) for k, v in gateway.jobs.items() if permitted(v["service"], "read")]}
 
     @server.tool(annotations=READ)

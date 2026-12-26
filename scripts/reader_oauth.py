@@ -2,6 +2,7 @@
 
 import base64
 import json
+import logging
 import os
 import re
 import stat
@@ -134,6 +135,19 @@ def basic_id(header):
     return unquote(login)
 
 
+def exchange_reporter(send):
+    log = logging.getLogger("statground.reader")
+    log.info("reader.exchange_requested")
+
+    async def report(message):
+        if message["type"] == "http.response.start":
+            label = {200: "reader.exchanged", 400: "reader.grant_rejected", 401: "reader.client_rejected"}
+            log.info(label.get(message["status"], "reader.token_error"))
+        await send(message)
+
+    return report
+
+
 class OAuthParameters:
     """Validate raw fields before SDK URL normalization and resource omission."""
 
@@ -162,6 +176,16 @@ class OAuthParameters:
             return
         if path == "/revoke":
             return
+        if path == "/token":
+            # Fixed labels only. Distinguish provider compatibility failures without
+            # exposing the identity, actual parameters or any credential.
+            log = logging.getLogger("statground.reader")
+            if (auth is not None) != (reader.client.token_endpoint_auth_method == "client_secret_basic"):
+                log.info("reader.method_mismatch")
+            if "resource" not in data:
+                log.info("reader.missing_resource")
+            if data.get("grant_type") == "authorization_code" and data.get("redirect_uri") != reader.callback:
+                log.info("reader.redirect_mismatch")
         if data.get("resource") != self.oauth.resource or data.get("scope", SCOPE) != SCOPE:
             raise ValueError
         if (path == "/authorize" or data.get("grant_type") == "authorization_code") and data.get(
@@ -210,6 +234,16 @@ class OAuthParameters:
                     data = unique(
                         parse_qsl(raw.decode(), keep_blank_values=True, errors="strict", max_num_fields=64)
                     )
+                    reader = self.oauth.reader
+                    if (
+                        self.path == "/token"
+                        and reader
+                        and (
+                            data.get("client_id") == reader.client.client_id
+                            or data.get("redirect_uri") == reader.callback
+                        )
+                    ):
+                        send = exchange_reporter(send)
                     self.check(self.path, data, request.headers)
                     body = urlencode(data).encode()
         except ValueError:

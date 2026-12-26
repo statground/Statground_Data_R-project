@@ -3,6 +3,7 @@
 import base64
 import importlib.util
 import json
+import re
 import secrets
 import ssl
 import subprocess
@@ -155,8 +156,17 @@ class OAuthTest(unittest.IsolatedAsyncioTestCase):
         right, wrong = (self.reader_pair, self.dot_pair) if is_reader else (self.dot_pair, self.reader_pair)
         self.assertEqual((await self.http.post(consent, data={"code": wrong})).status_code, 403)
         approved = await self.http.post(consent, data={"code": right})
-        self.assertEqual(approved.status_code, 303)
         self.assertEqual((await self.http.post(consent, data={"code": right})).status_code, 400)
+        if is_reader:
+            resume = self.resume_path(approved)
+            self.assertNotIn(params["state"], approved.text)
+            self.assertNotIn(callback, approved.text)
+            self.assertNotIn(right, approved.text)
+            self.assertEqual((await self.http.post(resume)).status_code, 400)
+            self.assertEqual((await self.http.get(resume + "&resume=other")).status_code, 400)
+            approved = await self.http.get(resume)
+            self.assertEqual((await self.http.get(resume)).status_code, 400)
+        self.assertEqual(approved.status_code, 303)
         redirect = approved.headers["location"]
         self.assertTrue(redirect.split("?")[0] == callback)
         values = parse_qs(urlsplit(redirect).query)
@@ -168,6 +178,54 @@ class OAuthTest(unittest.IsolatedAsyncioTestCase):
             "code_verifier": self.verifier,
             "resource": RESOURCE,
         }
+
+    def resume_path(self, response):
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.headers["referrer-policy"], "no-referrer")
+        self.assertIn("form-action 'none'", response.headers["content-security-policy"])
+        match = re.search(
+            r'content="0;url=' + re.escape(ISSUER) + r'(/consent[?]resume=[a-zA-Z0-9_-]{43})"', response.text
+        )
+        self.assertIsNotNone(match)
+        self.assertIn('href="' + ISSUER + match[1] + '"', response.text)
+        return match[1]
+
+    async def test_reader_intermediate_expires_without_issuing_code(self):
+        async with self.session():
+            auth = await self.http.get("/authorize", params=self.params())
+            consent = auth.headers["location"].removeprefix(ISSUER)
+            resume = self.resume_path(await self.http.post(consent, data={"code": self.reader_pair}))
+            with patch("time.time", return_value=self.now + 65):
+                self.assertEqual((await self.http.get(resume)).status_code, 400)
+            with Store(self.state).connect() as db:
+                self.assertEqual(
+                    db.execute("SELECT count(*) FROM oauth_state WHERE kind LIKE '%-code'").fetchone()[0], 0
+                )
+
+    async def test_reader_exchange_checkpoints_exclude_inputs(self):
+        async with self.session():
+            with self.assertLogs("statground.reader", "INFO") as events:
+                code = await self.authorize()
+                await self.exchange({k: v for k, v in code.items() if k != "resource"}, status=400)
+                await self.exchange(code, basic=True, status=401)
+                grant = await self.exchange(code)
+                await self.rpc(grant["access_token"])
+            self.assertEqual(
+                [r.getMessage() for r in events.records],
+                [
+                    "reader.callback",
+                    "reader.exchange_requested",
+                    "reader.missing_resource",
+                    "reader.grant_rejected",
+                    "reader.exchange_requested",
+                    "reader.method_mismatch",
+                    "reader.client_rejected",
+                    "reader.exchange_requested",
+                    "reader.exchanged",
+                    "reader.tool_catalog",
+                ],
+            )
 
     async def exchange(self, data, *, client=CLIENT, secret=None, basic=False, path="/token", status=200):
         if secret is None:

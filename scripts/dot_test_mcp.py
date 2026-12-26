@@ -190,7 +190,7 @@ class OAuth:
     async def consent(self, request):
         # Browsers apply form-action to the OAuth callback after the consent POST.
         pending = request.query_params.get("request", "")
-        reader = self.reader if pending.startswith("r.") else None
+        reader = self.reader if pending.startswith("r.") or "resume" in request.query_params else None
         namespace = reader.namespace if reader else ""
         origin = reader.origin if reader else "https://chatgpt.com"
         headers = {
@@ -199,6 +199,30 @@ class OAuth:
             "X-Frame-Options": "DENY",
             "Content-Security-Policy": f"default-src 'none'; form-action 'self' {origin}; frame-ancestors 'none'; base-uri 'none'",
         }
+        if "resume" in request.query_params:
+            # Never let a chained provider redirect inherit a form submission's CSP.
+            # Only a new top-level GET can redeem this short-lived, single-use handle.
+            handle = request.query_params["resume"]
+            row = None
+            if (
+                self.reader
+                and request.method == "GET"
+                and len(request.query_params.multi_items()) == 1
+                and re.fullmatch(r"[A-Za-z0-9_-]{43}", handle)
+            ):
+                namespace = self.reader.namespace
+                row = self.store.get(namespace + "resume", handle, consume=True)
+            if (
+                not row
+                or row["client_id"] != self.reader.client.client_id
+                or row["params"]["resource"] != self.resource
+                or row["params"]["redirect_uri"] != self.reader.callback
+            ):
+                return HTMLResponse(
+                    "연결을 이미 처리했거나 요청이 만료됐습니다. Gemini에서 연결 상태를 확인하세요.", 400, headers
+                )
+            logging.getLogger("statground.reader").info("reader.callback")
+            return self.issue_code(row, READER, namespace, headers)
         row = (
             self.store.get(namespace + "pending", pending)
             if re.fullmatch(r"(?:r\.)?[A-Za-z0-9_-]{32}", pending)
@@ -253,12 +277,30 @@ class OAuth:
         row = self.store.consume_pair(pending, pairing_hash, pairs[pairing]["expires_at"], namespace + "pending")
         if row is None:
             return HTMLResponse("Connection code or request was already used.", 403, headers)
+        if reader:
+            # Do not put a provider URL, OAuth code or state into the HTML.
+            handle = secrets.token_urlsafe(32)
+            self.store.put(namespace + "resume", handle, row, now + 60)
+            url = escape(self.issuer + "/consent?resume=" + handle, quote=True)
+            headers["Content-Security-Policy"] = (
+                "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+            )
+            return HTMLResponse(
+                f'<!doctype html><html lang="ko"><meta charset="utf-8">'
+                f'<meta http-equiv="refresh" content="0;url={url}">'
+                "<title>Statground TEST 연결</title><h1>읽기 전용 승인이 완료됐습니다.</h1>"
+                f'<p>자동으로 이동하지 않으면 <a href="{url}">Gemini로 돌아가기</a>를 누르세요.</p></html>',
+                headers=headers,
+            )
+        return self.issue_code(row, pairing, namespace, headers)
+
+    def issue_code(self, row, pairing, namespace, headers):
         params = row["params"]
         record = AuthorizationCode(
             code=secrets.token_urlsafe(32),
             client_id=row["client_id"],
             scopes=[SCOPE],
-            expires_at=now + 90,
+            expires_at=int(time.time()) + 90,
             code_challenge=params["code_challenge"],
             redirect_uri=params["redirect_uri"],
             redirect_uri_provided_explicitly=params["redirect_uri_provided_explicitly"],
@@ -577,6 +619,12 @@ def main():
     # Prevent transport request logs from disclosing the private owner URL.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    if options.reader_credential:
+        # Only fixed checkpoints. Never log request data, headers, handles or URLs.
+        checkpoints = logging.getLogger("statground.reader")
+        checkpoints.setLevel(logging.INFO)
+        checkpoints.propagate = False
+        checkpoints.addHandler(logging.StreamHandler())
     uvicorn.run(
         app, fd=options.socket_fd, access_log=False, log_level="warning", server_header=False, timeout_keep_alive=5
     )
