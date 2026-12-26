@@ -433,6 +433,8 @@ def create_app(
     statground_ca=None,
     grants=None,
     reader_credential=None,
+    collection_plans=None,
+    collection_readiness=None,
 ):
     cases = parse_cases(config["cases"])
     if set(credentials) != set(cases) or any(set(v) != {"submit", "read"} for v in credentials.values()):
@@ -530,12 +532,15 @@ def create_app(
         return await gateway.request(service, submit, actor)
 
     if common:
+        from collection_jobs import Collections
+
         install(
             server,
             gateway,
             profiles,
             observations(json.dumps(item) for item in config.get("observations", [])),
             config.get("shopping"),
+            Collections(gateway.journal, collection_plans, readiness=collection_readiness),
         )
 
     @server.tool(

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
 from agent_jobs import outcomes, snapshot
+from collection_jobs import MODES, Collections
 from jsonschema import Draft202012Validator
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.fastmcp import FastMCP
@@ -28,6 +29,14 @@ WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHin
 
 
 class Status(TypedDict, total=False):
+    job_type: JobType
+    execution_id: str
+    scheduled_at: str
+    started_at: str
+    ended_at: str
+    mode: str
+    revision: Revision
+    source_digest: str
     state: Required[str]
     reason: str
     service: Service
@@ -42,6 +51,7 @@ class Status(TypedDict, total=False):
 
 
 class Result(Status, total=False):
+    metrics: dict[str, int]
     execution: str
     verification: Literal["passed", "failed", "unconfirmed"]
     evidence: Status | None
@@ -50,6 +60,15 @@ class Result(Status, total=False):
 
 
 class Definition(TypedDict, total=False):
+    modes: list[str]
+    mode: str
+    window: str
+    scheduled_at: str
+    revision: Revision
+    timeout_seconds: int
+    latest: Result
+    inventory: dict[str, int]
+    inventory_at: str
     job_id: JobID
     job_type: JobType
     service: str
@@ -81,6 +100,7 @@ class Evidence(TypedDict, total=False):
     check: str
     observations: list[dict[str, str]]
     shopping: InventoryPage
+    collections: list[Result]
 
 
 OUTPUTS = {
@@ -213,7 +233,8 @@ def caller(profiles):
     return profiles.get((token.subject, token.client_id), (None, {}))
 
 
-def install(server, gateway, profiles, evidence, shopping_config=None):
+def install(server, gateway, profiles, evidence, shopping_config=None, collections=None):
+    intake = collections or Collections(gateway.journal)
     shopping = load_shopping(shopping_config)
 
     def shopping_access():
@@ -251,6 +272,14 @@ def install(server, gateway, profiles, evidence, shopping_config=None):
         entry = gateway.jobs.get(kind)
         if not entry or not permitted(entry["service"], "read"):
             return blocked("unavailable_job")
+        if kind in MODES:
+            entry = {**entry, **intake.describe(kind, caller(profiles)[0])}
+            if permitted("statground", "evidence"):
+                if kind == "google_books.inbound":
+                    entry.update(intake.readiness)
+                latest = intake.latest(kind)
+                if latest:
+                    entry["latest"] = latest
         return {**entry, "can_submit": entry["enabled"] and permitted(entry["service"], "submit")}
 
     def resolve(job_id):
@@ -264,6 +293,8 @@ def install(server, gateway, profiles, evidence, shopping_config=None):
             return blocked()
         if kind == VERIFY:
             return shopping.request(gateway.journal, actor=caller(profiles)[0])
+        if kind in MODES:
+            return intake.submit(kind, caller(profiles)[0])
         return await gateway.request(job["service"], True, caller(profiles)[0])
 
     @server.tool(annotations=READ)
@@ -289,6 +320,10 @@ def install(server, gateway, profiles, evidence, shopping_config=None):
     @server.tool(annotations=READ)
     async def get_job_status(job_id: JobID) -> dict[str, Any]:
         """Read the authoritative checkpoint for one scoped job."""
+        if permitted("statground", "read"):
+            recorded = intake.read(job_id, False)
+            if recorded:
+                return recorded
         if shopping_access() and (recorded := shopping.recorded(job_id)):
             return recorded
         if job_id == shopping_job():
@@ -303,6 +338,10 @@ def install(server, gateway, profiles, evidence, shopping_config=None):
     @server.tool(annotations=READ)
     async def get_job_result(job_id: JobID) -> dict[str, Any]:
         """Read execution and verification separately. Missing evidence is unknown."""
+        if permitted("statground", "read") and permitted("statground", "evidence"):
+            recorded = intake.read(job_id, True)
+            if recorded:
+                return recorded
         if shopping_access() and (recorded := shopping.recorded(job_id, detail=True)):
             return recorded
         if job_id == shopping_job():
@@ -374,6 +413,8 @@ def install(server, gateway, profiles, evidence, shopping_config=None):
     ) -> dict[str, Any]:
         """Read dated checks and optional Statground inventory pages of 50. No collection or DB query."""
         result = observation(service, "freshness")
+        if service == "statground" and permitted(service, "read") and permitted(service, "evidence"):
+            result["collections"] = [record for kind in MODES if (record := intake.latest(kind))]
         if service == "statground" and shopping_access():
             result["shopping"] = shopping.page(shopping_page)
         elif shopping_page != 1:
@@ -392,6 +433,12 @@ def install(server, gateway, profiles, evidence, shopping_config=None):
         for entry in gateway.jobs.values():
             service = entry["service"]
             if not permitted(service, "snapshot"):
+                continue
+            if entry["job_type"] in MODES:
+                definition_row = definition(entry["job_type"])
+                pipelines.append(definition_row)
+                if "latest" in definition_row:
+                    runs.append(definition_row["latest"])
                 continue
             pipelines.append(entry)
             if entry["enabled"]:
