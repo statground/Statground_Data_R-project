@@ -1,5 +1,6 @@
 """Authenticated MCP surface for fixed, nonpublishing service jobs."""
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
@@ -215,9 +216,24 @@ def install(server, gateway, profiles, evidence):
     def blocked(reason="forbidden"):
         return {"state": "blocked", "reason": reason}
 
+    def editorial(action="read"):
+        token = get_access_token()
+        if (
+            token
+            and (token.subject, token.client_id) in getattr(gateway, "editorial_clients", ())
+            and permitted("statground", action)
+        ):
+            return gateway.editorial
+        return None
+
+    def visible(entry):
+        return permitted(entry["service"], "read") and (
+            entry.get("validator") != "statground_editorial" or editorial() is not None
+        )
+
     def definition(kind):
         entry = gateway.jobs.get(kind)
-        if not entry or not permitted(entry["service"], "read"):
+        if not entry or not visible(entry):
             return blocked("unavailable_job")
         return {**entry, "can_submit": entry["enabled"] and permitted(entry["service"], "submit")}
 
@@ -228,6 +244,11 @@ def install(server, gateway, profiles, evidence):
         job = definition(kind)
         if not job.get("enabled"):
             return blocked(job.get("schedule", "unavailable_job"))
+        if job.get("validator") == "statground_editorial":
+            owner = editorial("submit")
+            if reader_request() or not job["can_submit"] or not owner:
+                return blocked()
+            return await asyncio.to_thread(owner.submit, caller(profiles)[0])
         if not job["can_submit"]:
             return blocked()
         return await gateway.request(job["service"], True, caller(profiles)[0])
@@ -254,6 +275,8 @@ def install(server, gateway, profiles, evidence):
         """Read the authoritative checkpoint for one scoped job."""
         service = resolve(job_id)
         if not service:
+            if (owner := editorial()) and (record := owner.read(job_id, False)):
+                return record
             return blocked("unavailable_job")
         if reader_request():
             return recorded_status(gateway, service)
@@ -264,6 +287,8 @@ def install(server, gateway, profiles, evidence):
         """Read execution and verification separately. Missing evidence is unknown."""
         service = resolve(job_id)
         if not service:
+            if (owner := editorial("evidence")) and (record := owner.read(job_id, True)):
+                return record
             return blocked("unavailable_job")
         if reader_request():
             if not permitted(service, "evidence"):
@@ -294,6 +319,8 @@ def install(server, gateway, profiles, evidence):
     @server.tool(annotations=READ)
     async def validate_content(job_id: JobID) -> dict[str, Any]:
         """Read the existing TEST validator result for an admitted manuscript."""
+        if (owner := editorial("evidence")) and (record := owner.read(job_id, True)):
+            return record
         if resolve(job_id) not in {"webr", "mirtype"}:
             return blocked("unavailable_job")
         return await get_job_result(job_id)
@@ -316,7 +343,11 @@ def install(server, gateway, profiles, evidence):
     @server.tool(annotations=READ)
     def get_publication_status(service: Service) -> dict[str, Any]:
         """Read dated public exposure evidence, independent of TEST job success."""
-        return observation(service, "publication")
+        result = observation(service, "publication")
+        if service == "statground" and (owner := editorial("evidence")):
+            # Keep historical publication observations separate from private TEST state.
+            result["editorial_test"] = owner.read(owner.job_id, True)
+        return result
 
     @server.tool(annotations=READ)
     def check_service_health(service: Service) -> dict[str, Any]:
@@ -339,6 +370,11 @@ def install(server, gateway, profiles, evidence):
         pipelines, runs = [], []
         for entry in gateway.jobs.values():
             service = entry["service"]
+            if entry.get("validator") == "statground_editorial":
+                if owner := editorial("snapshot"):
+                    pipelines.append(entry)
+                    runs.append(owner.read(owner.job_id, False))
+                continue
             if not permitted(service, "snapshot"):
                 continue
             pipelines.append(entry)

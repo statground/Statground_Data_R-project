@@ -513,6 +513,10 @@ def create_app(
         return r.status_code, r.json() if r.status_code in (codes if submit else (200,)) else None
 
     gateway = Gateway(cases, oauth.store, transport_job)
+    if "statground_editorial" in config:
+        from statground_editorial import register
+
+        register(gateway, Path(state), config, profiles, READER)
 
     async def owner_job(service, submit):
         if service not in cases:
