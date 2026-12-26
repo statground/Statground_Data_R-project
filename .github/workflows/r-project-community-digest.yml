@@ -1,9 +1,6 @@
 name: R Project Community Digest
 
 on:
-  schedule:
-    # 16:51 KST. Runs after community source collection and before notebook generation.
-    - cron: "51 7 * * *"
   workflow_dispatch:
     inputs:
       r_community_since_days:

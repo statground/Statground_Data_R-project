@@ -5,6 +5,8 @@ from __future__ import annotations
 import pathlib
 import unittest
 
+import yaml
+
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "admin-pipeline-snapshot-finalize.yml"
@@ -15,18 +17,9 @@ MAIN_WORKFLOW = (ROOT / ".github" / "workflows" / "r-project-all.yml").read_text
 
 
 class AdminPipelineSnapshotFinalizeWorkflowTest(unittest.TestCase):
-    def test_runs_after_each_monitored_r_project_workflow(self) -> None:
-        self.assertIn("workflow_run:", TEXT)
-        self.assertIn("types:\n      - completed", TEXT)
-        for workflow_name in (
-            "R Project Package Collection",
-            "R Project Social Collection",
-            "R Project Community Collection",
-            "R Project Community Digest",
-            "R Project Notebook Generation",
-            "R Project CDN Publish",
-        ):
-            self.assertIn(f"- {workflow_name}", TEXT)
+    def test_snapshot_finalizer_is_manual_during_schedule_pause(self) -> None:
+        workflow = yaml.load(TEXT, Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["on"], {"workflow_dispatch": ""})
 
     def test_only_publishes_the_small_admin_snapshot(self) -> None:
         self.assertIn("export_admin_pipeline_monitor.py", TEXT)

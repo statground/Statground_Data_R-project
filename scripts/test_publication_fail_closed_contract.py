@@ -39,7 +39,6 @@ class PublicationFailClosedContractTest(unittest.TestCase):
     def test_scoped_publication_tags_keep_the_existing_native_entrypoints(self) -> None:
         wrapper = yaml.load(RECONCILE_WORKFLOW, Loader=yaml.BaseLoader)
         self.assertEqual(wrapper["on"], {
-            "schedule": [{"cron": "7,37 * * * *"}],
             "push": {"tags": ["webr-community-publish-*"]},
             "workflow_dispatch": "",
         })
@@ -142,8 +141,8 @@ class PublicationFailClosedContractTest(unittest.TestCase):
         self.assertNotIn("--owner-input-dir", BOOTSTRAP_WORKFLOW)
         self.assertEqual(MAIN_WORKFLOW.count("--owner-input-dir"), 2)
 
-    def test_new_posts_trigger_the_existing_fenced_publication_job(self) -> None:
-        self.assertIn('cron: "7,37 * * * *"', RECONCILE_WORKFLOW)
+    def test_paused_publication_keeps_the_existing_fenced_job(self) -> None:
+        self.assertNotIn("schedule", yaml.load(RECONCILE_WORKFLOW, Loader=yaml.BaseLoader)["on"])
         self.assertIn("workflow_dispatch:", RECONCILE_WORKFLOW)
         self.assertIn("uses: ./.github/workflows/r-project-all.yml", RECONCILE_WORKFLOW)
         self.assertIn("scope: publication", RECONCILE_WORKFLOW)
