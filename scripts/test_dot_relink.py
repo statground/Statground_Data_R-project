@@ -111,6 +111,39 @@ class DotRelinkTests(unittest.IsolatedAsyncioTestCase):
                 owner.assert_not_called()
         self.assertEqual(Journal(Store(backup)).get(other), journal.get(other))
 
+    async def test_only_exact_spent_pairing_can_be_replaced_before_expiry(self):
+        f = self.f
+        previous = f.config["pairing"]["operator"]
+        previous["expires_at"] = f.now + 18000
+        async with f.session():
+            _, _, key = await self.pending()
+        f.dot_pair = secrets.token_urlsafe(32)
+        with closing(Store(f.state).connect()) as db, db:
+            db.execute(
+                "INSERT INTO oauth_state VALUES ('used', ?, '{}', ?)",
+                (f.config["pairing"]["verification"]["sha256"], previous["expires_at"]),
+            )
+        with self.assertRaisesRegex(ValueError, "still active"):
+            self.plan(key)
+        with closing(Store(f.state).connect()) as db, db:
+            db.execute(
+                "INSERT INTO oauth_state VALUES ('used', ?, '{}', ?)",
+                (previous["sha256"], previous["expires_at"] - 1),
+            )
+        with self.assertRaisesRegex(ValueError, "still active"):
+            self.plan(key)
+        with closing(Store(f.state).connect()) as db, db:
+            db.execute(
+                "UPDATE oauth_state SET expires=? WHERE kind='used' AND key=?",
+                (previous["expires_at"], previous["sha256"]),
+            )
+        before = f.state.read_bytes()
+        updated = self.plan(key)
+        self.assertTrue(updated["pairing"]["operator"]["sha256"] == digest(f.dot_pair))
+        self.assertLessEqual(updated["pairing"]["operator"]["expires_at"], f.now + 900)
+        self.assertTrue(previous["sha256"] != digest(f.dot_pair))
+        self.assertTrue(f.state.read_bytes() == before)
+
     async def test_relink_fails_closed_for_wrong_request_expiry_or_profile(self):
         f = self.f
         async with f.session():
