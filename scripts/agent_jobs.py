@@ -275,9 +275,12 @@ def project(case, item, status):
 
 
 def update(row, state, reason=None):
-    if (row["state"], row.get("reason")) != (state, reason):
-        row["history"] = (row["history"] + [{"at": now(), "state": state, "reason": reason}])[-16:]
-    row.update(state=state, reason=reason, observed_at=now())
+    # Polling a saved result does not constitute a new observation.
+    if (row["state"], row.get("reason")) == (state, reason) and row.get("observed_at"):
+        return
+    at = now()
+    row["history"] = (row["history"] + [{"at": at, "state": state, "reason": reason}])[-16:]
+    row.update(state=state, reason=reason, observed_at=at)
 
 
 def timing(target, key):
@@ -357,6 +360,7 @@ class Gateway:
 
     async def _request(self, service, submit, actor, job_id, resource):
         row = self.journal.get(job_id)
+        previous = row.copy() if row else None
         if row is None:
             row = {
                 "state": "unobserved",
@@ -414,6 +418,6 @@ class Gateway:
                 "environment": EXPECTED[service][0],
                 "one_off_test_only": True,
             }
-        if row.get("confirmed") or row["posts"]:
+        if (row.get("confirmed") or row["posts"]) and (submit or row != previous):
             self.journal.save(job_id, resource, row)
         return {**result, "submitted": submit}

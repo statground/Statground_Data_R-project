@@ -11,6 +11,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from unittest.mock import patch
 
 # The collection CI environment deliberately has no MCP runtime dependencies.
 if importlib.util.find_spec("mcp") is None:
@@ -122,6 +123,33 @@ class Contract(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(first))
         retry = await self.gateway().request("webr", True, "other")
         self.assertEqual((first["job_id"], self.posts), (retry["job_id"], 1))
+
+    async def test_reading_same_owner_result_keeps_observation_across_restart(self):
+        case = selected("statground")
+        self.rows["statground"] = receipt(case, runtime_probe_http=200)
+        gateway = self.gateway()
+        with patch("agent_jobs.now", return_value="2026-12-24T17:35:15+00:00"):
+            await gateway.request("statground", False, "editor")
+        original = gateway.journal.get(case["job_id"])
+        reopened = self.gateway()
+        with patch.object(reopened.journal, "save", wraps=reopened.journal.save) as save:
+            await reopened.request("statground", False, "editor")
+            self.assertEqual(original, reopened.journal.get(case["job_id"]))
+            save.assert_not_called()
+        self.assertEqual(self.posts, 0)
+
+    async def test_changed_owner_checkpoint_advances_observation_once(self):
+        self.rows["webr"] = receipt(self.case, "queued")
+        gateway = self.gateway()
+        with patch("agent_jobs.now", return_value="2026-12-24T17:35:15+00:00"):
+            await gateway.request("webr", False, "editor")
+        self.rows["webr"] = receipt(self.case)
+        with patch("agent_jobs.now", return_value="2026-12-24T17:36:15+00:00"):
+            await gateway.request("webr", False, "editor")
+        await gateway.request("webr", False, "editor")
+        row = gateway.journal.get(self.case["job_id"])
+        self.assertEqual(row["observed_at"], "2026-12-24T17:36:15+00:00")
+        self.assertEqual([step["state"] for step in row["history"]], ["queued", "test_verified"])
 
     async def test_unconfirmed_intent_retries_only_after_absent_with_limit(self):
         async def unavailable(service, submit):
