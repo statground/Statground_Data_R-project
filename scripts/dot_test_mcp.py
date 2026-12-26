@@ -531,7 +531,11 @@ def create_app(
 
     if common:
         install(
-            server, gateway, profiles, observations(json.dumps(item) for item in config.get("observations", []))
+            server,
+            gateway,
+            profiles,
+            observations(json.dumps(item) for item in config.get("observations", [])),
+            config.get("shopping"),
         )
 
     @server.tool(

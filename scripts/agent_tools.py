@@ -12,6 +12,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 from reader_oauth import READER
+from shopping_jobs import VERIFY, InventoryPage, LoadObservation, Receipt, load_shopping
 from typing_extensions import Required, TypedDict
 
 JobID = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
@@ -44,9 +45,12 @@ class Result(Status, total=False):
     execution: str
     verification: Literal["passed", "failed", "unconfirmed"]
     evidence: Status | None
+    fixture: Receipt
+    delivery: LoadObservation
 
 
 class Definition(TypedDict, total=False):
+    job_id: JobID
     job_type: JobType
     service: str
     enabled: bool
@@ -76,6 +80,7 @@ class Evidence(TypedDict, total=False):
     reason: str
     check: str
     observations: list[dict[str, str]]
+    shopping: InventoryPage
 
 
 OUTPUTS = {
@@ -208,7 +213,32 @@ def caller(profiles):
     return profiles.get((token.subject, token.client_id), (None, {}))
 
 
-def install(server, gateway, profiles, evidence):
+def install(server, gateway, profiles, evidence, shopping_config=None):
+    shopping = load_shopping(shopping_config)
+
+    def shopping_access():
+        return (
+            shopping is not None
+            and not reader_request()
+            and permitted("statground", "read")
+            and permitted("statground", "evidence")
+        )
+
+    def shopping_job():
+        return shopping.job_id() if shopping_access() else None
+
+    def shopping_definition():
+        return {
+            "job_type": VERIFY,
+            "service": "statground",
+            "job_id": shopping_job(),
+            "enabled": True,
+            "can_submit": permitted("statground", "submit"),
+            "production": False,
+            "schedule": "paused",
+            "validator": "isolated_fixture_receipt_only",
+        }
+
     def permitted(service, action):
         return action in caller(profiles)[1].get(service, ())
 
@@ -216,6 +246,8 @@ def install(server, gateway, profiles, evidence):
         return {"state": "blocked", "reason": reason}
 
     def definition(kind):
+        if kind == VERIFY and shopping_job():
+            return shopping_definition()
         entry = gateway.jobs.get(kind)
         if not entry or not permitted(entry["service"], "read"):
             return blocked("unavailable_job")
@@ -230,6 +262,8 @@ def install(server, gateway, profiles, evidence):
             return blocked(job.get("schedule", "unavailable_job"))
         if not job["can_submit"]:
             return blocked()
+        if kind == VERIFY:
+            return shopping.request(gateway.journal, actor=caller(profiles)[0])
         return await gateway.request(job["service"], True, caller(profiles)[0])
 
     @server.tool(annotations=READ)
@@ -237,7 +271,10 @@ def install(server, gateway, profiles, evidence):
         """List scoped jobs including paused definitions and per-principal eligibility."""
         if reader_request():
             logging.getLogger("statground.reader").info("reader.job_catalog")
-        return {"jobs": [definition(k) for k, v in gateway.jobs.items() if permitted(v["service"], "read")]}
+        jobs = [definition(k) for k, v in gateway.jobs.items() if permitted(v["service"], "read")]
+        if shopping_job():
+            jobs.append(shopping_definition())
+        return {"jobs": jobs}
 
     @server.tool(annotations=READ)
     def get_job_definition(job_type: JobType) -> dict[str, Any]:
@@ -252,6 +289,10 @@ def install(server, gateway, profiles, evidence):
     @server.tool(annotations=READ)
     async def get_job_status(job_id: JobID) -> dict[str, Any]:
         """Read the authoritative checkpoint for one scoped job."""
+        if shopping_access() and (recorded := shopping.recorded(job_id)):
+            return recorded
+        if job_id == shopping_job():
+            return shopping.request(gateway.journal)
         service = resolve(job_id)
         if not service:
             return blocked("unavailable_job")
@@ -262,6 +303,10 @@ def install(server, gateway, profiles, evidence):
     @server.tool(annotations=READ)
     async def get_job_result(job_id: JobID) -> dict[str, Any]:
         """Read execution and verification separately. Missing evidence is unknown."""
+        if shopping_access() and (recorded := shopping.recorded(job_id, detail=True)):
+            return recorded
+        if job_id == shopping_job():
+            return shopping.request(gateway.journal, detail=True)
         service = resolve(job_id)
         if not service:
             return blocked("unavailable_job")
@@ -324,9 +369,16 @@ def install(server, gateway, profiles, evidence):
         return observation(service, "health")
 
     @server.tool(annotations=READ)
-    def get_data_freshness(service: Service) -> dict[str, Any]:
-        """Read dated freshness verdicts. No collection or DB query."""
-        return observation(service, "freshness")
+    def get_data_freshness(
+        service: Service, shopping_page: Annotated[int, Field(ge=1, le=20)] = 1
+    ) -> dict[str, Any]:
+        """Read dated checks and optional Statground inventory pages of 50. No collection or DB query."""
+        result = observation(service, "freshness")
+        if service == "statground" and shopping_access():
+            result["shopping"] = shopping.page(shopping_page)
+        elif shopping_page != 1:
+            return blocked()
+        return result
 
     @server.tool(annotations=READ)
     def check_cdn_contract(service: Service) -> dict[str, Any]:
