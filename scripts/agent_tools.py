@@ -1,5 +1,6 @@
 """Authenticated MCP surface for fixed, nonpublishing service jobs."""
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
@@ -55,11 +56,13 @@ class Result(Status, total=False):
     execution: str
     verification: Literal["passed", "failed", "unconfirmed"]
     evidence: Status | None
+    editorial: dict[str, Any]
     fixture: Receipt
     delivery: LoadObservation
 
 
 class Definition(TypedDict, total=False):
+    environment: Literal["test", "testgo", "isolated"]
     modes: list[str]
     mode: str
     window: str
@@ -101,6 +104,7 @@ class Evidence(TypedDict, total=False):
     observations: list[dict[str, str]]
     shopping: InventoryPage
     collections: list[Result]
+    editorial_test: Result
 
 
 OUTPUTS = {
@@ -183,6 +187,11 @@ class StrictMCP(FastMCP):
                     )
         for tool in tools:
             tool.inputSchema["additionalProperties"] = False
+            if tool.name == "get_data_freshness" and not self.shopping_access():
+                # Never narrow the SDK's shared schema for the next principal.
+                fields = dict(tool.inputSchema["properties"])
+                fields.pop("shopping_page", None)
+                tool.inputSchema = {**tool.inputSchema, "properties": fields}
             if tool.name in OUTPUT_SCHEMAS:
                 tool.outputSchema = OUTPUT_SCHEMAS[tool.name]
         return tools
@@ -245,16 +254,18 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
             and permitted("statground", "evidence")
         )
 
-    def shopping_job():
-        return shopping.job_id() if shopping_access() else None
-
-    def shopping_definition():
-        return {
+    server.shopping_access = shopping_access
+    fixture_id = shopping.job_id() if shopping else None
+    if fixture_id:
+        if VERIFY in gateway.jobs:
+            raise ValueError("Duplicate shopping job")
+        gateway.jobs[VERIFY] = {
             "job_type": VERIFY,
             "service": "statground",
-            "job_id": shopping_job(),
+            "job_id": fixture_id,
+            "mode": "fixture",
+            "environment": "isolated",
             "enabled": True,
-            "can_submit": permitted("statground", "submit"),
             "production": False,
             "schedule": "paused",
             "validator": "isolated_fixture_receipt_only",
@@ -266,14 +277,29 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
     def blocked(reason="forbidden"):
         return {"state": "blocked", "reason": reason}
 
+    def editorial(action="read"):
+        token = get_access_token()
+        if (
+            token
+            and (token.subject, token.client_id) in getattr(gateway, "editorial_clients", ())
+            and permitted("statground", action)
+        ):
+            return gateway.editorial
+        return None
+
+    def visible(entry):
+        if entry["job_type"] == VERIFY:
+            return shopping_access()
+        return permitted(entry["service"], "read") and (
+            entry.get("validator") != "statground_editorial" or editorial() is not None
+        )
+
     def definition(kind):
-        if kind == VERIFY and shopping_job():
-            return shopping_definition()
         entry = gateway.jobs.get(kind)
-        if not entry or not permitted(entry["service"], "read"):
+        if not entry or not visible(entry):
             return blocked("unavailable_job")
         if kind in MODES:
-            entry = {**entry, **intake.describe(kind, caller(profiles)[0])}
+            entry = {**entry, "environment": "testgo", **intake.describe(kind, caller(profiles)[0])}
             if permitted("statground", "evidence"):
                 if kind == "google_books.inbound":
                     entry.update(intake.readiness)
@@ -289,6 +315,11 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
         job = definition(kind)
         if not job.get("enabled"):
             return blocked(job.get("schedule", "unavailable_job"))
+        if job.get("validator") == "statground_editorial":
+            owner = editorial("submit")
+            if reader_request() or not job["can_submit"] or not owner:
+                return blocked()
+            return await asyncio.to_thread(owner.submit, caller(profiles)[0])
         if not job["can_submit"]:
             return blocked()
         if kind == VERIFY:
@@ -302,10 +333,7 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
         """List scoped jobs including paused definitions and per-principal eligibility."""
         if reader_request():
             logging.getLogger("statground.reader").info("reader.job_catalog")
-        jobs = [definition(k) for k, v in gateway.jobs.items() if permitted(v["service"], "read")]
-        if shopping_job():
-            jobs.append(shopping_definition())
-        return {"jobs": jobs}
+        return {"jobs": [definition(k) for k, entry in gateway.jobs.items() if visible(entry)]}
 
     @server.tool(annotations=READ)
     def get_job_definition(job_type: JobType) -> dict[str, Any]:
@@ -326,10 +354,12 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
                 return recorded
         if shopping_access() and (recorded := shopping.recorded(job_id)):
             return recorded
-        if job_id == shopping_job():
+        if job_id == fixture_id and shopping_access():
             return shopping.request(gateway.journal)
         service = resolve(job_id)
         if not service:
+            if (owner := editorial()) and (record := owner.read(job_id, False)):
+                return record
             return blocked("unavailable_job")
         if reader_request():
             return recorded_status(gateway, service)
@@ -344,10 +374,12 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
                 return recorded
         if shopping_access() and (recorded := shopping.recorded(job_id, detail=True)):
             return recorded
-        if job_id == shopping_job():
+        if job_id == fixture_id and shopping_access():
             return shopping.request(gateway.journal, detail=True)
         service = resolve(job_id)
         if not service:
+            if (owner := editorial("evidence")) and (record := owner.read(job_id, True)):
+                return record
             return blocked("unavailable_job")
         if reader_request():
             if not permitted(service, "evidence"):
@@ -378,6 +410,8 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
     @server.tool(annotations=READ)
     async def validate_content(job_id: JobID) -> dict[str, Any]:
         """Read the existing TEST validator result for an admitted manuscript."""
+        if (owner := editorial("evidence")) and (record := owner.read(job_id, True)):
+            return record
         if resolve(job_id) not in {"webr", "mirtype"}:
             return blocked("unavailable_job")
         return await get_job_result(job_id)
@@ -400,7 +434,11 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
     @server.tool(annotations=READ)
     def get_publication_status(service: Service) -> dict[str, Any]:
         """Read dated public exposure evidence, independent of TEST job success."""
-        return observation(service, "publication")
+        result = observation(service, "publication")
+        if service == "statground" and (owner := editorial("evidence")):
+            # Keep historical publication observations separate from private TEST state.
+            result["editorial_test"] = owner.read(owner.job_id, True)
+        return result
 
     @server.tool(annotations=READ)
     def check_service_health(service: Service) -> dict[str, Any]:
@@ -414,7 +452,9 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
         """Read dated checks and optional Statground inventory pages of 50. No collection or DB query."""
         result = observation(service, "freshness")
         if service == "statground" and permitted(service, "read") and permitted(service, "evidence"):
-            result["collections"] = [record for kind in MODES if (record := intake.latest(kind))]
+            records = [record for kind in MODES if (record := intake.latest(kind))]
+            if records:
+                result["collections"] = records
         if service == "statground" and shopping_access():
             result["shopping"] = shopping.page(shopping_page)
         elif shopping_page != 1:
@@ -432,7 +472,18 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
         pipelines, runs = [], []
         for entry in gateway.jobs.values():
             service = entry["service"]
-            if not permitted(service, "snapshot"):
+            if entry.get("validator") == "statground_editorial":
+                if owner := editorial("snapshot"):
+                    pipelines.append(entry)
+                    runs.append(owner.read(owner.job_id, False))
+                continue
+            if not permitted(service, "snapshot") or not visible(entry):
+                continue
+            if entry["job_type"] == VERIFY:
+                pipelines.append(definition(VERIFY))
+                receipt = shopping.request(gateway.journal)
+                if receipt["state"] != "unknown":
+                    runs.append(receipt)
                 continue
             if entry["job_type"] in MODES:
                 definition_row = definition(entry["job_type"])
