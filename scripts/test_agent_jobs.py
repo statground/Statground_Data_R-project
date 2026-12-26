@@ -279,7 +279,13 @@ class HTTPContract(unittest.IsolatedAsyncioTestCase):
         if legacy:
             del config["profiles"]
         app = create_app(
-            ORIGIN, self.state, config, self.credentials, upstream=upstream, grants=None if legacy else self.grants
+            ORIGIN,
+            self.state,
+            config,
+            self.credentials,
+            upstream=upstream,
+            grants=None if legacy else self.grants,
+            statground_ca=getattr(self, "test_ca", None),
         )
         async with (
             app.router.lifespan_context(app),
