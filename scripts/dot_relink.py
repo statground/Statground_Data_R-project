@@ -29,7 +29,17 @@ def plan_relink(db, config, request_hash, pair_hash, now):
     require(request_hash != pair_hash, "Pairing must be independent")
     pairs = config["pairing"]
     require(set(pairs) == {"operator", "verification"}, "Unexpected subject")
-    require(pairs["operator"]["expires_at"] <= now, "Existing pairing still active")
+    operator = pairs["operator"]
+    if operator["expires_at"] > now:
+        # The gateway consumes each pairing once and retains its exact digest until expiry.
+        # A different subject's marker or one ending earlier cannot retire an active code.
+        require(
+            db.execute(
+                "SELECT 1 FROM oauth_state WHERE kind='used' AND key=? AND expires>=?",
+                (operator["sha256"], operator["expires_at"]),
+            ).fetchone(),
+            "Existing pairing still active",
+        )
     require(all(x["sha256"] != pair_hash for x in pairs.values()), "Pairing reuse")
     require(
         not db.execute("SELECT 1 FROM oauth_state WHERE kind='used' AND key=?", (pair_hash,)).fetchone(),
