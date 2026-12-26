@@ -129,10 +129,10 @@ class ScheduledCommandTests(unittest.TestCase):
         self.assertEqual(args.count("--reader-timeout-seconds"), 1)
         self.assertEqual(args[args.index("--expected-parent-authority-sha256") + 1], "b" * 64)
 
-    def test_schedule_is_unchanged_and_protected_sql_pins_match(self):
+    def test_paused_wrapper_and_protected_sql_pins_match(self):
         wrapper = ROOT / ".github/workflows/r-project-community-publication.yml"
         self.assertEqual(hashlib.sha256(wrapper.read_bytes()).hexdigest(),
-                         "22e76db7d5c8bf127f79740dc9573e1275bcacbc84e12273ac98832f1a850871")
+                         "ba523ed06c17286ea2227e4a50601c500d6487dcd7cafeb1a4432c290d2611ed")
         workflow = (ROOT / ".github/workflows/r-project-all.yml").read_text()
         self.assertIn("ref: " + SQL_SHA, workflow)
         tree = ast.parse((ROOT / "scripts/materialize_community_publication_runtime.py").read_bytes())

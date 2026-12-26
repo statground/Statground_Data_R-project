@@ -1,9 +1,6 @@
 name: R Project Community Collection
 
 on:
-  schedule:
-    # 12:51 KST. Runs after the morning external collectors and before afternoon NAVER.
-    - cron: "51 3 * * *"
   workflow_dispatch:
     inputs:
       r_community_since_days:

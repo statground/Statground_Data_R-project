@@ -1,9 +1,6 @@
 name: R Project Package Collection
 
 on:
-  schedule:
-    # 00:51 KST. Placed between the late Polymarket and early NAVER windows.
-    - cron: "51 15 * * *"
   push:
     tags:
       - "r-package-collection-*"

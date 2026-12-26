@@ -1,16 +1,6 @@
 name: Web-R Admin Pipeline Snapshot Finalize
 
 on:
-  workflow_run:
-    workflows:
-      - R Project Package Collection
-      - R Project Social Collection
-      - R Project Community Collection
-      - R Project Community Digest
-      - R Project Notebook Generation
-      - R Project CDN Publish
-    types:
-      - completed
   workflow_dispatch:
 
 permissions:
