@@ -10,6 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
+from reader_oauth import READER
 from typing_extensions import Required, TypedDict
 
 JobID = Annotated[str, Field(pattern="^[a-f0-9]{64}$")]
@@ -35,13 +36,13 @@ class Status(TypedDict, total=False):
     checkpoint: str
     http_status: int
     runtime_probe_http: Literal[200]
+    observed_at: str
 
 
 class Result(Status, total=False):
     execution: str
     verification: Literal["passed", "failed", "unconfirmed"]
     evidence: Status | None
-    observed_at: str
 
 
 class Definition(TypedDict, total=False):
@@ -93,11 +94,66 @@ OUTPUTS = {
 OUTPUT_SCHEMAS = {name: TypeAdapter(schema).json_schema() for name, schema in OUTPUTS.items()}
 
 
+# Fixed positive list, independent of annotations or future tool additions.
+READER_TOOLS = frozenset(
+    {
+        "list_available_jobs",
+        "get_job_definition",
+        "get_test_job",
+        "get_job_status",
+        "get_job_result",
+        "validate_content",
+        "get_publication_status",
+        "check_service_health",
+        "get_data_freshness",
+        "check_cdn_contract",
+    }
+)
+
+
+def reader_request():
+    token = get_access_token()
+    return token is not None and token.subject == READER
+
+
+def recorded_status(gateway, service, *, result=False):
+    """Never poll, run a validator, or advance a checkpoint for an observer."""
+    case = gateway.cases[service]
+    row = gateway.journal.get(case["job_id"])
+    receipt = (row or {}).get("last_result")
+    if not (
+        receipt
+        and receipt.get("service") == service
+        and receipt.get("job_id") == case["job_id"]
+        and receipt.get("environment") == case["request"]["target_environment"]
+        and receipt.get("state") == row["state"]
+        and row.get("observed_at")
+    ):
+        return {"service": service, "job_id": case["job_id"], "state": "unknown"}
+    status = {
+        key: receipt[key]
+        for key in ("service", "job_id", "environment", "state", "checkpoint", "reason", "one_off_test_only")
+        if key in receipt
+    }
+    status.update(submitted=False, observed_at=row["observed_at"])
+    if result:
+        evidence = {key: value for key, value in receipt.items() if key in Status.__annotations__}
+        status.update(**outcomes(row), evidence=evidence)
+    return status
+
+
 class StrictMCP(FastMCP):
     """Reject extras and coercion before FastMCP parses arguments. Never echo inputs."""
 
     async def list_tools(self):
         tools = await super().list_tools()
+        if reader_request():
+            tools = [tool for tool in tools if tool.name in READER_TOOLS]
+            for tool in tools:
+                if tool.name in {"get_test_job", "get_job_status", "get_job_result", "validate_content"}:
+                    tool.description = (
+                        "Read a stored TEST checkpoint only. Missing evidence is unknown. No new check runs."
+                    )
         for tool in tools:
             tool.inputSchema["additionalProperties"] = False
             if tool.name in OUTPUT_SCHEMAS:
@@ -195,6 +251,8 @@ def install(server, gateway, profiles, evidence):
         service = resolve(job_id)
         if not service:
             return blocked("unavailable_job")
+        if reader_request():
+            return recorded_status(gateway, service)
         return await gateway.request(service, False, caller(profiles)[0])
 
     @server.tool(annotations=READ)
@@ -203,6 +261,10 @@ def install(server, gateway, profiles, evidence):
         service = resolve(job_id)
         if not service:
             return blocked("unavailable_job")
+        if reader_request():
+            if not permitted(service, "evidence"):
+                return blocked()
+            return recorded_status(gateway, service, result=True)
         status = await get_job_status(job_id)
         row = gateway.journal.get(job_id)
         if not row or status["state"] in {"reconcile_required", "owner_request_failed"}:
@@ -235,7 +297,11 @@ def install(server, gateway, profiles, evidence):
     def observation(service, check):
         if not permitted(service, "evidence"):
             return blocked()
-        rows = [value for key, value in evidence.items() if key[:2] == (service, check)]
+        rows = [
+            value
+            for key, value in evidence.items()
+            if key[:2] == (service, check) and (not reader_request() or key[2] != "production")
+        ]
         return {
             "service": service,
             "check": check,
