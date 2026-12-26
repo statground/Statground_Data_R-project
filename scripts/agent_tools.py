@@ -1,7 +1,9 @@
 """Authenticated MCP surface for fixed, nonpublishing service jobs."""
 
 import asyncio
+import json
 import logging
+import sqlite3
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 
@@ -235,6 +237,46 @@ def observations(records):
     return result
 
 
+def runtime_observations(evidence, recorded, service, check, reader):
+    """Overlay only stored service evidence. A missing bound row supersedes an older pass."""
+    selected = {
+        key: value
+        for key, value in evidence.items()
+        if key[:2] == (service, check) and (not reader or key[2] != "production")
+    }
+    # Jobs 13-16 only. Shopping targets production, never the external reader.
+    if (
+        recorded is None
+        or (service, check)
+        not in {
+            ("webr", "health"),
+            ("webr", "cdn"),
+            ("mirtype", "health"),
+            ("statground", "health"),
+        }
+        or (reader and service == "statground")
+    ):
+        return list(selected.values())
+    try:
+        updates = recorded(service, check, reader)
+        if not isinstance(updates, dict) or len(updates) > 2:
+            return []
+        for key, item in updates.items():
+            if not isinstance(key, tuple) or len(key) != 3 or key[:2] != (service, check):
+                return []
+            if (reader and key[2] == "production") or (service == "statground" and key[2] != "production"):
+                return []
+            selected.pop(key, None)
+            if item is not None:
+                validated = observations([json.dumps(item)])
+                if key not in validated:
+                    return []
+                selected[key] = validated[key]
+    except (KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+        return []
+    return list(selected.values())
+
+
 def caller(profiles):
     token = get_access_token()
     if not token:
@@ -417,13 +459,15 @@ def install(server, gateway, profiles, evidence, shopping_config=None, collectio
         return await get_job_result(job_id)
 
     def observation(service, check):
-        if not permitted(service, "evidence"):
+        if not permitted(service, "read") or not permitted(service, "evidence"):
             return blocked()
-        rows = [
-            value
-            for key, value in evidence.items()
-            if key[:2] == (service, check) and (not reader_request() or key[2] != "production")
-        ]
+        rows = runtime_observations(
+            evidence,
+            getattr(gateway, "recorded_runtime", None),
+            service,
+            check,
+            reader_request(),
+        )
         return {
             "service": service,
             "check": check,

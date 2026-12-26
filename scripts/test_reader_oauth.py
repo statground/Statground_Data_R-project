@@ -15,7 +15,7 @@ from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 if importlib.util.find_spec("mcp") is None:
@@ -509,6 +509,37 @@ class OAuthTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.invoke("validate_content", job_id=job))["state"], "blocked")
             self.assertEqual((await self.invoke("get_job_status", job_id=job))["observed_at"], observed)
 
+    async def test_bound_observations_keep_source_time_and_never_revive_a_pass(self):
+        saved = self.config["observations"][1]
+        key = ("webr", "health", "testgo")
+        read = Mock(return_value={key: dict(saved, verdict="unknown")})
+        with patch.object(self, "app", return_value=self.app(recorded_runtime=read)):
+            async with self.session():
+                self.token = (await self.exchange(await self.authorize()))["access_token"]
+                for _ in range(2):
+                    result = await self.invoke("check_service_health", service="webr")
+                    self.assertEqual(result["observations"], [dict(saved, verdict="unknown")])
+                read.assert_called_with("webr", "health", True)
+                for bad in (
+                    {key: None},
+                    {key: dict(saved, environment="production")},
+                    {key: dict(saved, service="mirtype")},
+                    {key: dict(saved, observed_at="2099-12-25T00:00:00Z")},
+                    {key: dict(saved, extra="hidden")},
+                    {("platform", "health", "testgo"): saved},
+                ):
+                    read.return_value = bad
+                    result = await self.invoke("check_service_health", service="webr")
+                    self.assertEqual((result["state"], result["observations"]), ("unknown", []))
+                read.side_effect = OSError("private journal")
+                self.assertEqual((await self.invoke("check_service_health", service="webr"))["state"], "unknown")
+                read.reset_mock()
+                await self.invoke("get_data_freshness", service="webr")
+                await self.invoke("get_publication_status", service="webr")
+                await self.invoke("check_service_health", service="mirtype")
+                await self.invoke("check_cdn_contract", True, service="platform")
+                read.assert_not_called()
+
     async def test_statground_only_does_not_start_runtime_check(self):
         # Parse a local CA file to exercise config wiring. No TLS connection is made.
         self.test_ca = ssl.get_default_verify_paths().cafile
@@ -528,8 +559,16 @@ class OAuthTest(unittest.IsolatedAsyncioTestCase):
             "statground:testgo",
             {"state": "test_verified", "last_result": proof, "observed_at": "2025-11-25T11:00:00Z"},
         )
+        recorded = Mock(side_effect=AssertionError("No reader access to production or platform"))
+        with patch.object(self, "app", return_value=self.app(recorded_runtime=recorded)):
+            async with self.session():
+                self.token = (await self.exchange(await self.authorize()))["access_token"]
+                for name in ("check_service_health", "get_data_freshness", "check_cdn_contract"):
+                    self.assertEqual((await self.invoke(name, service="statground"))["state"], "unknown")
+                for kind in ("collected.runtime", "cdn.contract"):
+                    self.assertEqual((await self.invoke("get_job_definition", job_type=kind))["state"], "blocked")
+                recorded.assert_not_called()
         async with self.session():
-            self.token = (await self.exchange(await self.authorize()))["access_token"]
             with patch.object(Gateway, "request", side_effect=AssertionError) as request:
                 definition = await self.invoke("get_job_definition", job_type="runtime.verify")
                 self.assertFalse(definition["can_submit"])

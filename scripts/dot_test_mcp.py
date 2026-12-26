@@ -435,6 +435,7 @@ def create_app(
     reader_credential=None,
     collection_plans=None,
     collection_readiness=None,
+    recorded_runtime=None,
 ):
     cases = parse_cases(config["cases"])
     if set(credentials) != set(cases) or any(set(v) != {"submit", "read"} for v in credentials.values()):
@@ -515,6 +516,8 @@ def create_app(
         return r.status_code, r.json() if r.status_code in (codes if submit else (200,)) else None
 
     gateway = Gateway(cases, oauth.store, transport_job)
+    # Owner-injected reader only. The CLI has no binding, worker or execution path.
+    gateway.recorded_runtime = recorded_runtime
     if "statground_editorial" in config:
         from statground_editorial import register
 
