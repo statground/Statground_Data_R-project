@@ -337,12 +337,24 @@ class OwnedPublicationTests(unittest.TestCase):
             select_request(descriptor)
             receipt = state / "verified.json"
             if not pending.exists():
+                with self.assertRaises(Blocked):
+                    before_publish(body["commit_sha"], PARENT, checks, None, ["extra"])
+                with self.assertRaises(Blocked):
+                    before_publish(body["commit_sha"], PARENT, checks, None, [], artwork=["wrong"])
+                with self.assertRaises(Blocked):
+                    before_publish(body["commit_sha"], PARENT, checks, None, None)
                 before_publish(body["commit_sha"], PARENT, checks, None)
+                before_publish(body["commit_sha"], PARENT, checks, None, [], artwork=())
                 pending.write_bytes(canonical({"source": body["commit_sha"], "base": approval["base_commit"],
                                                "transform": approval["transform"]}))
                 native_write()
                 raise CalledProcessError(1, ["test-writer"])
+            with self.assertRaises(Blocked):
+                readback(checks, None, generation, ["other"])
+            with self.assertRaises(Blocked):
+                readback(checks, None, generation, [], artwork=["other"])
             readback(checks, None, generation)
+            readback(checks, None, generation, (), artwork=[])
             receipt.write_bytes(canonical(native_receipt))
             pending.unlink()
 
@@ -381,6 +393,29 @@ class OwnedPublicationTests(unittest.TestCase):
         native_write.assert_called_once()
         verify.assert_called_once()
         build.assert_called_once()
+
+    def test_mirtype_existing_receipt_rejects_unapproved_streams(self):
+        import owned_publication_workers as workers
+        config = self.root / "mirtype-job.json"
+        approval = {"native_test_parent_generation": PARENT, "repository_path": str(self.root),
+                    "transform": "d" * 40}
+        config.write_bytes(canonical({"source_repository": str(self.root), "transform": approval["transform"]}))
+        state = self.root / ".local/state/mirtype-test-publication"
+        state.mkdir(parents=True)
+        (state / "lock").touch()
+        module = Mock(HOST="https://test.mirtype.com", CONFIG=config, STATE=state, SITEMAP_ORIGINS=(),
+                      WRITER="/usr/local/sbin/mirtype-publish-test")
+        module.release_id.return_value = "e" * 64
+        selection = {"notice": None, "checks": [({"id": "selected"}, {})]}
+        receipt = {"source": "a" * 40, "generation": "e" * 64, "verified_ids": ["selected"]}
+        with (patch.object(workers.Path, "home", return_value=self.root),
+              patch.object(workers, "MIRTYPE_TEST_CONFIG", config),
+              patch.object(workers, "mirtype_artifact_selection", return_value=(module, selection))):
+            # A publisher may reuse a previous receipt without calling either callback.
+            for field in ("verified_comics", "verified_artwork"):
+                with self.subTest(field=field), self.assertRaisesRegex(Blocked, "mirtype_native_receipt_mismatch"):
+                    (state / "verified.json").write_bytes(canonical({**receipt, field: ["other"]}))
+                    workers.stage_mirtype_test({"commit_sha": receipt["source"]}, approval, None)
 
     def test_digest_rehearsal_uses_existing_slot_and_rejects_competing_revision(self):
         body = request(job_type="community.digest", repository="statground/Statground_Data_R-project",

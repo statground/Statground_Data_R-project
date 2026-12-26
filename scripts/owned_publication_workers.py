@@ -292,19 +292,23 @@ def stage_mirtype_test(request, approval, artifact):
             raise Blocked("mirtype_native_selection_changed")
         return True
 
-    def check_contents(checks, notice):
+    def check_contents(checks, notice, comics, artwork):
+        # The article approval binds only the selected articles and notice.
+        # Native comic and artwork streams have independent review contracts.
+        if comics not in ((), []) or artwork not in ((), []):
+            raise Blocked("mirtype_native_candidate_changed")
         if canonical([checks, notice]) != canonical([selected["checks"], selected["notice"]]):
             raise Blocked("mirtype_native_candidate_changed")
 
-    def before_publish(target, serving, checks, notice):
+    def before_publish(target, serving, checks, notice, comics=(), *, artwork=()):
         if target != source or serving != parent:
             raise Blocked("mirtype_native_parent_changed")
-        check_contents(checks, notice)
+        check_contents(checks, notice, comics, artwork)
 
-    def readback(checks, notice, desired):
+    def readback(checks, notice, desired, comics=(), *, artwork=()):
         if desired != generation:
             raise Blocked("mirtype_native_generation_changed")
-        check_contents(checks, notice)
+        check_contents(checks, notice, comics, artwork)
         module.verify_release(checks, notice, desired)
 
     def same_pending(pending):
@@ -341,7 +345,9 @@ def stage_mirtype_test(request, approval, artifact):
         ids = sorted(row["id"] for row, _ in selected["checks"])
         notice_id = selected["notice"]["id"] if selected["notice"] else None
         if (receipt.get("source") != source or receipt.get("generation") != generation
-                or sorted(receipt.get("verified_ids", [])) != ids or receipt.get("verified_notice") != notice_id):
+                or sorted(receipt.get("verified_ids", [])) != ids or receipt.get("verified_notice") != notice_id
+                or receipt.get("verified_comics", ()) not in ((), [])
+                or receipt.get("verified_artwork", ()) not in ((), [])):
             raise Blocked("mirtype_native_receipt_mismatch")
     return {"source_commit": source, "generation": generation, "receipt_sha256": digest(receipt_bytes)}
 
